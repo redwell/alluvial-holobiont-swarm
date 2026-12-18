@@ -34,15 +34,22 @@
 ├── demo/
 │   └── simulator.html       # ブラウザ単体で動作するインタラクティブ群知能シミュレーター
 ├── src/
-│   └── ahs/                 # NumPyベクトル演算コアエンジン & ベンチマークスイート
+│   └── ahs/                 # NumPyベクトル演算コアエンジン & RAGパイプライン
 │       ├── __init__.py
-│       ├── models.py        # KnowledgeCell (不変核・可変表皮・双極子歪み) / QueryPulse
-│       ├── swarm.py         # 4つの局所ルール・クローン種分化・粘菌容量制約エンジン
+│       ├── models.py        # KnowledgeCell / QueryPulse / QueryTrace (2フェーズ決済)
+│       ├── swarm.py         # 4つの局所ルール・事後信用割り当て・クローン種分化エンジン
+│       ├── chunker.py       # 見出し階層パンくず付き Markdown チャンカー
+│       ├── embeddings.py    # Embeddingアダプタ (Local N-gram Hashing / OpenAI / Gemini)
+│       ├── llm.py           # 根拠引用・フリーライダー棄却評価アダプタ (Local / OpenAI / Gemini)
+│       ├── storage.py       # 不変原典 Vault と軽量セル状態層の2層分離スナップショット永続化
+│       ├── pipeline.py      # AHSRAGPipeline エンドツーエンド統合クラス
+│       ├── cli.py           # `ahs` コマンドラインインターフェース
 │       └── benchmarks/      # Static Top-K / Recency / Graph+MMR との比較評価スイート
 └── tests/
     ├── test_swarm_smoke.py          # 基本創発挙動のスモークテスト
     ├── test_issue1_core_engine.py   # クローン種分化・パラメータ感度・大規模バッチ検証
-    └── test_issue2_benchmarks.py    # 4大指標ベンチマーク再現性・優位性テスト
+    ├── test_issue2_benchmarks.py    # 4大指標ベンチマーク再現性・優位性テスト
+    └── test_issue3_rag_pipeline.py  # 信用割り当て・フリーライダー排除・2層永続化・CLIテスト
 ```
 
 ## クイックスタート
@@ -61,7 +68,24 @@ uv sync --python 3.13.5
 uv run pytest -v
 ```
 
-### 3. クエリ・ドリフト＆動的流入ベンチマークの実行
+### 3. CLIで実ドキュメントを投入・検索・睡眠リプレイする
+APIキー不要のローカル決定論モード（`--provider local`）のほか、`OPENAI_API_KEY` / `GEMINI_API_KEY` 環境変数を設定して `--provider openai` / `--provider gemini` も利用できます。
+
+```bash
+# Markdownディレクトリやファイルを無索引放流（不変Vault + 軽量状態層へ保存）
+uv run ahs --store .ahs_store ingest docs/
+
+# 質問を投げてホロビオント検索＆事後信用割り当てフィードバックを実行
+uv run ahs --store .ahs_store ask "クエリ・ドリフトと休眠胞子の発芽はどう動く？"
+
+# 代謝（混雑地代・胞子化）と睡眠圧縮リプレイ（直結バイパス創発）を実行
+uv run ahs --store .ahs_store sleep
+
+# 群れの健康状態（原典数・現役セル・休眠胞子・クローン株・菌糸数）を確認
+uv run ahs --store .ahs_store status
+```
+
+### 4. クエリ・ドリフト＆動的流入ベンチマークの実行
 
 ```bash
 uv run python -m ahs.benchmarks --markdown-out docs/benchmark_report.md
