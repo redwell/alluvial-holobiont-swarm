@@ -1,194 +1,599 @@
-"""Reference prototype of the 4 local rules of Alluvial Holobiont Swarm."""
+"""Vectorized core engine implementing the 4 local rules of Alluvial Holobiont Swarm."""
 
 from __future__ import annotations
 
-from typing import Dict, List
+import math
+from typing import Dict, Iterable, List, Sequence, Tuple
 
-from .models import CellState, KnowledgeCell, QueryPulse, Vector, dot, norm, normalize
+import numpy as np
+
+from .models import CellState, KnowledgeCell, QueryPulse, Vector, VectorLike, normalize
 
 
 class AlluvialHolobiontSwarm:
-    """Decentralized swarm space without static global re-indexing."""
+    """Decentralized swarm space backed by vectorized local matrix views.
+
+    Maintains contiguous float32 matrix views of active receptors/cores and
+    dormant spore cores so query dispatch, Gause competitive exclusion, and
+    congestion-rent metabolism execute via BLAS matrix/vector operations
+    without periodic global graph re-indexing.
+    """
 
     def __init__(
         self,
+        *,
+        # Rule 2: Receptor plasticity forces
         drift_lr: float = 0.28,
-        gause_repulsion: float = 0.14,
+        gause_repulsion: float = 0.16,
+        gause_threshold: float = 0.75,
         honesty_spring: float = 0.08,
+        # Rule 2b: Polysemous clonal speciation
+        enable_speciation: bool = True,
+        split_energy_threshold: float = 1.35,
+        split_strain_threshold: float = 0.16,
+        split_separation: float = 0.38,
+        strain_ema_decay: float = 0.30,
+        max_clones_per_doc: int = 4,
+        # Rule 3a: Physarum superlinear tube dynamics & capacity constraint
+        tube_gamma: float = 1.8,
+        tube_half_flux: float = 0.32,
+        tube_growth_rate: float = 0.75,
+        tube_decay: float = 0.06,
+        min_tube_weight: float = 0.05,
+        max_tube_capacity: float = 3.0,
+        max_tubes_per_cell: int = 16,
+        mycelial_reflux_rate: float = 0.08,
+        # Rule 3b: Metabolism, congestion rent & canopy-gap superbloom
         base_metabolism: float = 0.05,
         congestion_rent: float = 0.12,
+        rent_threshold: float = 0.70,
+        canopy_absorption_threshold: float = 0.18,
         germination_threshold: float = 0.35,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
+        self._dim: int | None = None
+        self._clone_seq: Dict[str, int] = {}
+
+        # Rule parameters
         self.drift_lr = drift_lr
         self.gause_repulsion = gause_repulsion
+        self.gause_threshold = gause_threshold
         self.honesty_spring = honesty_spring
+
+        self.enable_speciation = enable_speciation
+        self.split_energy_threshold = split_energy_threshold
+        self.split_strain_threshold = split_strain_threshold
+        self.split_separation = split_separation
+        self.strain_ema_decay = strain_ema_decay
+        self.max_clones_per_doc = max_clones_per_doc
+
+        self.tube_gamma = tube_gamma
+        self.tube_half_flux = tube_half_flux
+        self.tube_growth_rate = tube_growth_rate
+        self.tube_decay = tube_decay
+        self.min_tube_weight = min_tube_weight
+        self.max_tube_capacity = max_tube_capacity
+        self.max_tubes_per_cell = max_tubes_per_cell
+        self.mycelial_reflux_rate = mycelial_reflux_rate
+
         self.base_metabolism = base_metabolism
         self.congestion_rent = congestion_rent
+        self.rent_threshold = rent_threshold
+        self.canopy_absorption_threshold = canopy_absorption_threshold
         self.germination_threshold = germination_threshold
 
-    def release_document(self, cell_id: str, content: str, core_vec: Vector, initial_energy: float = 0.9) -> KnowledgeCell:
+        # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
+        self._cache_dirty: bool = True
+        self._active_cells: List[KnowledgeCell] = []
+        self._active_index: Dict[str, int] = {}
+        self._active_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._active_receptors: np.ndarray = np.empty((0, 0), dtype=np.float32)
+
+        self._spore_cells: List[KnowledgeCell] = []
+        self._spore_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
+
+    # ------------------------------------------------------------------
+    # Onboarding (O(1) zero-index release)
+    # ------------------------------------------------------------------
+
+    def release_document(
+        self,
+        cell_id: str,
+        content: str,
+        core_vec: VectorLike,
+        initial_energy: float = 0.9,
+    ) -> KnowledgeCell:
         """O(1) zero-index onboarding: drop a high-motility cell into the plain."""
         cell = KnowledgeCell(
             cell_id=cell_id,
             content=content,
             core_vec=core_vec,
+            origin_id=cell_id,
+            generation=0,
             motility=1.0,
             energy=initial_energy,
             state=CellState.ACTIVE,
             delta_energy=initial_energy,
         )
+        self._validate_dim(cell.dim)
         self.cells[cell_id] = cell
+        self._cache_dirty = True
         return cell
 
+    def release_documents_batch(
+        self,
+        items: Iterable[Tuple[str, str, VectorLike]],
+        initial_energy: float = 0.9,
+    ) -> List[KnowledgeCell]:
+        """Batch-release multiple documents without intermediate matrix rebuilds."""
+        created: List[KnowledgeCell] = []
+        for cell_id, content, core_vec in items:
+            cell = KnowledgeCell(
+                cell_id=cell_id,
+                content=content,
+                core_vec=core_vec,
+                origin_id=cell_id,
+                generation=0,
+                motility=1.0,
+                energy=initial_energy,
+                state=CellState.ACTIVE,
+                delta_energy=initial_energy,
+            )
+            self._validate_dim(cell.dim)
+            self.cells[cell_id] = cell
+            created.append(cell)
+        if created:
+            self._cache_dirty = True
+        return created
+
+    def _validate_dim(self, dim: int) -> None:
+        if self._dim is None:
+            self._dim = dim
+        elif self._dim != dim:
+            raise ValueError(f"Vector dimension mismatch: swarm dim={self._dim}, got {dim}")
+
+    def _ensure_cache(self) -> None:
+        if not self._cache_dirty:
+            return
+        dim = self._dim or 0
+        active: List[KnowledgeCell] = []
+        spores: List[KnowledgeCell] = []
+        for c in self.cells.values():
+            if c.state == CellState.ACTIVE:
+                active.append(c)
+            else:
+                spores.append(c)
+
+        self._active_cells = active
+        self._active_index = {c.cell_id: idx for idx, c in enumerate(active)}
+        if active:
+            self._active_cores = np.vstack([c.core_vec for c in active]).astype(np.float32, copy=False)
+            self._active_receptors = np.vstack([c.receptor_vec for c in active]).astype(np.float32, copy=False)
+        else:
+            self._active_cores = np.empty((0, dim), dtype=np.float32)
+            self._active_receptors = np.empty((0, dim), dtype=np.float32)
+
+        self._spore_cells = spores
+        if spores:
+            self._spore_cores = np.vstack([c.core_vec for c in spores]).astype(np.float32, copy=False)
+        else:
+            self._spore_cores = np.empty((0, dim), dtype=np.float32)
+
+        self._cache_dirty = False
+
+    # ------------------------------------------------------------------
+    # Rule 1 & Rule 2: Vectorized Query Dispatch, Plasticity & Speciation
+    # ------------------------------------------------------------------
+
     def dispatch_query(self, pulse: QueryPulse, max_hops: int = 3) -> List[KnowledgeCell]:
-        """Rule 1 & Rule 2: Residual subcontracting chain, shear erosion, and canopy-gap germination."""
-        q = list(pulse.vec)
-        budget = pulse.budget
+        """Execute residual subcontracting, receptor plasticity, Physarum reinforcement, and speciation."""
+        q: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
+        if self._dim is not None and q.shape[0] != self._dim:
+            raise ValueError(f"Query dimension {q.shape[0]} does not match swarm dimension {self._dim}")
+
+        budget = float(pulse.budget)
         chain: List[KnowledgeCell] = []
-        visited: set[str] = set()
+        payouts: List[float] = []
+        visited_cells: set[str] = set()
+        visited_origins: set[str] = set()
 
         for _ in range(max_hops):
-            if budget < 0.08 or norm(q) < 1e-6:
+            if budget < 0.08 or float(np.linalg.norm(q)) < 1e-6:
                 break
 
-            best_cell: KnowledgeCell | None = None
-            best_score = 0.18  # Canopy absorption threshold
-
-            active_candidates = [c for c in self.cells.values() if c.state == CellState.ACTIVE and c.cell_id not in visited]
-            prev = chain[-1] if chain else None
-
-            for c in active_candidates:
-                tube_boost = 1.0 + (prev.tubes.get(c.cell_id, 0.0) if prev else 0.0)
-                receptor_match = max(0.0, dot(q, c.receptor_vec))
-                core_sufficiency = max(0.0, dot(q, c.core_vec))
-                score = tube_boost * (0.6 * receptor_match + 0.4 * core_sufficiency)
-                if score > best_score:
-                    best_score = score
-                    best_cell = c
+            self._ensure_cache()
+            best_cell = self._select_best_active_cell(
+                q=q,
+                prev=chain[-1] if chain else None,
+                visited_cells=visited_cells,
+                visited_origins=visited_origins,
+            )
 
             if best_cell is None:
-                # Canopy Gap: unsatisfied residual percolates to deep Spore Bank!
-                germinated = self._percolate_to_spores(q, budget)
+                # Canopy Gap: unsatisfied residual percolates to deep Spore Bank
+                germinated = self._percolate_to_spores(q, budget, visited_origins)
                 if germinated:
                     best_cell = germinated[0]
+                    self._ensure_cache()
                 else:
                     break
 
-            # Absorb satisfied core component & compute residual query (Rule 1)
-            sufficiency = max(0.0, dot(q, best_cell.core_vec))
+            # Rule 1: Absorb satisfied core component & reward the cell
+            sufficiency = max(0.0, float(np.dot(q, best_cell.core_vec)))
             payout = budget * max(0.2, sufficiency)
             best_cell.energy += payout
             best_cell.delta_energy += payout
 
-            # Fluvial shear stress & receptor drift (Rule 2)
-            shear = 1.0 - max(-1.0, min(1.0, dot(q, best_cell.receptor_vec)))
+            # Rule 2a: Fluvial shear stress, bipolar strain tracking & receptor drift
+            cos_align = float(np.clip(np.dot(q, best_cell.receptor_vec), -1.0, 1.0))
+            shear = 1.0 - cos_align
             best_cell.motility = min(1.0, best_cell.motility + 0.25 * shear)
-            self._update_receptor(best_cell, q, payout)
 
-            if prev is not None:
-                old_w = prev.tubes.get(best_cell.cell_id, 0.0)
-                prev.tubes[best_cell.cell_id] = min(2.0, old_w + 0.35 * (1.0 + 0.5 * old_w))
+            self._accumulate_bipolar_strain(best_cell, q, cos_align, payout)
+            self._update_receptor_vectorized(best_cell, q, payout)
+
+            # Rule 3a: Physarum superlinear tube reinforcement along cooperative chain
+            if chain:
+                prev_cell = chain[-1]
+                prev_payout = payouts[-1]
+                flux = math.sqrt(prev_payout * payout)
+                self._reinforce_tube(prev_cell, best_cell.cell_id, flux)
+
+            # Rule 2b: Check polysemous clonal speciation
+            if self.enable_speciation:
+                self._maybe_speciate(best_cell)
 
             chain.append(best_cell)
-            visited.add(best_cell.cell_id)
+            payouts.append(payout)
+            visited_cells.add(best_cell.cell_id)
+            if best_cell.origin_id is not None:
+                visited_origins.add(best_cell.origin_id)
 
-            residual = [qk - sufficiency * kk for qk, kk in zip(q, best_cell.core_vec)]
-            if norm(residual) < 0.15:
+            # Refract query vector into unsatisfied orthogonal residual
+            residual = q - sufficiency * best_cell.core_vec
+            res_norm = float(np.linalg.norm(residual))
+            if res_norm < 0.15:
                 break
-            q = normalize(residual)
+            q = (residual / res_norm).astype(np.float32, copy=False)
             budget *= 0.65
 
         return chain
 
-    def _update_receptor(self, cell: KnowledgeCell, q: Vector, payout: float) -> None:
-        """Rule 2: Three-force receptor plasticity (demand pull - Gause repulsion - honesty spring)."""
-        dim = len(cell.receptor_vec)
-        repulsion = [0.0] * dim
-        for other in self.cells.values():
-            if other.cell_id == cell.cell_id or other.state != CellState.ACTIVE:
+    def _select_best_active_cell(
+        self,
+        q: Vector,
+        prev: KnowledgeCell | None,
+        visited_cells: set[str],
+        visited_origins: set[str],
+    ) -> KnowledgeCell | None:
+        if not self._active_cells:
+            return None
+
+        # Single BLAS SGEMV pass over all active receptors and cores
+        receptor_matches = np.maximum(0.0, self._active_receptors @ q)
+        core_matches = np.maximum(0.0, self._active_cores @ q)
+        scores = 0.6 * receptor_matches + 0.4 * core_matches
+
+        # Sparse O(degree) mycelial tube boost from previous hop
+        if prev is not None and prev.tubes:
+            for target_id, weight in prev.tubes.items():
+                t_idx = self._active_index.get(target_id)
+                if t_idx is not None:
+                    scores[t_idx] *= 1.0 + weight
+
+        # Mask already visited cells or sibling clones sharing the same origin document
+        for idx, candidate in enumerate(self._active_cells):
+            if candidate.cell_id in visited_cells or candidate.origin_id in visited_origins:
+                scores[idx] = -1.0
+
+        best_idx = int(np.argmax(scores))
+        if float(scores[best_idx]) <= self.canopy_absorption_threshold:
+            return None
+        return self._active_cells[best_idx]
+
+    def _accumulate_bipolar_strain(
+        self,
+        cell: KnowledgeCell,
+        q: Vector,
+        cos_align: float,
+        payout: float,
+    ) -> None:
+        """Detect true multi-context tearing (opposing lateral pulls) vs one-sided drift."""
+        tangent = q - cos_align * cell.receptor_vec
+        tan_norm = float(np.linalg.norm(tangent))
+        decay = self.strain_ema_decay
+
+        assert cell.mean_shear_vec is not None
+        assert cell.strain_dipole is not None
+
+        if tan_norm < 1e-6:
+            cell.shear_strain *= 1.0 - decay
+            cell.mean_shear_vec *= 1.0 - decay
+            return
+
+        mean_norm = float(np.linalg.norm(cell.mean_shear_vec))
+        opposing_tear = 0.0
+        if mean_norm > 1e-6:
+            # Negative dot product means the cell is being pulled from opposing semantic sides!
+            proj = float(np.dot(tangent, cell.mean_shear_vec)) / mean_norm
+            if proj < 0.0:
+                opposing_tear = -proj
+
+        strain_relax = 0.12
+        gain = min(1.0, max(0.30, decay) * max(0.30, payout))
+        cell.shear_strain = (1.0 - strain_relax) * cell.shear_strain + gain * opposing_tear
+
+        # Update signed mean lateral pull
+        cell.mean_shear_vec = (1.0 - decay) * cell.mean_shear_vec + decay * tangent
+
+        # Update sign-aligned dipole axis so opposing pulls (+u, -u) reinforce the split axis
+        aligned_tangent = -tangent if float(np.dot(tangent, cell.strain_dipole)) < 0.0 else tangent
+        cell.strain_dipole = (1.0 - decay) * cell.strain_dipole + decay * aligned_tangent
+
+    def _update_receptor_vectorized(self, cell: KnowledgeCell, q: Vector, payout: float) -> None:
+        """Rule 2: Vectorized 3-force receptor update with O(1) in-place SoA row sync."""
+        self._ensure_cache()
+        cell_idx = self._active_index.get(cell.cell_id)
+
+        repulsion = np.zeros_like(cell.receptor_vec)
+        if self._active_receptors.shape[0] > 1:
+            overlaps = self._active_receptors @ cell.receptor_vec
+            if cell_idx is not None:
+                overlaps[cell_idx] = -1.0
+            mask = overlaps > self.gause_threshold
+            if np.any(mask):
+                weights = (overlaps[mask] - self.gause_threshold)[:, np.newaxis]
+                diffs = self._active_receptors[mask] - cell.receptor_vec
+                repulsion = np.sum(weights * diffs, axis=0)
+
+        updated = (
+            cell.receptor_vec
+            + self.drift_lr * payout * (q - cell.receptor_vec)
+            - self.gause_repulsion * repulsion
+            - self.honesty_spring * (cell.receptor_vec - cell.core_vec)
+        )
+        new_receptor = normalize(updated)
+        cell.receptor_vec = new_receptor
+        if cell_idx is not None:
+            self._active_receptors[cell_idx] = new_receptor
+
+    def _maybe_speciate(self, cell: KnowledgeCell) -> KnowledgeCell | None:
+        """Rule 2b: Mitotic clonal speciation when high energy meets persistent bipolar strain."""
+        if (
+            cell.energy < self.split_energy_threshold
+            or cell.shear_strain < self.split_strain_threshold
+        ):
+            return None
+
+        assert cell.strain_dipole is not None
+        dipole_norm = float(np.linalg.norm(cell.strain_dipole))
+        if dipole_norm < 1e-5:
+            return None
+
+        origin = cell.origin_id or cell.cell_id
+        active_siblings = sum(
+            1
+            for c in self.cells.values()
+            if c.origin_id == origin and c.state == CellState.ACTIVE
+        )
+        if active_siblings >= self.max_clones_per_doc:
+            return None
+
+        axis = (cell.strain_dipole / dipole_norm).astype(np.float32)
+        r_pos = normalize(cell.receptor_vec + self.split_separation * axis)
+        r_neg = normalize(cell.receptor_vec - self.split_separation * axis)
+
+        # Energy conservation: divide ATP equally and reset bipolar strain on both specialized daughter cells
+        half_energy = 0.5 * cell.energy
+        cell.energy = half_energy
+        cell.delta_energy = half_energy
+        cell.receptor_vec = r_pos
+        cell.generation += 1
+        cell.shear_strain = 0.0
+        cell.mean_shear_vec = np.zeros(cell.dim, dtype=np.float32)
+        cell.strain_dipole = np.zeros(cell.dim, dtype=np.float32)
+
+        seq = self._clone_seq.get(origin, 0) + 1
+        self._clone_seq[origin] = seq
+        clone_id = f"{origin}#clone{seq}"
+
+        # Partition outgoing mycelial tubes toward whichever daughter receptor aligns better with downstream partner
+        parent_tubes: Dict[str, float] = {}
+        clone_tubes: Dict[str, float] = {}
+        for target_id, weight in cell.tubes.items():
+            partner = self.cells.get(target_id)
+            if partner is None:
                 continue
-            overlap = dot(cell.receptor_vec, other.receptor_vec)
-            if overlap > 0.75:
-                weight = overlap - 0.75
-                for d in range(dim):
-                    repulsion[d] += weight * (other.receptor_vec[d] - cell.receptor_vec[d])
+            if float(np.dot(r_neg, partner.receptor_vec)) > float(np.dot(r_pos, partner.receptor_vec)):
+                clone_tubes[target_id] = weight
+            else:
+                parent_tubes[target_id] = weight
+        cell.tubes = parent_tubes
 
-        updated = [
-            cell.receptor_vec[d]
-            + self.drift_lr * payout * (q[d] - cell.receptor_vec[d])
-            - self.gause_repulsion * repulsion[d]
-            - self.honesty_spring * (cell.receptor_vec[d] - cell.core_vec[d])
-            for d in range(dim)
-        ]
-        cell.receptor_vec = normalize(updated)
+        clone = KnowledgeCell(
+            cell_id=clone_id,
+            content=cell.content,
+            core_vec=cell.core_vec,
+            receptor_vec=r_neg,
+            origin_id=origin,
+            generation=cell.generation,
+            motility=max(0.6, cell.motility),
+            energy=half_energy,
+            state=CellState.ACTIVE,
+            tubes=clone_tubes,
+            delta_energy=half_energy,
+        )
+        self.cells[clone_id] = clone
+        self._cache_dirty = True
+        return clone
 
-    def _percolate_to_spores(self, residual_q: Vector, leaked_budget: float) -> List[KnowledgeCell]:
-        """Rule 3b: Canopy-gap superbloom germination of dormant spores."""
+    # ------------------------------------------------------------------
+    # Rule 3: Physarum Tube Capacity, Nutrient Reflux, Rent & Spores
+    # ------------------------------------------------------------------
+
+    def _reinforce_tube(self, source: KnowledgeCell, target_id: str, flux: float) -> None:
+        """Superlinear Hill-type Physarum conductance growth with homeostatic capacity cap."""
+        if flux <= 0.0 or source.cell_id == target_id:
+            return
+        j_gamma = flux ** self.tube_gamma
+        k_gamma = self.tube_half_flux ** self.tube_gamma
+        delta_d = self.tube_growth_rate * (j_gamma / (k_gamma + j_gamma + 1e-12))
+        source.tubes[target_id] = source.tubes.get(target_id, 0.0) + delta_d
+        self._enforce_tube_capacity(source)
+
+    def _enforce_tube_capacity(self, cell: KnowledgeCell) -> None:
+        """Enforce max outgoing degree and total conductance budget sum_j D_ij <= C_max."""
+        if not cell.tubes:
+            return
+        if len(cell.tubes) > self.max_tubes_per_cell:
+            top_items = sorted(cell.tubes.items(), key=lambda kv: kv[1], reverse=True)[
+                : self.max_tubes_per_cell
+            ]
+            cell.tubes = dict(top_items)
+
+        total = sum(cell.tubes.values())
+        if total > self.max_tube_capacity and total > 1e-12:
+            scale = self.max_tube_capacity / total
+            for k in cell.tubes:
+                cell.tubes[k] *= scale
+
+    def _percolate_to_spores(
+        self,
+        residual_q: Vector,
+        leaked_budget: float,
+        visited_origins: set[str] | None = None,
+    ) -> List[KnowledgeCell]:
+        """Rule 3b: Vectorized canopy-gap superbloom germination of dormant spores."""
+        self._ensure_cache()
+        if not self._spore_cells:
+            return []
+
+        resonances = self._spore_cores @ residual_q
+        hit_indices = np.flatnonzero(resonances >= self.germination_threshold)
+        if hit_indices.size == 0:
+            return []
+
+        # Sort awakened spores by resonance descending
+        order = hit_indices[np.argsort(-resonances[hit_indices])]
         awakened: List[KnowledgeCell] = []
-        for c in self.cells.values():
-            if c.state == CellState.SPORE and dot(residual_q, c.core_vec) >= self.germination_threshold:
-                c.state = CellState.ACTIVE
-                c.energy = max(0.6, leaked_budget)
-                c.motility = 0.9
-                awakened.append(c)
-        awakened.sort(key=lambda cell: dot(residual_q, cell.core_vec), reverse=True)
+        for idx in order:
+            sp = self._spore_cells[int(idx)]
+            if visited_origins and sp.origin_id in visited_origins:
+                continue
+            sp.state = CellState.ACTIVE
+            sp.energy = max(0.6, leaked_budget)
+            sp.motility = 0.9
+            awakened.append(sp)
+
+        if awakened:
+            self._cache_dirty = True
         return awakened
 
-    def step_metabolism(self) -> None:
-        """Rule 3a: Mycelial nutrient reflux, congestion rent, and sporulation."""
-        active = [c for c in self.cells.values() if c.state == CellState.ACTIVE]
+    def step_metabolism(self, dt: float = 1.0, block_size: int = 1024) -> None:
+        """Rule 3: Wood-Wide-Web nutrient reflux, Physarum decay, and block-vectorized congestion rent."""
+        self._ensure_cache()
+        active = self._active_cells
+        if not active:
+            return
 
-        # Wood-Wide-Web nutrient reflux along mycelial tubes
+        # 1. Mycelial nutrient reflux & natural tube decay (-lambda * D_ij)
+        decay_factor = max(0.0, 1.0 - self.tube_decay * dt)
         for c in active:
             for target_id, weight in list(c.tubes.items()):
                 partner = self.cells.get(target_id)
                 if partner is None or partner.state != CellState.ACTIVE:
                     del c.tubes[target_id]
                     continue
-                flux = 0.08 * weight * (c.energy - partner.energy)
+                flux = self.mycelial_reflux_rate * dt * weight * (c.energy - partner.energy)
                 c.energy -= flux
                 partner.energy += flux
-                c.tubes[target_id] *= 0.96
-                if c.tubes[target_id] < 0.05:
-                    del c.tubes[target_id]
 
-        # Base metabolism + local similarity congestion rent
-        for c in active:
-            crowding = sum(
-                max(0.0, dot(c.receptor_vec, o.receptor_vec) - 0.7)
-                for o in active
-                if o.cell_id != c.cell_id
-            )
-            c.energy -= self.base_metabolism + self.congestion_rent * crowding
-            c.motility *= 0.92
-            c.delta_energy *= 0.85
+                new_w = weight * decay_factor
+                if new_w < self.min_tube_weight:
+                    del c.tubes[target_id]
+                else:
+                    c.tubes[target_id] = new_w
+
+        # 2. Block-vectorized similarity crowding (avoids O(N^2) Python loops & bounds peak memory)
+        n_active = len(active)
+        crowding = np.zeros(n_active, dtype=np.float32)
+        if n_active > 1:
+            receptors = self._active_receptors
+            for start in range(0, n_active, block_size):
+                end = min(n_active, start + block_size)
+                # (B, d) @ (d, N) -> (B, N)
+                sim_block = receptors[start:end] @ receptors.T
+                excess = np.maximum(0.0, sim_block - self.rent_threshold)
+                # Subtract self-similarity excess on the diagonal of this block
+                diag_excess = max(0.0, 1.0 - self.rent_threshold)
+                crowding[start:end] = np.sum(excess, axis=1) - diag_excess
+
+        # 3. Apply metabolism + congestion rent -> transition starved cells to dormant SPORE
+        sporulated = False
+        for idx, c in enumerate(active):
+            cost = dt * (self.base_metabolism + self.congestion_rent * max(0.0, float(crowding[idx])))
+            c.energy -= cost
+            c.motility *= 0.92 ** dt
+            c.delta_energy *= 0.85 ** dt
             if c.energy <= 0.0:
                 c.energy = 0.0
                 c.motility = 0.0
                 c.state = CellState.SPORE
                 c.tubes.clear()
+                c.shear_strain = 0.0
+                sporulated = True
 
-    def run_sleep_replay(self, prune_threshold: float = 0.12) -> int:
-        """Rule 4: Compress multi-hop chains A -> B -> C into direct bypasses A -> C and prune weak noise."""
+        if sporulated:
+            self._cache_dirty = True
+
+    # ------------------------------------------------------------------
+    # Rule 4: Sleep Replay & Synaptic Homeostasis Pruning
+    # ------------------------------------------------------------------
+
+    def run_sleep_replay(
+        self,
+        prune_threshold: float = 0.12,
+        downscale_factor: float = 0.85,
+        replay_delta_threshold: float = 0.10,
+    ) -> int:
+        """Rule 4: Compress multi-hop paths A -> B -> C into direct bypasses A -> C and downscale weak tubes."""
+        self._ensure_cache()
         bypasses_created = 0
-        active = [c for c in self.cells.values() if c.state == CellState.ACTIVE]
+        active = self._active_cells
 
         for a in active:
-            if a.delta_energy < 0.1:
+            if a.delta_energy < replay_delta_threshold:
                 continue
-            for b_id, w_ab in list(a.tubes.items()):
+            new_bypasses: Dict[str, float] = {}
+            for b_id, w_ab in a.tubes.items():
                 b = self.cells.get(b_id)
                 if b is None or b.state != CellState.ACTIVE or w_ab < 0.2:
                     continue
-                for c_id, w_bc in list(b.tubes.items()):
-                    if c_id != a.cell_id and w_bc >= 0.2 and c_id not in a.tubes:
-                        a.tubes[c_id] = min(1.5, 0.5 * min(w_ab, w_bc))
-                        bypasses_created += 1
+                for c_id, w_bc in b.tubes.items():
+                    c = self.cells.get(c_id)
+                    if (
+                        c is None
+                        or c.state != CellState.ACTIVE
+                        or c_id == a.cell_id
+                        or c.origin_id == a.origin_id
+                        or w_bc < 0.2
+                        or c_id in a.tubes
+                    ):
+                        continue
+                    candidate_w = 0.5 * min(w_ab, w_bc)
+                    if candidate_w > new_bypasses.get(c_id, 0.0):
+                        new_bypasses[c_id] = candidate_w
 
+            for c_id, w_ac in new_bypasses.items():
+                a.tubes[c_id] = w_ac
+                bypasses_created += 1
+            if new_bypasses:
+                self._enforce_tube_capacity(a)
+
+        # Synaptic homeostasis downscaling
         for cell in active:
             for target_id in list(cell.tubes.keys()):
-                cell.tubes[target_id] *= 0.85
+                cell.tubes[target_id] *= downscale_factor
                 if cell.tubes[target_id] < prune_threshold:
                     del cell.tubes[target_id]
 

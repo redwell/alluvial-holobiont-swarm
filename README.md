@@ -33,12 +33,13 @@
 ├── demo/
 │   └── simulator.html       # ブラウザ単体で動作するインタラクティブ群知能シミュレーター
 ├── src/
-│   └── ahs/                 # 最小プロトタイプ骨格（外部依存ゼロ）
+│   └── ahs/                 # NumPyベクトル演算コアエンジン
 │       ├── __init__.py
-│       ├── models.py        # KnowledgeCell / QueryPulse データモデル
-│       └── swarm.py         # 4つの局所ルールの最小リファレンスエンジン
+│       ├── models.py        # KnowledgeCell (不変核・可変表皮・双極子歪み) / QueryPulse
+│       └── swarm.py         # 4つの局所ルール・クローン種分化・粘菌容量制約エンジン
 └── tests/
-    └── test_swarm_smoke.py  # 局所ルールと創発挙動のスモークテスト
+    ├── test_swarm_smoke.py          # 基本創発挙動のスモークテスト
+    └── test_issue1_core_engine.py   # クローン種分化・パラメータ感度・大規模バッチ検証
 ```
 
 ## クイックスタート
@@ -50,8 +51,9 @@
 open demo/simulator.html
 ```
 
-### 2. コアエンジンのスモークテストを実行する
+### 2. セットアップとテストの実行
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+uv sync --python 3.13.5
+uv run pytest -v
 ```
