@@ -31,7 +31,7 @@ class AlluvialHolobiontSwarmSmokeTests(unittest.TestCase):
         swarm.dispatch_query(QueryPulse(drifted_query, budget=1.2))
         after_align = models.dot(cell.receptor_vec, models.normalize(drifted_query))
 
-        self.assertEqual(cell.core_vec, original_core)
+        self.assertEqual(cell.core_vec.tolist(), original_core)
         self.assertGreater(after_align, before_align)
 
     def test_sporulation_and_canopy_gap_superbloom(self) -> None:
