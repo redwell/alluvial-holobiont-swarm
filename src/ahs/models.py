@@ -4,26 +4,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-import math
-from typing import Dict, List
+from typing import Dict, Sequence, TypeAlias
+
+import numpy as np
+from numpy.typing import NDArray
 
 
-Vector = List[float]
+Vector: TypeAlias = NDArray[np.float32]
+VectorLike: TypeAlias = Sequence[float] | NDArray[np.floating]
 
 
-def dot(a: Vector, b: Vector) -> float:
-    return sum(x * y for x, y in zip(a, b))
+def as_float_vector(v: VectorLike) -> Vector:
+    arr = np.asarray(v, dtype=np.float32)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError(f"Expected non-empty 1D vector, got shape {arr.shape}")
+    return arr
 
 
-def norm(v: Vector) -> float:
-    return math.sqrt(sum(x * x for x in v))
+def dot(a: VectorLike, b: VectorLike) -> float:
+    va = np.asarray(a, dtype=np.float32)
+    vb = np.asarray(b, dtype=np.float32)
+    return float(np.dot(va, vb))
 
 
-def normalize(v: Vector) -> Vector:
-    n = norm(v)
+def norm(v: VectorLike) -> float:
+    arr = np.asarray(v, dtype=np.float32)
+    return float(np.linalg.norm(arr))
+
+
+def normalize(v: VectorLike) -> Vector:
+    arr = as_float_vector(v)
+    n = float(np.linalg.norm(arr))
     if n < 1e-12:
-        return [0.0 for _ in v]
-    return [x / n for x in v]
+        return np.zeros_like(arr, dtype=np.float32)
+    return (arr / n).astype(np.float32, copy=False)
 
 
 class CellState(str, Enum):
@@ -33,31 +47,62 @@ class CellState(str, Enum):
 
 @dataclass
 class KnowledgeCell:
-    """Autonomous document fragment governed purely by local rules."""
+    """Autonomous document fragment governed purely by local rules.
+
+    `core_vec` (k_i) is made read-only after normalization to guarantee
+    hallucination-free immutability of the source document representation,
+    while `receptor_vec` (r_i) plastically adapts to drifting queries.
+    """
 
     cell_id: str
     content: str
-    core_vec: Vector
-    receptor_vec: Vector = field(default_factory=list)
+    core_vec: VectorLike
+    receptor_vec: VectorLike | None = None
+    origin_id: str | None = None
+    generation: int = 0
     motility: float = 1.0
     energy: float = 1.0
     state: CellState = CellState.ACTIVE
     tubes: Dict[str, float] = field(default_factory=dict)
     delta_energy: float = 0.0
+    shear_strain: float = 0.0
+    mean_shear_vec: Vector | None = None
+    strain_dipole: Vector | None = None
 
     def __post_init__(self) -> None:
-        self.core_vec = normalize(self.core_vec)
-        if not self.receptor_vec:
-            self.receptor_vec = list(self.core_vec)
+        core = normalize(self.core_vec).copy()
+        core.flags.writeable = False
+        self.core_vec = core
+
+        if self.receptor_vec is None or len(self.receptor_vec) == 0:
+            self.receptor_vec = core.copy()
         else:
-            self.receptor_vec = normalize(self.receptor_vec)
+            self.receptor_vec = normalize(self.receptor_vec).copy()
+
+        if self.origin_id is None:
+            self.origin_id = self.cell_id
+
+        dim = core.shape[0]
+        if self.mean_shear_vec is None:
+            self.mean_shear_vec = np.zeros(dim, dtype=np.float32)
+        else:
+            self.mean_shear_vec = as_float_vector(self.mean_shear_vec).copy()
+
+        if self.strain_dipole is None:
+            self.strain_dipole = np.zeros(dim, dtype=np.float32)
+        else:
+            self.strain_dipole = as_float_vector(self.strain_dipole).copy()
+
+    @property
+    def dim(self) -> int:
+        return int(self.core_vec.shape[0])
 
 
 @dataclass
 class QueryPulse:
     """Demand current carrying an intent vector and attention bounty."""
 
-    vec: Vector
+    vec: VectorLike
     budget: float = 1.0
 
     def __post_init__(self) -> None:
