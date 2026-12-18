@@ -18,3 +18,7 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Local AHS runtime stores
+.ahs_store/
+

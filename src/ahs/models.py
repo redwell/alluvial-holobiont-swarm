@@ -107,3 +107,28 @@ class QueryPulse:
 
     def __post_init__(self) -> None:
         self.vec = normalize(self.vec)
+
+
+@dataclass
+class QueryHopProposal:
+    """Candidate hop proposed during phase-1 swarm routing prior to credit settlement."""
+
+    cell: KnowledgeCell
+    hop_query: Vector
+    pre_receptor: Vector
+    cos_align: float
+    proposed_payout: float
+    germinated_from_spore: bool = False
+
+
+@dataclass
+class QueryTrace:
+    """Two-phase routing trace connecting swarm retrieval to post-LLM credit assignment."""
+
+    initial_pulse: QueryPulse
+    proposals: list[QueryHopProposal] = field(default_factory=list)
+
+    @property
+    def cells(self) -> list[KnowledgeCell]:
+        return [p.cell for p in self.proposals]
+

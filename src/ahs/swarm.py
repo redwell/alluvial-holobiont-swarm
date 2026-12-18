@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
-from .models import CellState, KnowledgeCell, QueryPulse, Vector, VectorLike, normalize
+from .models import (
+    CellState,
+    KnowledgeCell,
+    QueryHopProposal,
+    QueryPulse,
+    QueryTrace,
+    Vector,
+    VectorLike,
+    normalize,
+)
 
 
 class AlluvialHolobiontSwarm:
@@ -187,15 +196,14 @@ class AlluvialHolobiontSwarm:
     # Rule 1 & Rule 2: Vectorized Query Dispatch, Plasticity & Speciation
     # ------------------------------------------------------------------
 
-    def dispatch_query(self, pulse: QueryPulse, max_hops: int = 3) -> List[KnowledgeCell]:
-        """Execute residual subcontracting, receptor plasticity, Physarum reinforcement, and speciation."""
+    def propose_chain(self, pulse: QueryPulse, max_hops: int = 3) -> QueryTrace:
+        """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards."""
         q: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
         if self._dim is not None and q.shape[0] != self._dim:
             raise ValueError(f"Query dimension {q.shape[0]} does not match swarm dimension {self._dim}")
 
         budget = float(pulse.budget)
-        chain: List[KnowledgeCell] = []
-        payouts: List[float] = []
+        proposals: List[QueryHopProposal] = []
         satisfied_basis: List[Vector] = []
         visited_cells: set[str] = set()
         visited_origins: set[str] = set()
@@ -205,23 +213,24 @@ class AlluvialHolobiontSwarm:
                 break
 
             self._ensure_cache()
+            prev_cell = proposals[-1].cell if proposals else None
             best_cell = self._select_best_active_cell(
                 q=q,
-                prev=chain[-1] if chain else None,
+                prev=prev_cell,
                 visited_cells=visited_cells,
                 visited_origins=visited_origins,
             )
 
+            germinated_flag = False
             if best_cell is None:
-                # Canopy Gap: unsatisfied residual percolates to deep Spore Bank
                 germinated = self._percolate_to_spores(q, budget, visited_origins)
                 if germinated:
                     best_cell = germinated[0]
+                    germinated_flag = True
                     self._ensure_cache()
                 else:
                     break
 
-            # Rule 1: Absorb satisfied component (via adapted receptor or core) & reward the cell
             pre_receptor = best_cell.receptor_vec.copy()
             cos_align = float(np.clip(np.dot(q, pre_receptor), -1.0, 1.0))
             receptor_absorption = max(0.0, cos_align)
@@ -229,30 +238,18 @@ class AlluvialHolobiontSwarm:
             fidelity = max(0.25, float(np.dot(pre_receptor, best_cell.core_vec)))
 
             effective_sufficiency = max(core_sufficiency, receptor_absorption * fidelity)
-            payout = budget * max(0.2, effective_sufficiency)
-            best_cell.energy += payout
-            best_cell.delta_energy += payout
+            proposed_payout = budget * max(0.2, effective_sufficiency)
 
-            # Rule 2a: Fluvial shear stress, bipolar strain tracking & receptor drift
-            shear = 1.0 - cos_align
-            best_cell.motility = min(1.0, best_cell.motility + 0.25 * shear)
-
-            self._accumulate_bipolar_strain(best_cell, q, cos_align, payout)
-            self._update_receptor_vectorized(best_cell, q, payout)
-
-            # Rule 3a: Physarum superlinear tube reinforcement along cooperative chain
-            if chain:
-                prev_cell = chain[-1]
-                prev_payout = payouts[-1]
-                flux = math.sqrt(prev_payout * payout)
-                self._reinforce_tube(prev_cell, best_cell.cell_id, flux)
-
-            # Rule 2b: Check polysemous clonal speciation
-            if self.enable_speciation:
-                self._maybe_speciate(best_cell)
-
-            chain.append(best_cell)
-            payouts.append(payout)
+            proposals.append(
+                QueryHopProposal(
+                    cell=best_cell,
+                    hop_query=q.copy(),
+                    pre_receptor=pre_receptor,
+                    cos_align=cos_align,
+                    proposed_payout=proposed_payout,
+                    germinated_from_spore=germinated_flag,
+                )
+            )
             visited_cells.add(best_cell.cell_id)
             if best_cell.origin_id is not None:
                 visited_origins.add(best_cell.origin_id)
@@ -277,7 +274,97 @@ class AlluvialHolobiontSwarm:
             q = (residual / res_norm).astype(np.float32, copy=False)
             budget *= 0.65
 
-        return chain
+        return QueryTrace(initial_pulse=pulse, proposals=proposals)
+
+    def settle_feedback(
+        self,
+        trace: QueryTrace,
+        adoption_weights: Mapping[str, float] | None = None,
+        *,
+        rejection_penalty: float = 0.08,
+        ltd_factor: float = 0.45,
+    ) -> Dict[str, float]:
+        """Phase 2 of credit-assigned retrieval: reward adopted cells and penalize cuckoo free-riders."""
+        settled_payouts: Dict[str, float] = {}
+        last_adopted_cell: KnowledgeCell | None = None
+        last_adopted_payout: float = 0.0
+
+        for idx, prop in enumerate(trace.proposals):
+            cell = prop.cell
+            if adoption_weights is None:
+                weight = 1.0
+            else:
+                if cell.cell_id in adoption_weights:
+                    weight = float(adoption_weights[cell.cell_id])
+                elif cell.origin_id and cell.origin_id in adoption_weights:
+                    weight = float(adoption_weights[cell.origin_id])
+                else:
+                    weight = 0.0
+            weight = max(0.0, min(2.0, weight))
+
+            if weight > 0.05:
+                payout = weight * prop.proposed_payout
+                cell.energy += payout
+                cell.delta_energy += payout
+
+                shear = 1.0 - prop.cos_align
+                cell.motility = min(1.0, cell.motility + 0.25 * shear)
+
+                self._accumulate_bipolar_strain(cell, prop.hop_query, prop.cos_align, payout)
+                self._update_receptor_vectorized(cell, prop.hop_query, payout)
+
+                if last_adopted_cell is not None and last_adopted_cell.cell_id != cell.cell_id:
+                    flux = math.sqrt(last_adopted_payout * payout)
+                    self._reinforce_tube(last_adopted_cell, cell.cell_id, flux)
+
+                last_adopted_cell = cell
+                last_adopted_payout = payout
+                settled_payouts[cell.cell_id] = payout
+
+                if self.enable_speciation:
+                    self._maybe_speciate(cell)
+            else:
+                settled_payouts[cell.cell_id] = 0.0
+                if idx > 0:
+                    upstream = trace.proposals[idx - 1].cell
+                    if cell.cell_id in upstream.tubes:
+                        new_w = upstream.tubes[cell.cell_id] * ltd_factor
+                        if new_w < self.min_tube_weight:
+                            del upstream.tubes[cell.cell_id]
+                        else:
+                            upstream.tubes[cell.cell_id] = new_w
+
+                if prop.germinated_from_spore:
+                    cell.energy = 0.0
+                    cell.motility = 0.0
+                    cell.state = CellState.SPORE
+                    self._cache_dirty = True
+                else:
+                    recoil = normalize(
+                        cell.receptor_vec + 2.5 * self.honesty_spring * (cell.core_vec - cell.receptor_vec)
+                    )
+                    cell.receptor_vec = recoil
+                    self._ensure_cache()
+                    c_idx = self._active_index.get(cell.cell_id)
+                    if c_idx is not None:
+                        self._active_receptors[c_idx] = recoil
+
+                    cell.energy -= rejection_penalty
+                    if cell.energy <= 0.0:
+                        cell.energy = 0.0
+                        cell.motility = 0.0
+                        cell.state = CellState.SPORE
+                        cell.tubes.clear()
+                        cell.shear_strain = 0.0
+                        self._cache_dirty = True
+
+        return settled_payouts
+
+    def dispatch_query(self, pulse: QueryPulse, max_hops: int = 3) -> List[KnowledgeCell]:
+        """Single-call open-loop query dispatch (equivalent to propose_chain + full settlement)."""
+        trace = self.propose_chain(pulse, max_hops=max_hops)
+        self.settle_feedback(trace, adoption_weights=None)
+        return trace.cells
 
     def _select_best_active_cell(
         self,
