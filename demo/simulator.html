@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Alluvial Holobiont Swarm (AHS) — Interactive Simulator</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --accent: #a855f7;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --c1: #38bdf8;
+      --c2: #34d399;
+      --c3: #f59e0b;
+      --c4: #c084fc;
+      --c5: #fb7185;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --border: #cbd5e1;
+        --fg: #0f172a;
+        --muted: #64748b;
+        --primary: #0284c7;
+        --accent: #7e22ce;
+        --success: #16a34a;
+        --warning: #d97706;
+        --c1: #0284c7;
+        --c2: #059669;
+        --c3: #d97706;
+        --c4: #9333ea;
+        --c5: #e11d48;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      user-select: none;
+    }
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    header h1 {
+      margin: 0 0 4px 0;
+      font-size: 18px;
+    }
+    header p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    button {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.85; }
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .toast {
+      pointer-events: none;
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      opacity: 0.92;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .legend-items {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Alluvial Holobiont Swarm (AHS) — 群知能ナレッジ・シミュレーター</h1>
+      <p>残差下請け連鎖 × 河川せん断侵食 × 菌根栄養還流・休眠胞子スーパーブルーム × 睡眠リプレイ</p>
+    </header>
+
+    <div class="toolbar">
+      <div class="controls">
+        <button id="btnAddDocs" type="button">＋新着文書流入</button>
+        <button id="btnDrift" type="button">↻ クエリ急変（ドリフト）</button>
+        <button id="btnSleep" type="button">🌙 睡眠リプレイ</button>
+        <label style="display:inline-flex;align-items:center;gap:5px;color:var(--muted);cursor:pointer;">
+          <input id="chkAutoDrift" type="checkbox" checked />
+          <span>自動漂流</span>
+        </label>
+      </div>
+      <div id="statsReadout" class="mono" style="color:var(--muted);">現役:0 | 胞子:0 | 菌糸:0</div>
+    </div>
+
+    <div id="canvasWrap" class="canvas-wrap">
+      <canvas id="simCanvas"></canvas>
+      <div id="toastBadge" class="toast">盤面をクリック/ドラッグしてクエリ水流（需要）をドリフト</div>
+    </div>
+
+    <div class="legend">
+      <div class="legend-items">
+        <span><span class="dot" style="background:var(--primary);"></span>現役知識セル（色＝専門核、線＝表皮スピン）</span>
+        <span><span class="dot" style="border:1px dashed var(--muted);"></span>休眠胞子（維持費ゼロ）</span>
+        <span><span style="display:inline-block;width:14px;height:2px;background:var(--success);vertical-align:middle;margin-right:5px;"></span>共生菌糸 / 破線＝睡眠バイパス</span>
+      </div>
+      <span id="phaseLabel" class="mono" style="color:var(--fg);">位相: 覚醒</span>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('simCanvas');
+      const wrap = document.getElementById('canvasWrap');
+      const statsEl = document.getElementById('statsReadout');
+      const phaseEl = document.getElementById('phaseLabel');
+      const toastEl = document.getElementById('toastBadge');
+      const chkAutoDrift = document.getElementById('chkAutoDrift');
+      const ctx = canvas.getContext('2d');
+
+      const LOGICAL_H = 440;
+      let W = 800;
+      let H = LOGICAL_H;
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      function getPalette() {
+        const s = getComputedStyle(document.documentElement);
+        const pick = (k) => s.getPropertyValue(k).trim();
+        return {
+          fg: pick('--fg'),
+          muted: pick('--muted'),
+          primary: pick('--primary'),
+          accent: pick('--accent'),
+          success: pick('--success'),
+          warning: pick('--warning'),
+          series: [pick('--c1'), pick('--c2'), pick('--c3'), pick('--c4'), pick('--c5')]
+        };
+      }
+      let palette = getPalette();
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { palette = getPalette(); });
+
+      const cells = [];
+      const tubes = new Map();
+      const packets = [];
+      const ripples = [];
+
+      let nextId = 1;
+      let queryFocus = { x: 0.35, y: 0.45, vx: 0.0008, vy: 0.0006, angle: 0.4 };
+      let isPointerDown = false;
+      let sleepTimer = 0;
+      let tick = 0;
+
+      function createCell(nx, ny, topicIdx, isNew = false) {
+        const angle = (topicIdx / 5) * Math.PI * 2 + (Math.random() - 0.5) * 0.55;
+        cells.push({
+          id: nextId++,
+          kx: Math.max(0.06, Math.min(0.94, nx)),
+          ky: Math.max(0.08, Math.min(0.92, ny)),
+          kAngle: angle,
+          topic: topicIdx,
+          x: Math.max(0.05, Math.min(0.95, nx + (isNew ? (Math.random() - 0.5) * 0.12 : 0))),
+          y: Math.max(0.07, Math.min(0.93, ny + (isNew ? (Math.random() - 0.5) * 0.12 : 0))),
+          rAngle: angle,
+          mu: isNew ? 1.0 : 0.35,
+          energy: isNew ? 0.85 : 0.42 + Math.random() * 0.45,
+          state: 'ACTIVE',
+          lastFired: -999,
+          deltaE: isNew ? 0.7 : 0,
+          isNewBadge: isNew ? 90 : 0
+        });
+      }
+
+      function initWorld() {
+        const centers = [
+          { x: 0.24, y: 0.34, t: 0 },
+          { x: 0.50, y: 0.28, t: 1 },
+          { x: 0.76, y: 0.38, t: 2 },
+          { x: 0.34, y: 0.73, t: 3 },
+          { x: 0.70, y: 0.74, t: 4 }
+        ];
+        centers.forEach((c) => {
+          for (let k = 0; k < 16; k++) {
+            const r = 0.03 + Math.random() * 0.14;
+            const a = Math.random() * Math.PI * 2;
+            createCell(c.x + Math.cos(a) * r, c.y + Math.sin(a) * r, c.t, false);
+          }
+        });
+        cells.forEach((cell) => {
+          if (Math.hypot(cell.x - queryFocus.x, cell.y - queryFocus.y) > 0.48 && Math.random() < 0.65) {
+            cell.energy = 0;
+            cell.state = 'SPORE';
+            cell.mu = 0;
+          }
+        });
+      }
+
+      function resize() {
+        const rect = wrap.getBoundingClientRect();
+        W = Math.max(320, Math.floor(rect.width));
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = W * dpr;
+        canvas.height = H * dpr;
+        canvas.style.height = H + 'px';
+      }
+      new ResizeObserver(resize).observe(wrap);
+      resize();
+      initWorld();
+
+      const tubeKey = (a, b) => (a.id < b.id ? `${a.id}-${b.id}` : `${b.id}-${a.id}`);
+
+      function reinforceTube(a, b, amount, isBypass = false) {
+        if (a.id === b.id || a.state !== 'ACTIVE' || b.state !== 'ACTIVE') return;
+        const key = tubeKey(a, b);
+        let t = tubes.get(key);
+        if (!t) {
+          if (tubes.size > 200) return;
+          t = { a, b, weight: 0.08, bypass: isBypass, flash: 1.0 };
+          tubes.set(key, t);
+        }
+        t.weight = Math.min(1.0, t.weight + amount * (1 + 0.6 * t.weight));
+        if (isBypass) t.bypass = true;
+        t.flash = 1.0;
+      }
+
+      function spawnQueryPacket() {
+        const qAngle = queryFocus.angle + (Math.random() - 0.5) * 0.8;
+        packets.push({
+          x: Math.max(0.03, Math.min(0.97, queryFocus.x + (Math.random() - 0.5) * 0.05)),
+          y: Math.max(0.05, Math.min(0.95, queryFocus.y + (Math.random() - 0.5) * 0.05)),
+          vx: Math.cos(qAngle) * 0.005,
+          vy: Math.sin(qAngle) * 0.005,
+          qAngle,
+          budget: 1.0,
+          hops: 0,
+          visitedTopics: new Set(),
+          lastCell: null,
+          life: 52
+        });
+      }
+
+      function triggerSleepReplay() {
+        sleepTimer = 120;
+        toastEl.textContent = '🌙 睡眠リプレイ中：多段経路を直結バイパス化し、微弱ノイズ菌糸を剪定';
+        const adj = new Map();
+        for (const t of tubes.values()) {
+          if (t.weight > 0.24 && t.a.state === 'ACTIVE' && t.b.state === 'ACTIVE') {
+            if (!adj.has(t.a)) adj.set(t.a, []);
+            if (!adj.has(t.b)) adj.set(t.b, []);
+            adj.get(t.a).push(t.b);
+            adj.get(t.b).push(t.a);
+          }
+        }
+        let created = 0;
+        for (const [mid, neighbors] of adj.entries()) {
+          if (neighbors.length >= 2 && mid.deltaE > 0.05) {
+            for (let i = 0; i < neighbors.length - 1 && created < 16; i++) {
+              const c1 = neighbors[i];
+              const c2 = neighbors[i + 1];
+              if (c1.topic !== c2.topic && !tubes.has(tubeKey(c1, c2))) {
+                reinforceTube(c1, c2, 0.48, true);
+                created++;
+              }
+            }
+          }
+        }
+        for (const [k, t] of tubes.entries()) {
+          t.weight *= t.bypass ? 0.94 : 0.72;
+          if (t.weight < 0.14) tubes.delete(k);
+        }
+      }
+
+      function step() {
+        tick++;
+        if (sleepTimer > 0) {
+          sleepTimer--;
+          phaseEl.textContent = '位相: 🌙 睡眠リプレイ（バイパス結晶化・剪定）';
+        } else {
+          phaseEl.textContent = '位相: 覚醒（残差水流・せん断蛇行・菌根還流）';
+        }
+
+        if (chkAutoDrift.checked && !isPointerDown && sleepTimer === 0) {
+          queryFocus.x += queryFocus.vx;
+          queryFocus.y += queryFocus.vy;
+          queryFocus.angle += 0.015;
+          if (queryFocus.x < 0.14 || queryFocus.x > 0.86) queryFocus.vx *= -1;
+          if (queryFocus.y < 0.16 || queryFocus.y > 0.84) queryFocus.vy *= -1;
+        }
+
+        if (sleepTimer === 0 && tick % 2 === 0) spawnQueryPacket();
+
+        for (let pIdx = packets.length - 1; pIdx >= 0; pIdx--) {
+          const p = packets[pIdx];
+          if (--p.life <= 0 || p.budget < 0.12) {
+            packets.splice(pIdx, 1);
+            continue;
+          }
+
+          let bestTarget = null;
+          let bestScore = -1;
+          for (const c of cells) {
+            if (c.state !== 'ACTIVE' || c === p.lastCell) continue;
+            const d = Math.hypot(c.x - p.x, c.y - p.y);
+            if (d > 0.20) continue;
+            const novelty = p.visitedTopics.has(c.topic) ? 0.18 : 1.35;
+            const align = 0.65 + 0.35 * Math.cos(c.rAngle - p.qAngle);
+            const score = (novelty * align * (0.4 + c.energy)) / (d + 0.025);
+            if (score > bestScore) { bestScore = score; bestTarget = c; }
+          }
+
+          if (bestTarget) {
+            const dx = bestTarget.x - p.x;
+            const dy = bestTarget.y - p.y;
+            const dist = Math.hypot(dx, dy) + 1e-5;
+            p.vx = p.vx * 0.55 + (dx / dist) * 0.012;
+            p.vy = p.vy * 0.55 + (dy / dist) * 0.012;
+
+            if (dist < 0.03) {
+              const isNovel = !p.visitedTopics.has(bestTarget.topic);
+              const payout = p.budget * (isNovel ? 0.52 : 0.08);
+              bestTarget.energy = Math.min(1.35, bestTarget.energy + payout);
+              bestTarget.deltaE = Math.min(1.0, bestTarget.deltaE + payout);
+              bestTarget.lastFired = tick;
+              bestTarget.mu = Math.min(1.0, bestTarget.mu + 0.22 * (1 - Math.cos(p.qAngle - bestTarget.rAngle)));
+              bestTarget.rAngle += 0.24 * Math.atan2(Math.sin(p.qAngle - bestTarget.rAngle), Math.cos(p.qAngle - bestTarget.rAngle));
+              if (p.lastCell) reinforceTube(p.lastCell, bestTarget, isNovel ? 0.28 : 0.06, false);
+              p.lastCell = bestTarget;
+              p.visitedTopics.add(bestTarget.topic);
+              p.qAngle += 1.25;
+              p.budget *= 0.62;
+              if (++p.hops >= 3) { packets.splice(pIdx, 1); continue; }
+            }
+          } else if (p.hops === 0 && p.life < 40) {
+            let bloomed = 0;
+            for (const sp of cells) {
+              if (sp.state === 'SPORE' && Math.hypot(sp.x - p.x, sp.y - p.y) < 0.16) {
+                sp.state = 'ACTIVE';
+                sp.energy = 0.78;
+                sp.mu = 0.85;
+                sp.rAngle = p.qAngle;
+                sp.lastFired = tick;
+                bloomed++;
+              }
+            }
+            if (bloomed > 0) {
+              ripples.push({ x: p.x, y: p.y, r: 0.01, alpha: 0.9 });
+              toastEl.textContent = `🌱 林冠ギャップ発芽！未充足クエリが深層に到達し、休眠胞子 ${bloomed} 個がスーパーブルーム復帰`;
+              packets.splice(pIdx, 1);
+              continue;
+            }
+          }
+          p.x += p.vx;
+          p.y += p.vy;
+        }
+
+        for (const [k, t] of tubes.entries()) {
+          if (t.a.state !== 'ACTIVE' || t.b.state !== 'ACTIVE') { tubes.delete(k); continue; }
+          const flux = 0.016 * t.weight * (t.a.energy - t.b.energy);
+          t.a.energy -= flux;
+          t.b.energy += flux;
+          t.flash = Math.max(0, t.flash - 0.04);
+          t.weight -= sleepTimer > 0 ? 0.0005 : 0.0018;
+          if (t.weight <= 0.05) tubes.delete(k);
+        }
+
+        for (let i = 0; i < cells.length; i++) {
+          const c = cells[i];
+          if (c.isNewBadge > 0) c.isNewBadge--;
+          c.deltaE *= 0.985;
+          if (c.state === 'SPORE') {
+            c.x += (c.kx - c.x) * 0.02;
+            c.y += (c.ky - c.y) * 0.02;
+            continue;
+          }
+          let repX = 0, repY = 0, sameCrowding = 0, alignedCrowding = 0;
+          for (let j = 0; j < cells.length; j++) {
+            if (i === j || cells[j].state !== 'ACTIVE') continue;
+            const o = cells[j];
+            const dx = c.x - o.x, dy = c.y - o.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < 0.016 && d2 > 1e-7) {
+              const d = Math.sqrt(d2);
+              const force = ((0.125 - d) * 0.018 * (c.topic === o.topic ? 1.8 : 0.65)) / (d + 0.01);
+              repX += dx * force;
+              repY += dy * force;
+              if (c.topic === o.topic && d < 0.09) sameCrowding += (0.09 - d) * 11.0;
+              if (Math.cos(c.rAngle - o.rAngle) > 0.5) alignedCrowding += 0.25;
+            }
+          }
+          const qdx = queryFocus.x - c.x, qdy = queryFocus.y - c.y;
+          const qDist = Math.hypot(qdx, qdy);
+          const pull = (qDist < 0.34 && sleepTimer === 0) ? 0.0042 * (1 - qDist / 0.34) : 0;
+          c.rAngle += 0.015 * Math.atan2(Math.sin(c.kAngle - c.rAngle), Math.cos(c.kAngle - c.rAngle));
+          c.mu = Math.max(0.12, Math.min(1.0, c.mu * (0.985 - 0.01 * alignedCrowding) + (qDist < 0.22 ? 0.012 : 0)));
+          c.x = Math.max(0.04, Math.min(0.96, c.x + c.mu * (repX + qdx * pull + (c.kx - c.x) * 0.014)));
+          c.y = Math.max(0.06, Math.min(0.94, c.y + c.mu * (repY + qdy * pull + (c.ky - c.y) * 0.014)));
+
+          const rent = 0.00095 + 0.0011 * sameCrowding;
+          c.energy -= sleepTimer > 0 ? rent * 0.3 : rent;
+          if (c.energy <= 0.02) { c.energy = 0; c.state = 'SPORE'; c.mu = 0; }
+        }
+
+        for (let r = ripples.length - 1; r >= 0; r--) {
+          ripples[r].r += 0.006;
+          ripples[r].alpha -= 0.03;
+          if (ripples[r].alpha <= 0) ripples.splice(r, 1);
+        }
+
+        if (tick % 8 === 0) {
+          const activeCount = cells.filter((c) => c.state === 'ACTIVE').length;
+          statsEl.textContent = `現役:${activeCount} | 胞子:${cells.length - activeCount} | 菌糸:${tubes.size}`;
+        }
+      }
+
+      function draw() {
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, W, H);
+
+        if (sleepTimer > 0) {
+          ctx.fillStyle = palette.accent;
+          ctx.globalAlpha = 0.06;
+          ctx.fillRect(0, 0, W, H);
+          ctx.globalAlpha = 1;
+        }
+
+        const qx = queryFocus.x * W, qy = queryFocus.y * H;
+        ctx.save();
+        ctx.strokeStyle = palette.primary;
+        ctx.globalAlpha = sleepTimer > 0 ? 0.15 : 0.35;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.arc(qx, qy, 42 + Math.sin(tick * 0.08) * 3, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = palette.primary;
+        ctx.globalAlpha = 0.8;
+        ctx.font = '12px sans-serif';
+        ctx.fillText('クエリ水流', Math.min(W - 72, Math.max(8, qx - 30)), Math.max(18, qy - 48));
+        ctx.restore();
+
+        for (const rp of ripples) {
+          ctx.save();
+          ctx.strokeStyle = palette.warning;
+          ctx.globalAlpha = Math.max(0, rp.alpha);
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(rp.x * W, rp.y * H, rp.r * Math.min(W, H * 1.5), 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        for (const t of tubes.values()) {
+          ctx.save();
+          ctx.strokeStyle = t.bypass ? palette.warning : palette.success;
+          ctx.globalAlpha = Math.min(0.85, 0.15 + t.weight * 0.6 + t.flash * 0.25);
+          ctx.lineWidth = t.bypass ? 1.8 + t.weight * 1.6 : 0.9 + t.weight * 2.4;
+          if (t.bypass) ctx.setLineDash([5, 3]);
+          ctx.beginPath();
+          ctx.moveTo(t.a.x * W, t.a.y * H);
+          ctx.lineTo(t.b.x * W, t.b.y * H);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        for (const c of cells) {
+          const cx = c.x * W, cy = c.y * H;
+          const color = palette.series[c.topic % palette.series.length];
+          if (c.state === 'SPORE') {
+            ctx.save();
+            ctx.strokeStyle = palette.muted;
+            ctx.globalAlpha = 0.45;
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+            continue;
+          }
+          const radius = 4.5 + Math.min(5, c.energy * 3.8);
+          ctx.save();
+          ctx.fillStyle = color;
+          ctx.globalAlpha = tick - c.lastFired < 14 ? 1.0 : 0.8;
+          ctx.beginPath();
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = palette.fg;
+          ctx.globalAlpha = 0.7;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(c.rAngle) * (radius + 4), cy + Math.sin(c.rAngle) * (radius + 4));
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        for (const p of packets) {
+          ctx.save();
+          ctx.fillStyle = p.hops > 0 ? palette.warning : palette.primary;
+          ctx.globalAlpha = 0.88;
+          ctx.beginPath();
+          ctx.arc(p.x * W, p.y * H, p.hops > 0 ? 2.8 : 2.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      function loop() { step(); draw(); requestAnimationFrame(loop); }
+      requestAnimationFrame(loop);
+
+      function updateQueryFromEvent(e) {
+        const rect = canvas.getBoundingClientRect();
+        const nx = (e.clientX - rect.left) / rect.width;
+        const ny = (e.clientY - rect.top) / rect.height;
+        if (Math.hypot(nx - queryFocus.x, ny - queryFocus.y) > 0.005) {
+          queryFocus.angle = Math.atan2(ny - queryFocus.y, nx - queryFocus.x);
+        }
+        queryFocus.x = Math.max(0.05, Math.min(0.95, nx));
+        queryFocus.y = Math.max(0.07, Math.min(0.93, ny));
+        for (let k = 0; k < 4; k++) spawnQueryPacket();
+      }
+
+      canvas.addEventListener('pointerdown', (e) => {
+        isPointerDown = true;
+        canvas.setPointerCapture(e.pointerId);
+        sleepTimer = 0;
+        updateQueryFromEvent(e);
+      });
+      canvas.addEventListener('pointermove', (e) => { if (isPointerDown) updateQueryFromEvent(e); });
+      canvas.addEventListener('pointerup', () => { isPointerDown = false; });
+
+      document.getElementById('btnAddDocs').addEventListener('click', () => {
+        while (cells.length > 130) {
+          const spIdx = cells.findIndex((c) => c.state === 'SPORE');
+          if (spIdx >= 0) cells.splice(spIdx, 1); else break;
+        }
+        for (let k = 0; k < 15; k++) {
+          const near = Math.random() < 0.65;
+          createCell(
+            near ? queryFocus.x + (Math.random() - 0.5) * 0.28 : 0.1 + Math.random() * 0.8,
+            near ? queryFocus.y + (Math.random() - 0.5) * 0.28 : 0.15 + Math.random() * 0.7,
+            Math.floor(Math.random() * 5),
+            true
+          );
+        }
+        toastEl.textContent = '📄 新着文書15件を無索引で放流！残差ニッチへ遊泳堆積し、重複古参セルは胞子化';
+      });
+
+      document.getElementById('btnDrift').addEventListener('click', () => {
+        sleepTimer = 0;
+        const spores = cells.filter((c) => c.state === 'SPORE');
+        if (spores.length > 6 && Math.random() < 0.65) {
+          const pick = spores[Math.floor(Math.random() * spores.length)];
+          queryFocus.x = pick.x;
+          queryFocus.y = pick.y;
+        } else {
+          queryFocus.x = 0.15 + Math.random() * 0.7;
+          queryFocus.y = 0.18 + Math.random() * 0.64;
+        }
+        queryFocus.angle = Math.random() * Math.PI * 2;
+        for (let k = 0; k < 8; k++) spawnQueryPacket();
+        toastEl.textContent = '🌊 クエリ関心が急変！せん断応力で川が蛇行し、休眠領域でギャップ発芽が連鎖';
+      });
+
+      document.getElementById('btnSleep').addEventListener('click', triggerSleepReplay);
+    })();
+  </script>
+</body>
+</html>
