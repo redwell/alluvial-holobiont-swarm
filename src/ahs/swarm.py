@@ -49,6 +49,7 @@ class AlluvialHolobiontSwarm:
         rent_threshold: float = 0.70,
         canopy_absorption_threshold: float = 0.18,
         germination_threshold: float = 0.35,
+        max_germinate_per_pulse: int = 4,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
         self._dim: int | None = None
@@ -81,6 +82,7 @@ class AlluvialHolobiontSwarm:
         self.rent_threshold = rent_threshold
         self.canopy_absorption_threshold = canopy_absorption_threshold
         self.germination_threshold = germination_threshold
+        self.max_germinate_per_pulse = max_germinate_per_pulse
 
         # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
         self._cache_dirty: bool = True
@@ -194,6 +196,7 @@ class AlluvialHolobiontSwarm:
         budget = float(pulse.budget)
         chain: List[KnowledgeCell] = []
         payouts: List[float] = []
+        satisfied_basis: List[Vector] = []
         visited_cells: set[str] = set()
         visited_origins: set[str] = set()
 
@@ -218,14 +221,19 @@ class AlluvialHolobiontSwarm:
                 else:
                     break
 
-            # Rule 1: Absorb satisfied core component & reward the cell
-            sufficiency = max(0.0, float(np.dot(q, best_cell.core_vec)))
-            payout = budget * max(0.2, sufficiency)
+            # Rule 1: Absorb satisfied component (via adapted receptor or core) & reward the cell
+            pre_receptor = best_cell.receptor_vec.copy()
+            cos_align = float(np.clip(np.dot(q, pre_receptor), -1.0, 1.0))
+            receptor_absorption = max(0.0, cos_align)
+            core_sufficiency = max(0.0, float(np.dot(q, best_cell.core_vec)))
+            fidelity = max(0.25, float(np.dot(pre_receptor, best_cell.core_vec)))
+
+            effective_sufficiency = max(core_sufficiency, receptor_absorption * fidelity)
+            payout = budget * max(0.2, effective_sufficiency)
             best_cell.energy += payout
             best_cell.delta_energy += payout
 
             # Rule 2a: Fluvial shear stress, bipolar strain tracking & receptor drift
-            cos_align = float(np.clip(np.dot(q, best_cell.receptor_vec), -1.0, 1.0))
             shear = 1.0 - cos_align
             best_cell.motility = min(1.0, best_cell.motility + 0.25 * shear)
 
@@ -249,8 +257,20 @@ class AlluvialHolobiontSwarm:
             if best_cell.origin_id is not None:
                 visited_origins.add(best_cell.origin_id)
 
-            # Refract query vector into unsatisfied orthogonal residual
-            residual = q - sufficiency * best_cell.core_vec
+            # Refract query vector via Gram-Schmidt orthogonalization against all satisfied cores & current receptor
+            basis_cand = best_cell.core_vec.astype(np.float32, copy=True)
+            for b_vec in satisfied_basis:
+                basis_cand = basis_cand - float(np.dot(basis_cand, b_vec)) * b_vec
+            b_norm = float(np.linalg.norm(basis_cand))
+            if b_norm > 1e-6:
+                satisfied_basis.append((basis_cand / b_norm).astype(np.float32, copy=False))
+
+            residual = q.copy()
+            if receptor_absorption > core_sufficiency:
+                residual = residual - receptor_absorption * pre_receptor
+            for b_vec in satisfied_basis:
+                proj = float(np.dot(residual, b_vec))
+                residual = residual - proj * b_vec
             res_norm = float(np.linalg.norm(residual))
             if res_norm < 0.15:
                 break
@@ -484,6 +504,8 @@ class AlluvialHolobiontSwarm:
             sp.energy = max(0.6, leaked_budget)
             sp.motility = 0.9
             awakened.append(sp)
+            if len(awakened) >= self.max_germinate_per_pulse:
+                break
 
         if awakened:
             self._cache_dirty = True

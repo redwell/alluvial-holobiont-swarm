@@ -29,17 +29,20 @@
 ├── README.md
 ├── pyproject.toml
 ├── docs/
-│   └── architecture.md      # 数理モデル・創発現象・3領域統合の詳細設計書
+│   ├── architecture.md      # 数理モデル・創発現象・3領域統合の詳細設計書
+│   └── benchmark_report.md  # クエリ・ドリフト＆動的文書流入ベンチマーク実測レポート
 ├── demo/
 │   └── simulator.html       # ブラウザ単体で動作するインタラクティブ群知能シミュレーター
 ├── src/
-│   └── ahs/                 # NumPyベクトル演算コアエンジン
+│   └── ahs/                 # NumPyベクトル演算コアエンジン & ベンチマークスイート
 │       ├── __init__.py
 │       ├── models.py        # KnowledgeCell (不変核・可変表皮・双極子歪み) / QueryPulse
-│       └── swarm.py         # 4つの局所ルール・クローン種分化・粘菌容量制約エンジン
+│       ├── swarm.py         # 4つの局所ルール・クローン種分化・粘菌容量制約エンジン
+│       └── benchmarks/      # Static Top-K / Recency / Graph+MMR との比較評価スイート
 └── tests/
     ├── test_swarm_smoke.py          # 基本創発挙動のスモークテスト
-    └── test_issue1_core_engine.py   # クローン種分化・パラメータ感度・大規模バッチ検証
+    ├── test_issue1_core_engine.py   # クローン種分化・パラメータ感度・大規模バッチ検証
+    └── test_issue2_benchmarks.py    # 4大指標ベンチマーク再現性・優位性テスト
 ```
 
 ## クイックスタート
@@ -57,3 +60,10 @@ open demo/simulator.html
 uv sync --python 3.13.5
 uv run pytest -v
 ```
+
+### 3. クエリ・ドリフト＆動的流入ベンチマークの実行
+
+```bash
+uv run python -m ahs.benchmarks --markdown-out docs/benchmark_report.md
+```
+最新の実測比較結果は [docs/benchmark_report.md](docs/benchmark_report.md) を参照してください。
