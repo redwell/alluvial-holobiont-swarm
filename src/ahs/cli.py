@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .env import load_dotenv
 from .llm import (
     ExtractiveCitationGenerator,
     GeminiChatGenerator,
@@ -15,15 +16,24 @@ from .llm import (
     OpenAIChatGenerator,
 )
 from .pipeline import AHSRAGPipeline
+from .storage import SwarmSnapshotStore
 
 
-def _build_providers(provider: str, dim: int) -> tuple[Embedder, LLMGenerator]:
+def _build_providers(provider: str, dim: int | None, store_dir: Path) -> tuple[Embedder, LLMGenerator]:
+    load_dotenv()
+    resolved_dim = dim
+    if resolved_dim is None:
+        store = SwarmSnapshotStore(store_dir)
+        if store.vault_meta_path.exists():
+            meta = json.loads(store.vault_meta_path.read_text(encoding="utf-8"))
+            resolved_dim = int(meta.get("dim") or 0) or None
+
     if provider == "local":
-        return LocalHashingEmbedder(dim=dim), ExtractiveCitationGenerator()
+        return LocalHashingEmbedder(dim=resolved_dim or 256), ExtractiveCitationGenerator()
     if provider == "openai":
-        return OpenAIEmbedder(dim=dim), OpenAIChatGenerator()
+        return OpenAIEmbedder(dim=resolved_dim or 1536), OpenAIChatGenerator()
     if provider == "gemini":
-        return GeminiEmbedder(dim=dim), GeminiChatGenerator()
+        return GeminiEmbedder(dim=resolved_dim or 768), GeminiChatGenerator()
     raise ValueError(f"Unknown provider: {provider}")
 
 
@@ -47,8 +57,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--dim",
         type=int,
-        default=256,
-        help="Embedding dimension when initializing a new store (default: 256)",
+        default=None,
+        help="Embedding dimension (defaults to existing store dim, or 256 local / 1536 openai / 768 gemini)",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -66,7 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser("status", help="Display swarm health, active cells, spores, and mycelial tubes")
 
     args = parser.parse_args(argv)
-    embedder, generator = _build_providers(args.provider, args.dim)
+    embedder, generator = _build_providers(args.provider, args.dim, args.store)
     pipeline = AHSRAGPipeline.open_or_create(
         args.store,
         embedder=embedder,

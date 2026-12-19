@@ -23,6 +23,7 @@ from ahs import (
     SwarmSnapshotStore,
 )
 from ahs.cli import main as cli_main
+from ahs.env import load_dotenv, resolve_openai_api_key
 
 
 def test_markdown_chunker_preserves_breadcrumbs_and_splits() -> None:
@@ -214,3 +215,16 @@ def test_cli_end_to_end_workflow(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "Ingested 1 chunks" in out
     assert "ADOPTED" in out
     assert '"unique_origins": 1' in out
+
+
+def test_dotenv_loader_supports_openai_and_open_ai_key_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPEN_AI_KEY", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OPEN_AI_KEY='sk-alias-from-dotenv'\n", encoding="utf-8")
+    load_dotenv(env_file, override=True)
+
+    assert resolve_openai_api_key() == "sk-alias-from-dotenv"

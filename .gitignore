@@ -19,6 +19,11 @@ venv/
 .idea/
 .vscode/
 
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
 # Local AHS runtime stores
 .ahs_store/
 
