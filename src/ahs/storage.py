@@ -38,6 +38,8 @@ _CONFIG_KEYS = (
     "canopy_absorption_threshold",
     "germination_threshold",
     "max_germinate_per_pulse",
+    "residual_damping",
+    "budget_decay",
 )
 
 

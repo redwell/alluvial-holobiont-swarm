@@ -24,6 +24,7 @@ venv/
 .env.*
 !.env.example
 
-# Local AHS runtime stores
+# Local AHS runtime stores & benchmark dataset/embedding caches
 .ahs_store/
+.ahs_cache/
 
