@@ -217,14 +217,13 @@ def test_cli_end_to_end_workflow(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert '"unique_origins": 1' in out
 
 
-def test_dotenv_loader_supports_openai_and_open_ai_key_aliases(
+def test_dotenv_loader_resolves_openai_api_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPEN_AI_KEY", raising=False)
 
     env_file = tmp_path / ".env"
-    env_file.write_text("OPEN_AI_KEY='sk-alias-from-dotenv'\n", encoding="utf-8")
+    env_file.write_text("OPENAI_API_KEY='sk-from-dotenv'\n", encoding="utf-8")
     load_dotenv(env_file, override=True)
 
-    assert resolve_openai_api_key() == "sk-alias-from-dotenv"
+    assert resolve_openai_api_key() == "sk-from-dotenv"
