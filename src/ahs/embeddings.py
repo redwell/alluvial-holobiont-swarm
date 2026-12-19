@@ -14,6 +14,7 @@ import urllib.request
 
 import numpy as np
 
+from .env import load_dotenv, resolve_openai_api_key
 from .models import Vector, normalize
 
 
@@ -142,19 +143,20 @@ class CallbackEmbedder(Embedder):
 
 
 class OpenAIEmbedder(Embedder):
-    """Lightweight OpenAI Embeddings REST adapter (`OPENAI_API_KEY`)."""
+    """Lightweight OpenAI Embeddings REST adapter (`OPENAI_API_KEY` or `OPEN_AI_KEY`)."""
 
     def __init__(
         self,
-        model: str = "text-embedding-3-small",
+        model: str | None = None,
         dim: int = 1536,
         api_key: str | None = None,
         base_url: str = "https://api.openai.com/v1/embeddings",
         transport: HttpTransport | None = None,
     ) -> None:
-        self.model = model
+        load_dotenv()
+        self.model = model or os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
         self._dim = dim
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        self.api_key = resolve_openai_api_key(api_key)
         self.base_url = base_url
         self._transport = transport or _default_json_post
 

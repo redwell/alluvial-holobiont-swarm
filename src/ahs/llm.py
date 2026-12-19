@@ -10,6 +10,7 @@ import re
 from typing import Dict, List, Sequence
 
 from .embeddings import HttpTransport, _default_json_post, extract_multilingual_features
+from .env import load_dotenv, resolve_openai_api_key
 from .models import KnowledgeCell
 
 
@@ -140,13 +141,14 @@ class OpenAIChatGenerator(LLMGenerator):
 
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str | None = None,
         api_key: str | None = None,
         base_url: str = "https://api.openai.com/v1/chat/completions",
         transport: HttpTransport | None = None,
     ) -> None:
-        self.model = model
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        load_dotenv()
+        self.model = model or os.environ.get("OPENAI_CHAT_MODEL", "gpt-4o-mini")
+        self.api_key = resolve_openai_api_key(api_key)
         self.base_url = base_url
         self._transport = transport or _default_json_post
 
