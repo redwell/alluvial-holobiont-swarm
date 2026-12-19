@@ -59,6 +59,8 @@ class AlluvialHolobiontSwarm:
         canopy_absorption_threshold: float = 0.18,
         germination_threshold: float = 0.35,
         max_germinate_per_pulse: int = 4,
+        residual_damping: float = 1.0,
+        budget_decay: float = 0.65,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
         self._dim: int | None = None
@@ -92,6 +94,8 @@ class AlluvialHolobiontSwarm:
         self.canopy_absorption_threshold = canopy_absorption_threshold
         self.germination_threshold = germination_threshold
         self.max_germinate_per_pulse = max_germinate_per_pulse
+        self.residual_damping = residual_damping
+        self.budget_decay = budget_decay
 
         # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
         self._cache_dirty: bool = True
@@ -198,7 +202,8 @@ class AlluvialHolobiontSwarm:
 
     def propose_chain(self, pulse: QueryPulse, max_hops: int = 3) -> QueryTrace:
         """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards."""
-        q: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
+        q0: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
+        q: Vector = q0.copy()
         if self._dim is not None and q.shape[0] != self._dim:
             raise ValueError(f"Query dimension {q.shape[0]} does not match swarm dimension {self._dim}")
 
@@ -262,17 +267,29 @@ class AlluvialHolobiontSwarm:
             if b_norm > 1e-6:
                 satisfied_basis.append((basis_cand / b_norm).astype(np.float32, copy=False))
 
-            residual = q.copy()
+            # Pure orthogonal residual relative to all satisfied cores (and adapted receptor on drift)
+            ortho_res = q.copy()
             if receptor_absorption > core_sufficiency:
-                residual = residual - receptor_absorption * pre_receptor
+                ortho_res = ortho_res - receptor_absorption * pre_receptor
             for b_vec in satisfied_basis:
-                proj = float(np.dot(residual, b_vec))
-                residual = residual - proj * b_vec
-            res_norm = float(np.linalg.norm(residual))
-            if res_norm < 0.15:
-                break
-            q = (residual / res_norm).astype(np.float32, copy=False)
-            budget *= 0.65
+                proj = float(np.dot(ortho_res, b_vec))
+                ortho_res = ortho_res - proj * b_vec
+            res_norm = float(np.linalg.norm(ortho_res))
+
+            if self.residual_damping >= 0.999:
+                if res_norm < 0.15:
+                    break
+                q = (ortho_res / res_norm).astype(np.float32, copy=False)
+            else:
+                # Anchor-preserving residual refraction for anisotropic dense neural embeddings:
+                # keeps query inside the language cone while steering toward unsatisfied orthogonal aspects.
+                if res_norm >= 1e-6:
+                    ortho_unit = (ortho_res / res_norm).astype(np.float32, copy=False)
+                    blended = (1.0 - self.residual_damping) * q0 + self.residual_damping * ortho_unit
+                    q = normalize(blended)
+                else:
+                    q = q0.copy()
+            budget *= self.budget_decay
 
         return QueryTrace(initial_pulse=pulse, proposals=proposals)
 
