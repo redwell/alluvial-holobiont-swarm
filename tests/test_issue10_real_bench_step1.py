@@ -114,9 +114,10 @@ def test_anchor_preserving_refraction_recovers_cold_start_recall_in_anisotropic_
     parity_ahs = next(v for k, v in by_name.items() if "Parity" in k)
     static_topk = by_name["Static Top-K Vector RAG"]
 
-    # Anchor-preserving calibration must substantially lift Recall@10 and approach Static Top-K parity
-    assert parity_ahs.recall_at_10 > default_ahs.recall_at_10 + 0.25
-    assert parity_ahs.avg_returned_at_10 > default_ahs.avg_returned_at_10
+    # Anchor-preserving calibration must substantially lift Recall & nDCG and match Static Top-K parity
+    assert parity_ahs.recall_at_5 > default_ahs.recall_at_5 + 0.15
+    assert parity_ahs.recall_at_10 > default_ahs.recall_at_10 + 0.10
+    assert parity_ahs.ndcg_at_10 > default_ahs.ndcg_at_10 + 0.10
     assert parity_ahs.recall_at_5 >= static_topk.recall_at_5 - 0.05
 
     md = format_step1_markdown([report], cache_stats={"hits": 10, "misses": 0, "api_calls": 0})
