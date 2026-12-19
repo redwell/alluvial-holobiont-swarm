@@ -1,4 +1,4 @@
-"""Zero-dependency `.env` loader supporting both OPENAI_API_KEY and OPEN_AI_KEY."""
+"""Zero-dependency `.env` loader for `OPENAI_API_KEY` and runtime configuration."""
 
 from __future__ import annotations
 
@@ -36,7 +36,6 @@ def load_dotenv(dotenv_path: str | Path | None = None, *, override: bool = False
         val = val.strip()
         if not key:
             continue
-        # Strip matching surrounding quotes or inline unquoted comments
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
         elif " #" in val:
@@ -49,8 +48,8 @@ def load_dotenv(dotenv_path: str | Path | None = None, *, override: bool = False
 
 
 def resolve_openai_api_key(explicit_key: str | None = None) -> str:
-    """Resolve OpenAI key from argument, OPENAI_API_KEY, or OPEN_AI_KEY (auto-loading .env)."""
+    """Resolve OpenAI key from explicit argument or `OPENAI_API_KEY` (auto-loading `.env`)."""
     if explicit_key:
         return explicit_key
     load_dotenv()
-    return os.environ.get("OPENAI_API_KEY") or os.environ.get("OPEN_AI_KEY") or ""
+    return os.environ.get("OPENAI_API_KEY", "")

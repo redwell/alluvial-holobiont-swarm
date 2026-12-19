@@ -143,7 +143,7 @@ class CallbackEmbedder(Embedder):
 
 
 class OpenAIEmbedder(Embedder):
-    """Lightweight OpenAI Embeddings REST adapter (`OPENAI_API_KEY` or `OPEN_AI_KEY`)."""
+    """Lightweight OpenAI Embeddings REST adapter (`OPENAI_API_KEY`)."""
 
     def __init__(
         self,
