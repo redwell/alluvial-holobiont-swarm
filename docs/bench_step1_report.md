@@ -1,38 +1,62 @@
-# Bench Step 1/4: 実データ コールドスタート基礎精度 & 閾値キャリブレーションレポート
+# Bench Step 1/4: 実データ コールドスタート検証・Out-of-Sample較正・アブレーションレポート
 
-- **Embedding Model**: OpenAI `text-embedding-3-small` (`1536`-dim, ローカル `.npz` ディスクキャッシュ共通化)
-- **Cache Telemetry**: hits=`2311`, misses=`0`, api_batches=`0`
+- **Embedding Model**: OpenAI `text-embedding-3-small` (`1536`-dim, モデル検証付き `.npz` ディスクキャッシュ)
+- **Cache Telemetry**: hits=`16417`, misses=`152`, api_batches=`5`
 
-## Dataset: `JQaRA-test (12q/1199d)` (`lang=ja`, `docs=1199`, `queries=12`)
+## Dataset: `JQaRA-test (50q/4988d)` (`lang=ja`, `docs=4988`, `queries=50`)
 
-### コサイン類似度分布プロファイル & 推奨閾値
-- 正解パッセージ類似度: **p10 = `0.4127`**, **median = `0.4978`**, **p90 = `0.5717`**
-- 負例類似度: Hard-Neg p90 = `0.6106`, Background p95 = `0.4160`
-- 推奨キャリブレーション閾値: `canopy_absorption_threshold = 0.297`, `germination_threshold = 0.351`
+### Out-of-Sample 類似度分布プロファイル（較正元: `Out-of-Sample (JQaRA-dev (15q/750d))`）
+- コーパス異方性コーン強度 `||mean_doc||`: **`0.3663`**
+- 正解類似度: **p10 = `0.4498`**, **median = `0.5387`**, **p90 = `0.6162`**
+- 負例類似度: Hard-Neg p90 = `0.5115`, **Background p95 = `0.3392`**, **p99 = `0.4498`**
+- 較正閾値（リークなし）: `canopy_absorption_threshold = 0.271`, `germination_threshold = 0.45` (`>= bg_p99` 保証)
 
-### Cold-Start 検索精度・レイテンシ比較
+### 1. Open-Corpus 検索精度 & 1変数アブレーション
 
-| Model | Recall@5 | nDCG@5 | MRR@5 | Recall@10 | nDCG@10 | Avg Ret@10 | Latency (ms/q) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Static Top-K Vector RAG | 23.0% | 40.2% | 61.4% | 29.4% | 36.4% | 10.0 | 0.16 |
-| Static Graph + MMR RAG | 14.2% | 33.2% | 61.1% | 35.6% | 35.3% | 10.0 | 2.32 |
-| AHS Cold-Start (Default: full orthogonal, decay=0.65) | 6.7% | 19.8% | 54.2% | 6.7% | 14.5% | 4.4 | 1.70 |
-| **AHS Cold-Start (Calibrated Balanced: θ=0.297, ρ=0.35, decay=0.90)** | **14.7%** | **30.1%** | **60.4%** | **23.9%** | **30.5%** | 10.0 | 2.62 |
-| **AHS Cold-Start (Calibrated Parity: θ=0.297, ρ=0.15, decay=0.92)** | **16.1%** | **33.0%** | **62.5%** | **29.8%** | **35.0%** | 10.0 | 2.62 |
+| Model | Hit@5 | CappedR@5 | Recall@5 | nDCG@5 | MRR@5 | Recall@10 (±SEM) | nDCG@10 (±SEM) | AvgRet | Latency (ms/q) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Static Top-K Vector RAG | 80.0% | 35.5% | 20.6% | 37.8% | 57.8% | 31.7% (±3.2) | 37.9% (±3.5) | 10.0 | 0.80 |
+| Static Graph + MMR RAG | 74.0% | 35.9% | 19.9% | 37.2% | 56.7% | 33.0% (±3.5) | 38.5% (±4.0) | 10.0 | 10.86 |
+| AHS [1. Legacy Default: cone=Off, ρ=1.0, dec=0.65, θ=0.18] | 72.0% | 17.0% | 10.7% | 22.3% | 55.1% | 10.7% (±1.7) | 17.6% (±2.1) | 4.6 | 6.28 |
+| AHS [2. Budget Only: cone=Off, ρ=1.0, dec=0.90, θ=0.18] | 72.0% | 17.0% | 10.7% | 22.3% | 55.1% | 10.7% (±1.7) | 17.6% (±2.1) | 4.6 | 6.27 |
+| AHS [3. Threshold Only: cone=Off, ρ=1.0, dec=0.65, θ=0.271] | 62.0% | 14.6% | 9.8% | 20.4% | 52.3% | 9.8% (±1.7) | 16.3% (±2.2) | 2.6 | 4.30 |
+| **AHS [4. Cone-Tangent GS: cone=On, γ=0.50, dec=0.90, θ=0.271]** | **78.0%** | **28.0%** | 16.7% | **31.1%** | **58.7%** | **24.5%** (±2.1) | **30.0%** (±2.5) | 10.0 | 11.33 |
+| **AHS [5. Cone-Tangent GS: cone=On, γ=0.35, dec=0.90, θ=0.271]** | **84.0%** | **32.1%** | 19.7% | **34.3%** | **59.8%** | **25.9%** (±2.2) | **32.5%** (±2.8) | 10.0 | 11.39 |
 
-## Dataset: `BEIR/SciFact (100q/1000d)` (`lang=en`, `docs=1000`, `queries=100`)
+### 2. 公式プロトコル準拠：Per-Query 100候補リランキング比較
 
-### コサイン類似度分布プロファイル & 推奨閾値
-- 正解パッセージ類似度: **p10 = `0.4177`**, **median = `0.5691`**, **p90 = `0.7346`**
-- 負例類似度: Hard-Neg p90 = `0.5214`, Background p95 = `0.3745`
-- 推奨キャリブレーション閾値: `canopy_absorption_threshold = 0.301`, `germination_threshold = 0.355`
+| Model | Hit@5 | CappedR@5 | Recall@5 | nDCG@5 | MRR@5 | Recall@10 (±SEM) | nDCG@10 (±SEM) | AvgRet | Latency (ms/q) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Static Top-K Vector RAG | 80.0% | 35.5% | 20.6% | 37.8% | 57.8% | 31.9% (±3.2) | 38.0% (±3.5) | 10.0 | 0.06 |
+| Static Graph + MMR RAG | 74.0% | 35.9% | 19.9% | 37.1% | 56.7% | 33.1% (±3.7) | 38.5% (±4.0) | 10.0 | 0.45 |
+| **AHS [4. Cone-Tangent GS: γ=0.50, θ=0.271]** | **80.0%** | **33.5%** | 19.0% | **35.5%** | **58.3%** | **30.4%** (±3.0) | **35.6%** (±3.0) | 10.0 | 0.72 |
+| **AHS [5. Cone-Tangent GS: γ=0.35, θ=0.271]** | **82.0%** | **33.1%** | 18.9% | **35.3%** | **58.5%** | **31.7%** (±3.0) | **36.6%** (±3.1) | 10.0 | 0.71 |
 
-### Cold-Start 検索精度・レイテンシ比較
+## Dataset: `BEIR/SciFact-test (300q/5183d)` (`lang=en`, `docs=5183`, `queries=300`)
 
-| Model | Recall@5 | nDCG@5 | MRR@5 | Recall@10 | nDCG@10 | Avg Ret@10 | Latency (ms/q) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Static Top-K Vector RAG | 89.5% | 80.0% | 77.0% | 93.5% | 81.4% | 10.0 | 0.08 |
-| Static Graph + MMR RAG | 84.5% | 77.7% | 75.7% | 86.5% | 78.3% | 10.0 | 1.51 |
-| AHS Cold-Start (Default: full orthogonal, decay=0.65) | 74.3% | 71.5% | 72.2% | 74.3% | 71.5% | 2.5 | 0.51 |
-| **AHS Cold-Start (Calibrated Balanced: θ=0.301, ρ=0.35, decay=0.90)** | **85.0%** | **77.7%** | **75.9%** | **91.5%** | **79.9%** | 7.2 | 1.17 |
-| **AHS Cold-Start (Calibrated Parity: θ=0.301, ρ=0.15, decay=0.92)** | **88.5%** | **79.7%** | **77.0%** | **92.5%** | **81.0%** | 9.5 | 1.52 |
+### Out-of-Sample 類似度分布プロファイル（較正元: `Out-of-Sample (BEIR/SciFact-train (100q/5183d))`）
+- コーパス異方性コーン強度 `||mean_doc||`: **`0.5210`**
+- 正解類似度: **p10 = `0.4332`**, **median = `0.6045`**, **p90 = `0.7101`**
+- 負例類似度: Hard-Neg p90 = `0.5900`, **Background p95 = `0.3640`**, **p99 = `0.4317`**
+- 較正閾値（リークなし）: `canopy_absorption_threshold = 0.291`, `germination_threshold = 0.432` (`>= bg_p99` 保証)
+
+### 1. Open-Corpus 検索精度 & 1変数アブレーション
+
+| Model | Hit@5 | CappedR@5 | Recall@5 | nDCG@5 | MRR@5 | Recall@10 (±SEM) | nDCG@10 (±SEM) | AvgRet | Latency (ms/q) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Static Top-K Vector RAG | 81.7% | 80.0% | 80.0% | 70.5% | 68.4% | 85.5% (±2.0) | 72.4% (±2.1) | 10.0 | 0.73 |
+| Static Graph + MMR RAG | 78.7% | 76.9% | 76.9% | 69.0% | 67.5% | 82.5% (±2.2) | 70.9% (±2.2) | 10.0 | 11.46 |
+| AHS [1. Legacy Default: cone=Off, ρ=1.0, dec=0.65, θ=0.18] | 68.3% | 65.2% | 65.2% | 62.9% | 64.2% | 65.2% (±2.7) | 62.9% (±2.6) | 2.7 | 4.02 |
+| AHS [2. Budget Only: cone=Off, ρ=1.0, dec=0.90, θ=0.18] | 68.3% | 65.2% | 65.2% | 62.9% | 64.2% | 65.2% (±2.7) | 62.9% (±2.6) | 2.7 | 4.01 |
+| AHS [3. Threshold Only: cone=Off, ρ=1.0, dec=0.65, θ=0.291] | 64.7% | 61.6% | 61.6% | 60.7% | 62.7% | 61.6% (±2.7) | 60.7% (±2.7) | 1.4 | 2.73 |
+| **AHS [4. Cone-Tangent GS: cone=On, γ=0.50, dec=0.90, θ=0.291]** | **77.3%** | **75.2%** | 75.2% | **67.9%** | **66.9%** | **79.8%** (±2.3) | **69.6%** (±2.3) | 9.6 | 10.86 |
+| **AHS [5. Cone-Tangent GS: cone=On, γ=0.35, dec=0.90, θ=0.291]** | **79.3%** | **77.4%** | 77.4% | **69.1%** | **67.5%** | **82.4%** (±2.1) | **70.8%** (±2.2) | 9.8 | 11.02 |
+
+## 異方性コーン（共通軸強度 `0.55`）下でのマルチホップ補完トレードオフ検証
+
+| Configuration | Role Coverage@3 | Full 3/3 Team Rate |
+| :--- | :---: | :---: |
+| Static Top-K Vector RAG | 33.3% | 0.0% |
+| Old Linear Blend (cone=Off, ρ=0.15) | 33.3% | 0.0% |
+| **Cone-Tangent GS (cone=On, γ=0.35)** | **100.0%** | **100.0%** |
+| **Cone-Tangent GS (cone=On, γ=0.50)** | **100.0%** | **100.0%** |

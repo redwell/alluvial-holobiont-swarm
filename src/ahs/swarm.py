@@ -61,6 +61,7 @@ class AlluvialHolobiontSwarm:
         max_germinate_per_pulse: int = 4,
         residual_damping: float = 1.0,
         budget_decay: float = 0.65,
+        cone_preserving: bool = True,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
         self._dim: int | None = None
@@ -96,13 +97,16 @@ class AlluvialHolobiontSwarm:
         self.max_germinate_per_pulse = max_germinate_per_pulse
         self.residual_damping = residual_damping
         self.budget_decay = budget_decay
+        self.cone_preserving = cone_preserving
 
         # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
         self._cache_dirty: bool = True
         self._active_cells: List[KnowledgeCell] = []
         self._active_index: Dict[str, int] = {}
+        self._active_origin_to_indices: Dict[str, List[int]] = {}
         self._active_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._active_receptors: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._active_cone_axis: Vector | None = None
 
         self._spore_cells: List[KnowledgeCell] = []
         self._spore_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
@@ -181,12 +185,34 @@ class AlluvialHolobiontSwarm:
 
         self._active_cells = active
         self._active_index = {c.cell_id: idx for idx, c in enumerate(active)}
+        origin_map: Dict[str, List[int]] = {}
+        for idx, c in enumerate(active):
+            oid = c.origin_id or c.cell_id
+            origin_map.setdefault(oid, []).append(idx)
+        self._active_origin_to_indices = origin_map
+
         if active:
             self._active_cores = np.vstack([c.core_vec for c in active]).astype(np.float32, copy=False)
             self._active_receptors = np.vstack([c.receptor_vec for c in active]).astype(np.float32, copy=False)
+            # Detect genuine anisotropic corpus cone (all docs packed inside a narrow cone, e.g. dense neural embeddings)
+            n_act = len(active)
+            if n_act >= 8:
+                mean_vec = np.mean(self._active_cores, axis=0)
+                cone_norm = float(np.linalg.norm(mean_vec))
+                excess_anisotropy = (cone_norm * cone_norm) - (1.0 / n_act)
+                if excess_anisotropy > 0.04 and cone_norm > 0.28:
+                    cand_axis = (mean_vec / cone_norm).astype(np.float32, copy=False)
+                    # Verify it is a true global cone (even bottom-10% docs share strong positive projection)
+                    p10_proj = float(np.percentile(self._active_cores @ cand_axis, 10))
+                    self._active_cone_axis = cand_axis if p10_proj > 0.20 else None
+                else:
+                    self._active_cone_axis = None
+            else:
+                self._active_cone_axis = None
         else:
             self._active_cores = np.empty((0, dim), dtype=np.float32)
             self._active_receptors = np.empty((0, dim), dtype=np.float32)
+            self._active_cone_axis = None
 
         self._spore_cells = spores
         if spores:
@@ -212,6 +238,23 @@ class AlluvialHolobiontSwarm:
         satisfied_basis: List[Vector] = []
         visited_cells: set[str] = set()
         visited_origins: set[str] = set()
+
+        self._ensure_cache()
+        cone_axis: Vector | None = self._active_cone_axis if self.cone_preserving else None
+        if cone_axis is not None:
+            c0 = float(np.dot(q0, cone_axis))
+            q0_tan = (q0 - c0 * cone_axis).astype(np.float32, copy=False)
+        else:
+            c0 = 0.0
+            q0_tan = q0
+
+        def _append_gs_basis(vec: Vector) -> None:
+            cand = (vec - float(np.dot(vec, cone_axis)) * cone_axis) if cone_axis is not None else vec.copy()
+            for b_vec in satisfied_basis:
+                cand = cand - float(np.dot(cand, b_vec)) * b_vec
+            b_norm = float(np.linalg.norm(cand))
+            if b_norm > 1e-6:
+                satisfied_basis.append((cand / b_norm).astype(np.float32, copy=False))
 
         for _ in range(max_hops):
             if budget < 0.08 or float(np.linalg.norm(q)) < 1e-6:
@@ -259,36 +302,43 @@ class AlluvialHolobiontSwarm:
             if best_cell.origin_id is not None:
                 visited_origins.add(best_cell.origin_id)
 
-            # Refract query vector via Gram-Schmidt orthogonalization against all satisfied cores & current receptor
-            basis_cand = best_cell.core_vec.astype(np.float32, copy=True)
-            for b_vec in satisfied_basis:
-                basis_cand = basis_cand - float(np.dot(basis_cand, b_vec)) * b_vec
-            b_norm = float(np.linalg.norm(basis_cand))
-            if b_norm > 1e-6:
-                satisfied_basis.append((basis_cand / b_norm).astype(np.float32, copy=False))
+            # Register satisfied immutable core into GS orthogonal basis (never let composite-drifted receptors erase complements)
+            _append_gs_basis(best_cell.core_vec)
 
-            # Pure orthogonal residual relative to all satisfied cores (and adapted receptor on drift)
-            ortho_res = q.copy()
-            if receptor_absorption > core_sufficiency:
-                ortho_res = ortho_res - receptor_absorption * pre_receptor
-            for b_vec in satisfied_basis:
-                proj = float(np.dot(ortho_res, b_vec))
-                ortho_res = ortho_res - proj * b_vec
-            res_norm = float(np.linalg.norm(ortho_res))
+            if cone_axis is not None:
+                # Cone-Preserving Tangent Gram-Schmidt:
+                # Preserves the shared language cone axis while strictly orthogonalizing semantic
+                # differences on the tangent hyperplane (scaled to q0_tan norm so residual topics aren't drowned).
+                q_tan_res = q0_tan.copy()
+                for b_vec in satisfied_basis:
+                    q_tan_res = q_tan_res - float(np.dot(q_tan_res, b_vec)) * b_vec
 
-            if self.residual_damping >= 0.999:
-                if res_norm < 0.15:
-                    break
-                q = (ortho_res / res_norm).astype(np.float32, copy=False)
-            else:
-                # Anchor-preserving residual refraction for anisotropic dense neural embeddings:
-                # keeps query inside the language cone while steering toward unsatisfied orthogonal aspects.
-                if res_norm >= 1e-6:
-                    ortho_unit = (ortho_res / res_norm).astype(np.float32, copy=False)
-                    blended = (1.0 - self.residual_damping) * q0 + self.residual_damping * ortho_unit
-                    q = normalize(blended)
+                q0_tan_norm = float(np.linalg.norm(q0_tan))
+                tan_res_norm = float(np.linalg.norm(q_tan_res))
+                gamma = float(np.clip(self.residual_damping, 0.0, 1.0))
+                if tan_res_norm > 0.08 and q0_tan_norm > 1e-6:
+                    q_tan_res_scaled = q_tan_res * (q0_tan_norm / tan_res_norm)
+                    blended = c0 * cone_axis + (1.0 - gamma) * q0_tan + gamma * q_tan_res_scaled
                 else:
-                    q = q0.copy()
+                    blended = c0 * cone_axis + (1.0 - gamma) * q0_tan + gamma * q_tan_res
+                q = normalize(blended)
+            else:
+                # Isotropic space: pure orthogonal residual projection
+                ortho_res = q.copy()
+                if receptor_absorption > core_sufficiency:
+                    ortho_res = ortho_res - receptor_absorption * pre_receptor
+                for b_vec in satisfied_basis:
+                    ortho_res = ortho_res - float(np.dot(ortho_res, b_vec)) * b_vec
+                res_norm = float(np.linalg.norm(ortho_res))
+
+                if self.residual_damping >= 0.999:
+                    if res_norm < 0.15:
+                        break
+                    q = (ortho_res / res_norm).astype(np.float32, copy=False)
+                else:
+                    gamma = float(np.clip(self.residual_damping, 0.0, 1.0))
+                    blended = (1.0 - gamma) * q0 + gamma * ortho_res
+                    q = normalize(blended)
             budget *= self.budget_decay
 
         return QueryTrace(initial_pulse=pulse, proposals=proposals)
@@ -405,10 +455,14 @@ class AlluvialHolobiontSwarm:
                 if t_idx is not None:
                     scores[t_idx] *= 1.0 + weight
 
-        # Mask already visited cells or sibling clones sharing the same origin document
-        for idx, candidate in enumerate(self._active_cells):
-            if candidate.cell_id in visited_cells or candidate.origin_id in visited_origins:
-                scores[idx] = -1.0
+        # O(hops) masking of already visited cells and sibling clones sharing the same origin document
+        for cid in visited_cells:
+            c_idx = self._active_index.get(cid)
+            if c_idx is not None:
+                scores[c_idx] = -1.0
+        for oid in visited_origins:
+            for c_idx in self._active_origin_to_indices.get(oid, ()):
+                scores[c_idx] = -1.0
 
         best_idx = int(np.argmax(scores))
         if float(scores[best_idx]) <= self.canopy_absorption_threshold:
