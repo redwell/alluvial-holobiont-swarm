@@ -40,6 +40,7 @@ _CONFIG_KEYS = (
     "max_germinate_per_pulse",
     "residual_damping",
     "budget_decay",
+    "cone_preserving",
 )
 
 

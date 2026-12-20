@@ -1,10 +1,12 @@
-"""Public retrieval dataset loaders (BEIR/SciFact & Japanese JQaRA) with local disk caching."""
+"""Public retrieval dataset loaders (BEIR/SciFact & Japanese JQaRA) with atomic disk caching."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
@@ -19,34 +21,53 @@ _HF_JQARA_ROWS_URL = "https://datasets-server.huggingface.co/rows"
 
 @dataclass
 class RetrievalDataset:
-    """Standardized retrieval benchmark container (corpus, queries, graded qrels)."""
+    """Standardized retrieval benchmark container (corpus, queries, graded qrels, optional per-query pools)."""
 
     name: str
     language: str
     corpus: Dict[str, str]
     queries: Dict[str, str]
     qrels: Dict[str, Dict[str, int]]
+    candidate_pools: Dict[str, List[str]] = field(default_factory=dict)
+
+
+def _download_file_atomic(url: str, dest_path: Path, timeout: float = 45.0) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest_path.parent, prefix=f".{dest_path.name}_")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            tmp_path.write_bytes(resp.read())
+        os.replace(tmp_path, dest_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def load_beir_scifact(
     cache_dir: str | Path = ".ahs_cache/datasets",
     *,
-    max_queries: int | None = 100,
-    max_docs: int | None = 1000,
+    split: str = "test",
+    max_queries: int | None = None,
+    max_docs: int | None = None,
     seed: int = 2026,
 ) -> RetrievalDataset:
-    """Download (once) and load BEIR/SciFact test split, optionally subsampled deterministically."""
+    """Download (once) and load BEIR/SciFact (`train` or `test` split).
+
+    Defaults to the full corpus (5,183 docs) and full split queries (300 test / 809 train)
+    to avoid hard-negative dilution bias from aggressive distractor subsampling.
+    """
     base = Path(cache_dir)
     scifact_dir = base / "scifact"
     corpus_path = scifact_dir / "corpus.jsonl"
     queries_path = scifact_dir / "queries.jsonl"
-    qrels_path = scifact_dir / "qrels" / "test.tsv"
+    qrels_path = scifact_dir / "qrels" / f"{split}.tsv"
 
     if not (corpus_path.exists() and queries_path.exists() and qrels_path.exists()):
-        base.mkdir(parents=True, exist_ok=True)
         zip_path = base / "scifact.zip"
-        if not zip_path.exists():
-            urllib.request.urlretrieve(_BEIR_SCIFACT_URL, zip_path)
+        if not zip_path.exists() or not zipfile.is_zipfile(zip_path):
+            _download_file_atomic(_BEIR_SCIFACT_URL, zip_path)
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(base)
 
@@ -84,7 +105,6 @@ def load_beir_scifact(
     selected_queries = {qid: all_queries[qid] for qid in qids}
     selected_qrels = {qid: all_qrels[qid] for qid in qids}
 
-    # Always include every positive relevant document for selected queries, then fill with distractors
     required_doc_ids = sorted({did for rels in selected_qrels.values() for did in rels})
     if max_docs is None or len(all_corpus) <= max_docs:
         selected_corpus = all_corpus
@@ -99,7 +119,7 @@ def load_beir_scifact(
         selected_corpus = {did: all_corpus[did] for did in sorted(selected_ids)}
 
     return RetrievalDataset(
-        name=f"BEIR/SciFact ({len(selected_queries)}q/{len(selected_corpus)}d)",
+        name=f"BEIR/SciFact-{split} ({len(selected_queries)}q/{len(selected_corpus)}d)",
         language="en",
         corpus=selected_corpus,
         queries=selected_queries,
@@ -111,31 +131,41 @@ def load_jqara(
     cache_dir: str | Path = ".ahs_cache/datasets",
     *,
     split: str = "test",
-    max_rows: int = 1200,
-    max_queries: int | None = None,
+    max_queries: int = 50,
+    max_rows_cap: int = 12000,
 ) -> RetrievalDataset:
-    """Download (once) and load Japanese JQaRA retrieval benchmark from Hugging Face datasets-server."""
+    """Download (once) and load Japanese JQaRA by complete query units (`dev` or `test`).
+
+    Guarantees that partially fetched trailing queries (whose candidate block was truncated)
+    are strictly discarded so qrels and per-query candidate pools remain 100% complete.
+    """
     base = Path(cache_dir)
     base.mkdir(parents=True, exist_ok=True)
-    cache_file = base / f"jqara_{split}_{max_rows}.jsonl"
+    cache_file = base / f"jqara_{split}_q{max_queries}.jsonl"
 
     rows: List[Dict[str, object]] = []
+    reached_eof = False
+
     if cache_file.exists():
         for line in cache_file.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 rows.append(json.loads(line))
+        # Cache file only stores complete query groups
+        reached_eof = True
     else:
         page_size = 100
         offset = 0
-        while offset < max_rows:
-            length = min(page_size, max_rows - offset)
+        seen_qids: List[str] = []
+        seen_set: set[str] = set()
+
+        while offset < max_rows_cap:
             params = urllib.parse.urlencode(
                 {
                     "dataset": "hotchpotch/JQaRA",
                     "config": "default",
                     "split": split,
                     "offset": offset,
-                    "length": length,
+                    "length": page_size,
                 }
             )
             url = f"{_HF_JQARA_ROWS_URL}?{params}"
@@ -143,47 +173,100 @@ def load_jqara(
                 payload = json.loads(resp.read().decode("utf-8"))
             batch_rows = payload.get("rows", [])
             if not batch_rows:
+                reached_eof = True
                 break
             for item in batch_rows:
-                rows.append(item["row"])
-            if len(batch_rows) < length:
-                break
+                r = item["row"]
+                qid = str(r["q_id"])
+                if qid not in seen_set:
+                    seen_set.add(qid)
+                    seen_qids.append(qid)
+                rows.append(r)
+
             offset += len(batch_rows)
+            if len(batch_rows) < page_size:
+                reached_eof = True
+                break
+            # Stop once we have seen at least (max_queries + 1) distinct qids so the first `max_queries` are 100% complete
+            if len(seen_qids) > max_queries:
+                break
 
-        cache_file.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
-            encoding="utf-8",
-        )
+        # Retain only complete queries (strictly exclude the potentially truncated trailing q_id unless EOF)
+        complete_qids = seen_qids[:max_queries] if (reached_eof or len(seen_qids) > max_queries) else seen_qids[:-1]
+        complete_set = set(complete_qids)
+        rows = [r for r in rows if str(r["q_id"]) in complete_set]
 
-    # Group by q_id and keep only complete queries that have at least one relevant passage
+        fd, tmp_name = tempfile.mkstemp(dir=base, prefix=f".{cache_file.name}_")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, cache_file)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    return _parse_jqara_rows(rows, split=split, max_queries=max_queries, is_complete=True)
+
+
+def _parse_jqara_rows(
+    rows: List[Dict[str, object]],
+    *,
+    split: str,
+    max_queries: int,
+    is_complete: bool = True,
+) -> RetrievalDataset:
+    """Parse JQaRA rows into RetrievalDataset, dropping any truncated trailing query unless `is_complete`."""
+    grouped: Dict[str, List[Dict[str, object]]] = {}
+    q_order: List[str] = []
+    for r in rows:
+        qid = str(r["q_id"])
+        if qid not in grouped:
+            q_order.append(qid)
+            grouped[qid] = []
+        grouped[qid].append(r)
+
+    if not is_complete and len(q_order) > 1:
+        # Drop last group if stream ended mid-query
+        q_order = q_order[:-1]
+
     corpus: Dict[str, str] = {}
     queries: Dict[str, str] = {}
     qrels: Dict[str, Dict[str, int]] = {}
-    q_order: List[str] = []
+    candidate_pools: Dict[str, List[str]] = {}
 
-    for r in rows:
-        qid = str(r["q_id"])
-        pid = str(r["passage_row_id"])
-        title = str(r.get("title", "")).strip()
-        text = str(r.get("text", "")).strip()
-        question = str(r.get("question", "")).strip()
-        label = int(r.get("label", 0))  # type: ignore[arg-type]
+    for qid in q_order:
+        if len(queries) >= max_queries:
+            break
+        q_rows = grouped[qid]
+        pos_rels: Dict[str, int] = {}
+        pool: List[str] = []
+        pool_seen: set[str] = set()
+        q_text = ""
 
-        if qid not in queries:
-            if max_queries is not None and len(q_order) >= max_queries:
-                continue
-            q_order.append(qid)
-            queries[qid] = question
+        for r in q_rows:
+            pid = str(r["passage_row_id"])
+            title = str(r.get("title", "")).strip()
+            text = str(r.get("text", "")).strip()
+            if not q_text:
+                q_text = str(r.get("question", "")).strip()
+            label = int(r.get("label", 0))  # type: ignore[arg-type]
 
-        if pid not in corpus:
-            corpus[pid] = f"{title}\n{text}".strip()
-        if label > 0:
-            qrels.setdefault(qid, {})[pid] = label
+            if pid not in corpus:
+                corpus[pid] = f"{title}\n{text}".strip()
+            if pid not in pool_seen:
+                pool_seen.add(pid)
+                pool.append(pid)
+            if label > 0:
+                pos_rels[pid] = label
 
-    # Drop any trailing partially-fetched query without positive qrels
-    valid_qids = [qid for qid in q_order if qid in qrels and qrels[qid]]
-    queries = {qid: queries[qid] for qid in valid_qids}
-    qrels = {qid: qrels[qid] for qid in valid_qids}
+        if pos_rels:
+            queries[qid] = q_text
+            qrels[qid] = pos_rels
+            candidate_pools[qid] = pool
 
     return RetrievalDataset(
         name=f"JQaRA-{split} ({len(queries)}q/{len(corpus)}d)",
@@ -191,4 +274,5 @@ def load_jqara(
         corpus=corpus,
         queries=queries,
         qrels=qrels,
+        candidate_pools=candidate_pools,
     )

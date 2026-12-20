@@ -7,11 +7,38 @@ from pathlib import Path
 from typing import Dict, List
 
 from .chunker import MarkdownChunker
-from .embeddings import Embedder, LocalHashingEmbedder
+from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
 from .llm import ExtractiveCitationGenerator, LLMGenerator
 from .models import CellState, KnowledgeCell, QueryPulse
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
+
+
+def _is_dense_neural_embedder(embedder: Embedder) -> bool:
+    """Detect dense neural embedders (including CachedEmbedder wrappers) that exhibit anisotropic cones."""
+    target: object = embedder
+    while hasattr(target, "inner"):
+        target = getattr(target, "inner")
+    return isinstance(target, (OpenAIEmbedder, GeminiEmbedder))
+
+
+def _default_swarm_for_embedder(embedder: Embedder) -> AlluvialHolobiontSwarm:
+    if _is_dense_neural_embedder(embedder):
+        # Step 1 Out-of-Sample calibrated defaults for anisotropic dense neural embedding spaces (OpenAI / Gemini)
+        return AlluvialHolobiontSwarm(
+            canopy_absorption_threshold=0.28,
+            germination_threshold=0.44,
+            residual_damping=0.35,
+            budget_decay=0.90,
+            cone_preserving=True,
+        )
+    return AlluvialHolobiontSwarm(
+        canopy_absorption_threshold=0.12,
+        germination_threshold=0.15,
+        residual_damping=1.0,
+        budget_decay=0.65,
+        cone_preserving=True,
+    )
 
 
 @dataclass
@@ -45,11 +72,8 @@ class AHSRAGPipeline:
         chunker: MarkdownChunker | None = None,
         store: SwarmSnapshotStore | None = None,
     ) -> None:
-        self.swarm = swarm or AlluvialHolobiontSwarm(
-            canopy_absorption_threshold=0.12,
-            germination_threshold=0.15,
-        )
         self.embedder = embedder or LocalHashingEmbedder(dim=256)
+        self.swarm = swarm or _default_swarm_for_embedder(self.embedder)
         self.generator = generator or ExtractiveCitationGenerator()
         self.chunker = chunker or MarkdownChunker(max_chars=500, overlap_chars=60)
         self.store = store
@@ -68,10 +92,7 @@ class AHSRAGPipeline:
         if store.exists():
             swarm = store.load()
         else:
-            swarm = AlluvialHolobiontSwarm(
-                canopy_absorption_threshold=0.12,
-                germination_threshold=0.15,
-            )
+            swarm = _default_swarm_for_embedder(emb)
         return cls(swarm=swarm, embedder=emb, generator=generator, chunker=chunker, store=store)
 
     def ingest_document(
