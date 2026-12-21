@@ -66,6 +66,7 @@ class KnowledgeCell:
     tubes: Dict[str, float] = field(default_factory=dict)
     delta_energy: float = 0.0
     shear_strain: float = 0.0
+    rejection_count: int = 0
     mean_shear_vec: Vector | None = None
     strain_dipole: Vector | None = None
 

@@ -240,6 +240,7 @@ class AHSColdStartAdapter(BaseRetriever):
         residual_damping: float = 1.0,
         budget_decay: float = 0.65,
         cone_preserving: bool = True,
+        global_cone_axis: np.ndarray | None = None,
         initial_budget: float = 1.15,
     ) -> None:
         self.name = name
@@ -250,6 +251,7 @@ class AHSColdStartAdapter(BaseRetriever):
             residual_damping=residual_damping,
             budget_decay=budget_decay,
             cone_preserving=cone_preserving,
+            global_cone_axis=global_cone_axis,
         )
 
     def ingest(self, doc_id: str, content: str, vec: np.ndarray, timestamp: int = 0) -> None:
@@ -259,7 +261,11 @@ class AHSColdStartAdapter(BaseRetriever):
         self.swarm.release_documents_batch(items)
 
     def retrieve(self, query_vec: np.ndarray, top_k: int = 10, timestamp: int = 0) -> List[str]:
-        trace = self.swarm.propose_chain(QueryPulse(query_vec, budget=self.initial_budget), max_hops=top_k)
+        trace = self.swarm.propose_chain(
+            QueryPulse(query_vec, budget=self.initial_budget),
+            max_hops=top_k,
+            read_only=True,
+        )
         return [c.origin_id or c.cell_id for c in trace.cells]
 
     @property

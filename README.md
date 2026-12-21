@@ -32,7 +32,8 @@
 │   ├── architecture.md            # 数理モデル・創発現象・3領域統合の詳細設計書
 │   ├── benchmark_report.md        # 合成クエリ・ドリフト＆動的文書流入ベンチマーク結果
 │   ├── real_data_benchmark_plan.md # 実データ検証（Step 1〜4）ロードマップ計画書
-│   └── bench_step1_report.md      # Step 1/4: JQaRA & BEIR/SciFact 実測レポート (OpenAI Embedding)
+│   ├── bench_step1_report.md      # Step 1/4: JQaRA & BEIR/SciFact 実測レポート (OpenAI Embedding)
+│   └── bench_step2_report.md      # Step 2/4: HotpotQA マルチホップ・LLM信用割り当て・睡眠バイパス実測レポート
 ├── demo/
 │   └── simulator.html       # ブラウザ単体で動作するインタラクティブ群知能シミュレーター
 ├── src/
