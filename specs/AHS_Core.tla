@@ -145,7 +145,14 @@ ProposeChainReadOnly ==
  *)
 
 CanPickHop(c) ==
-    exists[c] /\ (state[c] = "ACTIVE" \/ (state[c] = "SPORE" /\ rejects[c] < QUARANTINE_LIMIT))
+    exists[c] /\ (
+        state[c] = "ACTIVE"
+        \/ (
+            state[c] = "SPORE"
+            /\ rejects[c] < QUARANTINE_LIMIT
+            /\ ((~FIX_BUGS) \/ Cardinality(ActiveSiblings(OriginOf(c))) < MAX_CLONES)
+        )
+    )
 
 ProposeChainLive ==
     /\ Len(pending) = 0
@@ -187,8 +194,9 @@ SettleFeedback ==
            /\ lastBypasses' = {}
            /\ lastMetab' = FALSE
        ELSE
-           \E adopt1 \in BOOLEAN, adopt2 \in BOOLEAN :
-               /\ (n = 1 => adopt2 = FALSE)
+           \E adopt1 \in BOOLEAN, adopt2 \in BOOLEAN, neutral2 \in BOOLEAN :
+               /\ (n = 1 => (adopt2 = FALSE /\ neutral2 = FALSE))
+               /\ (neutral2 => (FIX_BUGS /\ n = 2 /\ adopt1 /\ ~adopt2 /\ c2 \notin tr.germ))
                /\ LET
                     \* Under FIX_BUGS, skip cells that already sporulated during an interleaved step
                     eff1 == (~FIX_BUGS) \/ (state[c1] = "ACTIVE")
@@ -215,18 +223,20 @@ SettleFeedback ==
                     e2_new ==
                         IF ~eff2 THEN energy[c2]
                         ELSE IF adopt2 THEN Min(MAX_ENERGY, energy[c2] + 2)
+                        ELSE IF neutral2 THEN energy[c2]
                         ELSE IF c2 \in tr.germ THEN 0
                         ELSE Max(0, energy[c2] - 2)
 
                     s2_new ==
                         IF ~eff2 THEN state[c2]
-                        ELSE IF adopt2 THEN state[c2]
+                        ELSE IF adopt2 \/ neutral2 THEN state[c2]
                         ELSE IF (c2 \in tr.germ) \/ (e2_new = 0) THEN "SPORE"
                         ELSE state[c2]
 
                     r2_new ==
                         IF ~eff2 THEN rejects[c2]
                         ELSE IF adopt2 THEN Max(0, rejects[c2] - 1)
+                        ELSE IF neutral2 THEN rejects[c2]
                         ELSE Min(MAX_REJECTS, rejects[c2] + 1)
 
                     newState == [c \in CELLS |->

@@ -37,6 +37,9 @@ _CONFIG_KEYS = (
     "congestion_rent",
     "rent_threshold",
     "canopy_absorption_threshold",
+    "canopy_transmittance_margin",
+    "spore_breakthrough_margin",
+    "max_energy",
     "germination_threshold",
     "max_germinate_per_pulse",
     "residual_damping",
@@ -230,8 +233,11 @@ class SwarmSnapshotStore:
                 swarm._validate_dim(int(axis.shape[0]))
                 swarm._explicit_cone_axis = axis
 
+        spore_ids: set[str] = set()
         for idx, c_meta in enumerate(state_payload.get("cells", [])):
             oid = str(c_meta["origin_id"])
+            c_state = CellState(c_meta["state"])
+            is_spore = c_state == CellState.SPORE
             cell = KnowledgeCell(
                 cell_id=str(c_meta["cell_id"]),
                 content=origins_text[oid],
@@ -239,17 +245,22 @@ class SwarmSnapshotStore:
                 receptor_vec=receptors[idx],
                 origin_id=oid,
                 generation=int(c_meta.get("generation", 0)),
-                motility=float(c_meta.get("motility", 1.0)),
-                energy=float(c_meta.get("energy", 0.0)),
-                state=CellState(c_meta["state"]),
-                tubes={str(k): float(w) for k, w in c_meta.get("tubes", {}).items()},
+                motility=0.0 if is_spore else float(c_meta.get("motility", 1.0)),
+                energy=0.0 if is_spore else max(0.0, min(float(c_meta.get("energy", 0.0)), swarm.max_energy)),
+                state=c_state,
+                tubes={} if is_spore else {str(k): float(w) for k, w in c_meta.get("tubes", {}).items()},
                 delta_energy=float(c_meta.get("delta_energy", 0.0)),
-                shear_strain=float(c_meta.get("shear_strain", 0.0)),
+                shear_strain=0.0 if is_spore else float(c_meta.get("shear_strain", 0.0)),
                 rejection_count=int(c_meta.get("rejection_count", 0)),
                 mean_shear_vec=mean_shears[idx],
                 strain_dipole=dipoles[idx],
             )
+            if is_spore:
+                spore_ids.add(cell.cell_id)
             swarm.cells[cell.cell_id] = cell
+
+        if spore_ids:
+            swarm._purge_incoming_tubes(spore_ids)
 
         swarm._cache_dirty = True
         self._known_vault_origins = set(origins_text.keys())

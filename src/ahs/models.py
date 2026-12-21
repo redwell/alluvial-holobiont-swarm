@@ -130,6 +130,8 @@ class QueryTrace:
     proposals: list[QueryHopProposal] = field(default_factory=list)
     read_only: bool = False
     settled: bool = False
+    hops_executed: int = 0
+    spore_bank_scans: int = 0
 
     @property
     def cells(self) -> list[KnowledgeCell]:
