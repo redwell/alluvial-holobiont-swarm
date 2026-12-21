@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Dict, List
@@ -38,7 +39,11 @@ _CONFIG_KEYS = (
     "rent_threshold",
     "canopy_absorption_threshold",
     "canopy_transmittance_margin",
+    "canopy_vitality_ratio",
     "spore_breakthrough_margin",
+    "probation_breakthrough_margin",
+    "competitive_displacement",
+    "displacement_threshold",
     "max_energy",
     "germination_threshold",
     "max_germinate_per_pulse",
@@ -237,7 +242,19 @@ class SwarmSnapshotStore:
         for idx, c_meta in enumerate(state_payload.get("cells", [])):
             oid = str(c_meta["origin_id"])
             c_state = CellState(c_meta["state"])
-            is_spore = c_state == CellState.SPORE
+            rej_count = max(0, int(c_meta.get("rejection_count", 0)))
+            raw_energy = float(c_meta.get("energy", 0.0))
+            raw_delta = float(c_meta.get("delta_energy", 0.0))
+            # Enforce SporePurityInv and ActiveChronicOffenderInv on legacy/corrupted snapshots
+            is_spore = (
+                c_state == CellState.SPORE
+                or rej_count >= 3
+                or not math.isfinite(raw_energy)
+                or raw_energy <= 0.0
+            )
+            eff_state = CellState.SPORE if is_spore else CellState.ACTIVE
+            eff_energy = 0.0 if is_spore else min(raw_energy, swarm.max_energy)
+            eff_delta = 0.0 if (is_spore or not math.isfinite(raw_delta)) else max(0.0, raw_delta)
             cell = KnowledgeCell(
                 cell_id=str(c_meta["cell_id"]),
                 content=origins_text[oid],
@@ -246,14 +263,14 @@ class SwarmSnapshotStore:
                 origin_id=oid,
                 generation=int(c_meta.get("generation", 0)),
                 motility=0.0 if is_spore else float(c_meta.get("motility", 1.0)),
-                energy=0.0 if is_spore else max(0.0, min(float(c_meta.get("energy", 0.0)), swarm.max_energy)),
-                state=c_state,
+                energy=eff_energy,
+                state=eff_state,
                 tubes={} if is_spore else {str(k): float(w) for k, w in c_meta.get("tubes", {}).items()},
-                delta_energy=float(c_meta.get("delta_energy", 0.0)),
+                delta_energy=eff_delta,
                 shear_strain=0.0 if is_spore else float(c_meta.get("shear_strain", 0.0)),
-                rejection_count=int(c_meta.get("rejection_count", 0)),
-                mean_shear_vec=mean_shears[idx],
-                strain_dipole=dipoles[idx],
+                rejection_count=rej_count,
+                mean_shear_vec=None if is_spore else mean_shears[idx],
+                strain_dipole=None if is_spore else dipoles[idx],
             )
             if is_spore:
                 spore_ids.add(cell.cell_id)

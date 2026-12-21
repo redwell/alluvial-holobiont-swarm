@@ -59,7 +59,11 @@ class AlluvialHolobiontSwarm:
         rent_threshold: float = 0.70,
         canopy_absorption_threshold: float = 0.18,
         canopy_transmittance_margin: float = 0.12,
+        canopy_vitality_ratio: float = 0.85,
         spore_breakthrough_margin: float = 0.02,
+        probation_breakthrough_margin: float = 0.35,
+        competitive_displacement: float = 0.75,
+        displacement_threshold: float = 0.82,
         max_energy: float = 3.0,
         germination_threshold: float = 0.35,
         max_germinate_per_pulse: int = 4,
@@ -100,9 +104,30 @@ class AlluvialHolobiontSwarm:
         self.rent_threshold = rent_threshold
         self.canopy_absorption_threshold = canopy_absorption_threshold
         self.canopy_transmittance_margin = max(0.0, canopy_transmittance_margin)
+        if not math.isfinite(canopy_vitality_ratio) or not (0.0 <= canopy_vitality_ratio <= 1.0):
+            raise ValueError(
+                f"canopy_vitality_ratio must be finite and in [0.0, 1.0], got {canopy_vitality_ratio}"
+            )
+        self.canopy_vitality_ratio = float(canopy_vitality_ratio)
         self.spore_breakthrough_margin = max(0.0, spore_breakthrough_margin)
-        if max_energy <= 0.0:
-            raise ValueError(f"max_energy must be > 0, got {max_energy}")
+        if not math.isfinite(probation_breakthrough_margin) or probation_breakthrough_margin < 0.0:
+            raise ValueError(
+                "probation_breakthrough_margin must be finite and >= 0.0, "
+                f"got {probation_breakthrough_margin}"
+            )
+        self.probation_breakthrough_margin = float(probation_breakthrough_margin)
+        if not math.isfinite(competitive_displacement) or competitive_displacement < 0.0:
+            raise ValueError(
+                f"competitive_displacement must be finite and >= 0.0, got {competitive_displacement}"
+            )
+        self.competitive_displacement = float(competitive_displacement)
+        if not math.isfinite(displacement_threshold) or not (0.0 <= displacement_threshold < 1.0):
+            raise ValueError(
+                f"displacement_threshold must be finite and in [0.0, 1.0), got {displacement_threshold}"
+            )
+        self.displacement_threshold = float(displacement_threshold)
+        if not math.isfinite(max_energy) or max_energy <= 0.0:
+            raise ValueError(f"max_energy must be finite and > 0, got {max_energy}")
         self.max_energy = float(max_energy)
         self.germination_threshold = germination_threshold
         self.max_germinate_per_pulse = max_germinate_per_pulse
@@ -308,18 +333,27 @@ class AlluvialHolobiontSwarm:
             )
 
             germinated_flag = False
+            incumbent_permeable = best_cell is not None and (
+                best_cell.rejection_count > 0
+                or (
+                    self.canopy_vitality_ratio > 0.0
+                    and best_cell.energy > 0.0
+                    and best_cell.delta_energy < self.canopy_vitality_ratio * best_cell.energy
+                )
+            )
             should_percolate = (best_cell is None) or (
-                (hop_idx == 0 or gap_opened) and best_score < opaque_th
+                (hop_idx == 0 or gap_opened)
+                and (best_score < opaque_th or incumbent_permeable)
             )
 
             if should_percolate:
                 if self._spore_cells:
                     spore_bank_scans += 1
-                min_resonance = (
-                    self.germination_threshold
-                    if best_cell is None
-                    else max(self.germination_threshold, best_score + self.spore_breakthrough_margin)
-                )
+                if best_cell is None:
+                    min_resonance = self.germination_threshold
+                else:
+                    margin = 0.0 if best_cell.rejection_count > 0 else self.spore_breakthrough_margin
+                    min_resonance = max(self.germination_threshold, best_score + margin)
                 germinated = self._percolate_to_spores(
                     q,
                     budget,
@@ -418,6 +452,7 @@ class AlluvialHolobiontSwarm:
     def _sporulate_cell(self, cell: KnowledgeCell) -> None:
         """Transition a cell to dormant SPORE while preserving SporePurityInv."""
         cell.energy = 0.0
+        cell.delta_energy = 0.0
         cell.motility = 0.0
         cell.state = CellState.SPORE
         cell.tubes.clear()
@@ -451,11 +486,19 @@ class AlluvialHolobiontSwarm:
             raise ValueError("Cannot settle feedback on a read_only QueryTrace")
         if trace.settled:
             raise ValueError("QueryTrace has already been settled")
+        if not math.isfinite(rejection_penalty) or rejection_penalty < 0.0:
+            raise ValueError(
+                f"rejection_penalty must be finite and >= 0.0, got {rejection_penalty}"
+            )
+        if not math.isfinite(ltd_factor) or not (0.0 <= ltd_factor <= 1.0):
+            raise ValueError(f"ltd_factor must be finite and in [0.0, 1.0], got {ltd_factor}")
         trace.settled = True
 
         settled_payouts: Dict[str, float] = {}
         last_adopted_cell: KnowledgeCell | None = None
         last_adopted_payout: float = 0.0
+        adopted_records: List[Tuple[KnowledgeCell, float]] = []
+        adopted_origins: set[str] = set()
         newly_sporulated: set[str] = set()
         opaque_th = self._opaque_threshold()
         q0 = normalize(trace.initial_pulse.vec)
@@ -480,9 +523,8 @@ class AlluvialHolobiontSwarm:
             if weight > 0.05:
                 cell.rejection_count = max(0, cell.rejection_count - 1)
                 payout = weight * prop.proposed_payout
-                cell.energy += payout
-                cell.delta_energy += payout
-                cell.energy = min(cell.energy, self.max_energy)
+                cell.energy = min(cell.energy + payout, self.max_energy)
+                cell.delta_energy = min(cell.delta_energy + payout, 1.5 * self.max_energy)
 
                 shear = 1.0 - prop.cos_align
                 cell.motility = min(1.0, cell.motility + 0.25 * shear)
@@ -496,6 +538,8 @@ class AlluvialHolobiontSwarm:
 
                 last_adopted_cell = cell
                 last_adopted_payout = payout
+                adopted_records.append((cell, payout))
+                adopted_origins.add(cell.origin_id or cell.cell_id)
                 settled_payouts[cell.cell_id] = payout
 
                 if self.enable_speciation:
@@ -512,15 +556,14 @@ class AlluvialHolobiontSwarm:
                             upstream.tubes[cell.cell_id] = new_w
 
                 # Adaptive immune attribution: penalize only genuine false claimants
-                # (Hop-0 hijackers, failed spore breakthroughs, unanswered-query misses,
-                # or cells claiming >= opaque_th alignment to q0 or q_hop), sparing weak
-                # post-satisfaction residual fillers from collateral eviction in compressed pools.
+                # (Hop-0 hijackers, failed spore breakthroughs, or cells claiming >= opaque_th
+                # alignment to q0 or q_hop), sparing weak non-germinated Hop-1+ bystanders
+                # from collateral eviction even when Hop 0 was a rejected cuckoo hijacker.
                 q0_align = float(np.clip(np.dot(q0, prop.pre_receptor), -1.0, 1.0))
                 claimant_align = max(prop.cos_align, q0_align)
                 is_false_claimant = (
                     idx == 0
                     or prop.germinated_from_spore
-                    or last_adopted_cell is None
                     or claimant_align >= opaque_th
                 )
                 if not is_false_claimant:
@@ -540,10 +583,35 @@ class AlluvialHolobiontSwarm:
                     if c_idx is not None:
                         self._active_receptors[c_idx] = recoil
 
-                    cell.energy -= rejection_penalty
-                    if cell.energy <= 0.0:
+                    cell.energy -= rejection_penalty * cell.rejection_count
+                    if cell.energy <= 0.0 or cell.rejection_count >= 3:
                         self._sporulate_cell(cell)
                         newly_sporulated.add(cell.cell_id)
+
+        # Gause competitive niche displacement in energy space:
+        # When a cell wins adoption, non-adopted active rivals occupying the exact same
+        # semantic core niche (cos(core_rival, core_winner) > displacement_threshold)
+        # yield energy without incurring false immune rejection strikes.
+        if self.competitive_displacement > 0.0 and adopted_records:
+            self._ensure_cache()
+            if self._active_cells:
+                denom = 1.0 - self.displacement_threshold
+                for winner, payout in adopted_records:
+                    if payout <= 0.0 or not self._active_cells:
+                        continue
+                    core_sims = self._active_cores @ winner.core_vec
+                    rival_indices = np.flatnonzero(core_sims > self.displacement_threshold)
+                    for r_idx in rival_indices:
+                        rival = self._active_cells[int(r_idx)]
+                        if rival.state != CellState.ACTIVE:
+                            continue
+                        if (rival.origin_id or rival.cell_id) in adopted_origins:
+                            continue
+                        overlap_frac = (float(core_sims[int(r_idx)]) - self.displacement_threshold) / denom
+                        rival.energy -= self.competitive_displacement * overlap_frac * payout
+                        if rival.energy <= 0.0:
+                            self._sporulate_cell(rival)
+                            newly_sporulated.add(rival.cell_id)
 
         if newly_sporulated:
             self._purge_incoming_tubes(newly_sporulated)
@@ -844,11 +912,13 @@ class AlluvialHolobiontSwarm:
             if sp.rejection_count >= 2:
                 continue
             if sp.rejection_count == 1:
-                if float(resonances[int(idx)]) < min(0.99, self._opaque_threshold() + 0.35):
+                probation_th = min(0.99, self._opaque_threshold() + self.probation_breakthrough_margin)
+                if float(resonances[int(idx)]) < probation_th:
                     continue
             if mutate:
                 sp.state = CellState.ACTIVE
                 sp.energy = min(self.max_energy, max(0.6, leaked_budget))
+                sp.delta_energy = sp.energy
                 sp.motility = 0.9
             awakened.append(sp)
             active_by_origin[oid] = active_by_origin.get(oid, 0) + 1

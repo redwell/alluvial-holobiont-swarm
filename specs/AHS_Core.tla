@@ -196,17 +196,34 @@ SettleFeedback ==
        ELSE
            \E adopt1 \in BOOLEAN, adopt2 \in BOOLEAN, neutral2 \in BOOLEAN :
                /\ (n = 1 => (adopt2 = FALSE /\ neutral2 = FALSE))
-               /\ (neutral2 => (FIX_BUGS /\ n = 2 /\ adopt1 /\ ~adopt2 /\ c2 \notin tr.germ))
+               /\ (neutral2 => (FIX_BUGS /\ n = 2 /\ ~adopt2 /\ c2 \notin tr.germ))
                /\ LET
                     \* Under FIX_BUGS, skip cells that already sporulated during an interleaved step
                     eff1 == (~FIX_BUGS) \/ (state[c1] = "ACTIVE")
                     eff2 == (n = 2) /\ ((~FIX_BUGS) \/ (state[c2] = "ACTIVE"))
 
+                    adoptedOrigins ==
+                        (IF eff1 /\ adopt1 THEN {OriginOf(c1)} ELSE {})
+                        \cup (IF eff2 /\ adopt2 THEN {OriginOf(c2)} ELSE {})
+
+                    \* Active rivals eligible for Gause niche competitive displacement
+                    dispCandidates ==
+                        IF FIX_BUGS /\ adoptedOrigins # {}
+                        THEN {u \in ActiveCells : OriginOf(u) \notin adoptedOrigins}
+                        ELSE {}
+                  IN
+                  \E dispSet \in SUBSET dispCandidates :
+                  LET
                     \* Compute post-settlement energy, state, rejects for c1 and c2
+                    r1_new ==
+                        IF ~eff1 THEN rejects[c1]
+                        ELSE IF adopt1 THEN Max(0, rejects[c1] - 1)
+                        ELSE Min(MAX_REJECTS, rejects[c1] + 1)
+
                     e1_new ==
                         IF ~eff1 THEN energy[c1]
                         ELSE IF adopt1 THEN Min(MAX_ENERGY, energy[c1] + 2)
-                        ELSE IF c1 \in tr.germ THEN 0
+                        ELSE IF (c1 \in tr.germ) \/ (FIX_BUGS /\ r1_new >= MAX_REJECTS) THEN 0
                         ELSE Max(0, energy[c1] - 2)
 
                     s1_new ==
@@ -215,16 +232,17 @@ SettleFeedback ==
                         ELSE IF (c1 \in tr.germ) \/ (e1_new = 0) THEN "SPORE"
                         ELSE state[c1]
 
-                    r1_new ==
-                        IF ~eff1 THEN rejects[c1]
-                        ELSE IF adopt1 THEN Max(0, rejects[c1] - 1)
-                        ELSE Min(MAX_REJECTS, rejects[c1] + 1)
+                    r2_new ==
+                        IF ~eff2 THEN rejects[c2]
+                        ELSE IF adopt2 THEN Max(0, rejects[c2] - 1)
+                        ELSE IF neutral2 THEN rejects[c2]
+                        ELSE Min(MAX_REJECTS, rejects[c2] + 1)
 
                     e2_new ==
                         IF ~eff2 THEN energy[c2]
                         ELSE IF adopt2 THEN Min(MAX_ENERGY, energy[c2] + 2)
                         ELSE IF neutral2 THEN energy[c2]
-                        ELSE IF c2 \in tr.germ THEN 0
+                        ELSE IF (c2 \in tr.germ) \/ (FIX_BUGS /\ r2_new >= MAX_REJECTS) THEN 0
                         ELSE Max(0, energy[c2] - 2)
 
                     s2_new ==
@@ -233,21 +251,28 @@ SettleFeedback ==
                         ELSE IF (c2 \in tr.germ) \/ (e2_new = 0) THEN "SPORE"
                         ELSE state[c2]
 
-                    r2_new ==
-                        IF ~eff2 THEN rejects[c2]
-                        ELSE IF adopt2 THEN Max(0, rejects[c2] - 1)
-                        ELSE IF neutral2 THEN rejects[c2]
-                        ELSE Min(MAX_REJECTS, rejects[c2] + 1)
+                    \* Post-hop energy/state before competitive displacement
+                    ePostHop == [c \in CELLS |->
+                        IF c = c1 THEN e1_new
+                        ELSE IF n = 2 /\ c = c2 THEN e2_new
+                        ELSE energy[c]]
 
-                    newState == [c \in CELLS |->
+                    sPostHop == [c \in CELLS |->
                         IF c = c1 THEN s1_new
                         ELSE IF n = 2 /\ c = c2 THEN s2_new
                         ELSE state[c]]
 
+                    \* Competitive niche displacement deducts energy from non-adopted active rivals
+                    \* WITHOUT incrementing rejects[u] (no false immune quarantine)
                     newEnergy == [c \in CELLS |->
-                        IF c = c1 THEN e1_new
-                        ELSE IF n = 2 /\ c = c2 THEN e2_new
-                        ELSE energy[c]]
+                        IF c \in dispSet /\ sPostHop[c] = "ACTIVE"
+                        THEN Max(0, ePostHop[c] - 2)
+                        ELSE ePostHop[c]]
+
+                    newState == [c \in CELLS |->
+                        IF c \in dispSet /\ sPostHop[c] = "ACTIVE" /\ newEnergy[c] = 0
+                        THEN "SPORE"
+                        ELSE sPostHop[c]]
 
                     newRejects == [c \in CELLS |->
                         IF c = c1 THEN r1_new
@@ -272,8 +297,9 @@ SettleFeedback ==
                     \* Pre-fix bug: germinated_from_spore rejection forgot tubes.clear(),
                     \* and eviction left dangling incoming tubes from other cells!
                     t_after_local == [c \in CELLS |->
-                        IF c = c1 /\ s1_new = "SPORE" /\ (FIX_BUGS \/ ~(c1 \in tr.germ)) THEN ZeroTubeMap
-                        ELSE IF n = 2 /\ c = c2 /\ s2_new = "SPORE" /\ (FIX_BUGS \/ ~(c2 \in tr.germ)) THEN ZeroTubeMap
+                        IF c = c1 /\ newState[c1] = "SPORE" /\ (FIX_BUGS \/ ~(c1 \in tr.germ)) THEN ZeroTubeMap
+                        ELSE IF n = 2 /\ c = c2 /\ newState[c2] = "SPORE" /\ (FIX_BUGS \/ ~(c2 \in tr.germ)) THEN ZeroTubeMap
+                        ELSE IF FIX_BUGS /\ c \in dispSet /\ newState[c] = "SPORE" THEN ZeroTubeMap
                         ELSE IF c = c1 THEN t_c1_updated
                         ELSE tubes[c]]
 
@@ -493,6 +519,10 @@ ActiveCloneCapInv ==
 NoPhantomBypassInv ==
     \A p \in lastBypasses : tubes[p[1]][p[2]] >= PRUNE_THRESH
 
+\* 6. Active T-Cell Apoptosis: no chronic offender (>= MAX_REJECTS net rejections) remains ACTIVE
+ActiveChronicOffenderInv ==
+    \A c \in ActiveCells : rejects[c] < MAX_REJECTS
+
 Safety ==
     /\ TypeOK
     /\ SporePurityInv
@@ -500,6 +530,7 @@ Safety ==
     /\ TubeCapacityAndDegreeInv
     /\ ActiveCloneCapInv
     /\ NoPhantomBypassInv
+    /\ ActiveChronicOffenderInv
 
 -----------------------------------------------------------------------------
 (* ACTION & TEMPORAL PROPERTIES *)
