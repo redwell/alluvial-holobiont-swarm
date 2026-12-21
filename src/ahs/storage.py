@@ -181,12 +181,14 @@ class SwarmSnapshotStore:
             dipoles = np.empty((0, dim), dtype=np.float32)
 
         tmp_npz = self.state_dir / "receptors_tmp.npz"
-        np.savez(
-            tmp_npz,
-            receptors=receptors,
-            mean_shears=mean_shears,
-            dipoles=dipoles,
-        )
+        save_kwargs: Dict[str, np.ndarray] = {
+            "receptors": receptors,
+            "mean_shears": mean_shears,
+            "dipoles": dipoles,
+        }
+        if swarm._explicit_cone_axis is not None:
+            save_kwargs["explicit_cone_axis"] = np.asarray(swarm._explicit_cone_axis, dtype=np.float32)
+        np.savez(tmp_npz, **save_kwargs)
         os.replace(tmp_npz, self.state_vecs_path)
 
     def save(self, swarm: AlluvialHolobiontSwarm) -> int:
@@ -213,7 +215,9 @@ class SwarmSnapshotStore:
                 origin_cores[str(oid)] = vec
 
         state_payload = json.loads(self.state_meta_path.read_text(encoding="utf-8"))
-        swarm = AlluvialHolobiontSwarm(**state_payload.get("config", {}))
+        raw_cfg = state_payload.get("config", {})
+        filtered_cfg = {k: raw_cfg[k] for k in _CONFIG_KEYS if k in raw_cfg} if isinstance(raw_cfg, dict) else {}
+        swarm = AlluvialHolobiontSwarm(**filtered_cfg)
         swarm._dim = state_payload.get("dim") or vault_meta.get("dim") or None
         swarm._clone_seq = {str(k): int(v) for k, v in state_payload.get("clone_seq", {}).items()}
 
@@ -221,6 +225,10 @@ class SwarmSnapshotStore:
             receptors = s_npz["receptors"]
             mean_shears = s_npz["mean_shears"]
             dipoles = s_npz["dipoles"]
+            if "explicit_cone_axis" in s_npz.files and s_npz["explicit_cone_axis"].size > 0:
+                axis = np.asarray(s_npz["explicit_cone_axis"], dtype=np.float32).copy()
+                swarm._validate_dim(int(axis.shape[0]))
+                swarm._explicit_cone_axis = axis
 
         for idx, c_meta in enumerate(state_payload.get("cells", [])):
             oid = str(c_meta["origin_id"])
