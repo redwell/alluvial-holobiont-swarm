@@ -50,6 +50,12 @@ _CONFIG_KEYS = (
     "residual_damping",
     "budget_decay",
     "cone_preserving",
+    "adaptive_hop_stopping",
+    "hop_stop_ratio",
+    "hop_stop_saturation_margin",
+    "hop_stop_adapt_margin",
+    "hop_stop_maturity_ratio",
+    "hop_stop_max_active_ratio",
 )
 
 
