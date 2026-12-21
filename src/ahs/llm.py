@@ -137,6 +137,75 @@ def _safe_citation_weight(val: object) -> float | None:
     return max(0.0, min(1.0, fval))
 
 
+def _extract_first_json_object(text: str) -> str | None:
+    """Extract the first balanced JSON object `{...}` from text (respecting JSON string escapes)."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : i + 1]
+    return None
+
+
+def parse_json_citation_with_status(
+    raw_text: str, candidates: Sequence[KnowledgeCell]
+) -> tuple[CitationResult, str]:
+    """Parse structured JSON citation output and report parse mode ('strict', 'extracted', or 'failed')."""
+    cleaned = raw_text.strip()
+    # Strip optional thinking tags emitted by reasoning-capable open-weight models (closed or truncated)
+    cleaned = re.sub(r"<\|?thought\|?>.*?</\|?thought\|?>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"<(?:thought|think)>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+
+    status = "strict"
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        snippet = _extract_first_json_object(cleaned)
+        if snippet is None:
+            return CitationResult(answer=cleaned, citations={c.cell_id: 0.0 for c in candidates}), "failed"
+        try:
+            parsed = json.loads(snippet)
+            status = "extracted"
+        except json.JSONDecodeError:
+            return CitationResult(answer=cleaned, citations={c.cell_id: 0.0 for c in candidates}), "failed"
+
+    if not isinstance(parsed, dict):
+        return CitationResult(answer="", citations={c.cell_id: 0.0 for c in candidates}), "failed"
+    answer = str(parsed.get("answer", ""))
+    raw_cites = parsed.get("citations", {})
+    if not isinstance(raw_cites, dict):
+        raw_cites = {}
+    citations: Dict[str, float] = {}
+    for c in candidates:
+        weight = _safe_citation_weight(raw_cites.get(c.cell_id))
+        if weight is None and c.origin_id:
+            weight = _safe_citation_weight(raw_cites.get(c.origin_id))
+        citations[c.cell_id] = weight if weight is not None else 0.0
+    return CitationResult(answer=answer, citations=citations), status
+
+
 def _parse_json_citation_response(raw_text: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):

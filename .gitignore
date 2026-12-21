@@ -31,4 +31,5 @@ venv/
 
 # TLA+ / TLC2 temporary trace & state files
 specs/states/
+states/
 specs/*_TTrace_*

@@ -204,21 +204,31 @@ class CachedLLMGenerator(LLMGenerator):
 
     def __init__(
         self,
-        inner: LLMGenerator,
+        inner: LLMGenerator | None,
         cache_path: str | Path,
         *,
         max_retries: int = 3,
+        model_id: str | None = None,
     ) -> None:
+        if inner is None and not model_id:
+            raise ValueError("Either inner or explicit model_id must be provided to CachedLLMGenerator")
         self.inner = inner
         self.cache_path = Path(cache_path)
         self.max_retries = max_retries
-        self.model_id = _llm_model_id(inner)
+        self.model_id = model_id if model_id is not None else _llm_model_id(inner)  # type: ignore[arg-type]
 
         self._entries: Dict[str, Dict[str, object]] = {}
+        self.metadata: Dict[str, object] = {}
         self.cache_hits: int = 0
         self.cache_misses: int = 0
         self.api_calls: int = 0
         self._load_cache()
+        self._base_metadata: Dict[str, object] = dict(self.metadata)
+        self._init_inner_telemetry: Dict[str, object] = (
+            dict(self.inner.telemetry_dict())  # type: ignore[attr-defined]
+            if (self.inner is not None and hasattr(self.inner, "telemetry_dict"))
+            else {}
+        )
 
     def _load_cache(self) -> None:
         if not self.cache_path.exists():
@@ -233,9 +243,63 @@ class CachedLLMGenerator(LLMGenerator):
         entries = payload.get("entries", {})
         if isinstance(entries, dict):
             self._entries = entries
+        meta = payload.get("metadata", {})
+        if isinstance(meta, dict):
+            self.metadata = dict(meta)
+
+    def _merge_inner_telemetry(self) -> None:
+        if self.inner is None or not hasattr(self.inner, "telemetry_dict"):
+            return
+        cur = self.inner.telemetry_dict()  # type: ignore[attr-defined]
+        if not isinstance(cur, dict):
+            return
+        init = self._init_inner_telemetry
+        cur_calls = int(cur.get("total_calls", 0))
+        init_calls = int(init.get("total_calls", 0))
+        delta_calls = cur_calls - init_calls
+        if delta_calls <= 0:
+            # Never clobber persisted GPU telemetry on 0-miss re-runs
+            return
+
+        base = self._base_metadata
+        base_calls = int(base.get("total_calls", 0))
+        base_strict = int(base.get("json_strict", 0))
+        base_ext = int(base.get("json_extracted", 0))
+        base_fail = int(base.get("json_failed", 0))
+        base_ms = float(base.get("avg_gen_ms_per_call", 0.0)) * base_calls
+
+        delta_strict = int(cur.get("json_strict", 0)) - int(init.get("json_strict", 0))
+        delta_ext = int(cur.get("json_extracted", 0)) - int(init.get("json_extracted", 0))
+        delta_fail = int(cur.get("json_failed", 0)) - int(init.get("json_failed", 0))
+        cur_ms = float(cur.get("avg_gen_ms_per_call", 0.0)) * cur_calls
+        init_ms = float(init.get("avg_gen_ms_per_call", 0.0)) * init_calls
+        delta_ms = max(0.0, cur_ms - init_ms)
+
+        tot_calls = base_calls + delta_calls
+        tot_strict = base_strict + max(0, delta_strict)
+        tot_ext = base_ext + max(0, delta_ext)
+        tot_fail = base_fail + max(0, delta_fail)
+        tot_ms = base_ms + delta_ms
+
+        merged = dict(base)
+        for k in ("model", "precision", "device"):
+            if cur.get(k):
+                merged[k] = cur[k]
+        merged.update(
+            {
+                "total_calls": tot_calls,
+                "json_strict": tot_strict,
+                "json_extracted": tot_ext,
+                "json_failed": tot_fail,
+                "json_valid_rate": (tot_strict + tot_ext) / float(tot_calls) if tot_calls > 0 else 1.0,
+                "avg_gen_ms_per_call": tot_ms / float(tot_calls) if tot_calls > 0 else 0.0,
+            }
+        )
+        self.metadata = merged
 
     def save_cache(self) -> None:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self._merge_inner_telemetry()
         fd, tmp_name = tempfile.mkstemp(
             dir=self.cache_path.parent,
             prefix=f".{self.cache_path.stem}_",
@@ -244,12 +308,11 @@ class CachedLLMGenerator(LLMGenerator):
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
+            payload: Dict[str, object] = {"model_id": self.model_id, "entries": self._entries}
+            if self.metadata:
+                payload["metadata"] = self.metadata
             tmp_path.write_text(
-                json.dumps(
-                    {"model_id": self.model_id, "entries": self._entries},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             os.replace(tmp_path, self.cache_path)
@@ -312,6 +375,10 @@ class CachedLLMGenerator(LLMGenerator):
         return result
 
     def _generate_with_retry(self, question: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
+        if self.inner is None:
+            raise RuntimeError(
+                f"LLM cache miss for '{self.model_id}' at {self.cache_path} with inner=None (replay-only mode)."
+            )
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             try:
