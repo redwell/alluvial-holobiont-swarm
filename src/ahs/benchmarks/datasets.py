@@ -17,6 +17,7 @@ import numpy as np
 
 _BEIR_SCIFACT_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip"
 _HF_JQARA_ROWS_URL = "https://datasets-server.huggingface.co/rows"
+_HF_HOTPOTQA_DATASET = "hotpotqa/hotpot_qa"
 
 
 @dataclass
@@ -29,6 +30,8 @@ class RetrievalDataset:
     queries: Dict[str, str]
     qrels: Dict[str, Dict[str, int]]
     candidate_pools: Dict[str, List[str]] = field(default_factory=dict)
+    question_types: Dict[str, str] = field(default_factory=dict)
+    answers: Dict[str, str] = field(default_factory=dict)
 
 
 def _download_file_atomic(url: str, dest_path: Path, timeout: float = 45.0) -> None:
@@ -276,3 +279,129 @@ def _parse_jqara_rows(
         qrels=qrels,
         candidate_pools=candidate_pools,
     )
+
+
+def _parse_hotpotqa_rows(rows: List[Dict[str, object]], *, split: str, max_queries: int) -> RetrievalDataset:
+    """Parse HotpotQA distractor rows into RetrievalDataset with 2 supporting facts & 10-doc pools."""
+    corpus: Dict[str, str] = {}
+    queries: Dict[str, str] = {}
+    qrels: Dict[str, Dict[str, int]] = {}
+    candidate_pools: Dict[str, List[str]] = {}
+    question_types: Dict[str, str] = {}
+    answers: Dict[str, str] = {}
+
+    for r in rows:
+        if len(queries) >= max_queries:
+            break
+        qid = str(r["id"])
+        q_text = str(r["question"]).strip()
+        ans = str(r.get("answer", "")).strip()
+        q_type = str(r.get("type", "unknown")).strip()
+
+        ctx = r.get("context", {})
+        titles = list(ctx.get("title", [])) if isinstance(ctx, dict) else []  # type: ignore[union-attr]
+        sent_lists = list(ctx.get("sentences", [])) if isinstance(ctx, dict) else []  # type: ignore[union-attr]
+
+        sf = r.get("supporting_facts", {})
+        sf_titles = set(sf.get("title", [])) if isinstance(sf, dict) else set()  # type: ignore[union-attr]
+
+        pool: List[str] = []
+        pool_seen: set[str] = set()
+        pos_rels: Dict[str, int] = {}
+
+        for title_raw, sents in zip(titles, sent_lists):
+            title = str(title_raw).strip()
+            if not title:
+                continue
+            body = " ".join(str(s).strip() for s in sents if str(s).strip()).strip()
+            if not body:
+                continue
+            doc_id = title
+            if doc_id not in corpus:
+                corpus[doc_id] = f"[{title}]\n{body}"
+            if doc_id not in pool_seen:
+                pool_seen.add(doc_id)
+                pool.append(doc_id)
+            if title in sf_titles:
+                pos_rels[doc_id] = 1
+
+        # Keep genuine multi-hop questions with >= 2 supporting fact passages present in context
+        if len(pos_rels) >= 2 and q_text:
+            queries[qid] = q_text
+            qrels[qid] = pos_rels
+            candidate_pools[qid] = pool
+            question_types[qid] = q_type
+            answers[qid] = ans
+
+    return RetrievalDataset(
+        name=f"HotpotQA-{split} ({len(queries)}q/{len(corpus)}d)",
+        language="en",
+        corpus=corpus,
+        queries=queries,
+        qrels=qrels,
+        candidate_pools=candidate_pools,
+        question_types=question_types,
+        answers=answers,
+    )
+
+
+def load_hotpotqa(
+    cache_dir: str | Path = ".ahs_cache/datasets",
+    *,
+    split: str = "validation",
+    max_queries: int = 100,
+    config: str = "distractor",
+) -> RetrievalDataset:
+    """Download (once) and load HotpotQA distractor split (`train` or `validation`) with atomic JSONL cache."""
+    base = Path(cache_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    cache_file = base / f"hotpotqa_{config}_{split}_q{max_queries}.jsonl"
+
+    rows: List[Dict[str, object]] = []
+    if cache_file.exists():
+        for line in cache_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    else:
+        page_size = 50
+        offset = 0
+        # Over-fetch slightly in case any record has < 2 distinct supporting fact titles
+        target_raw = max_queries + 15
+        while len(rows) < target_raw:
+            length = min(page_size, target_raw - len(rows))
+            params = urllib.parse.urlencode(
+                {
+                    "dataset": _HF_HOTPOTQA_DATASET,
+                    "config": config,
+                    "split": split,
+                    "offset": offset,
+                    "length": length,
+                }
+            )
+            url = f"{_HF_JQARA_ROWS_URL}?{params}"
+            with urllib.request.urlopen(url, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            batch_rows = payload.get("rows", [])
+            if not batch_rows:
+                break
+            for item in batch_rows:
+                rows.append(item["row"])
+            offset += len(batch_rows)
+            if len(batch_rows) < length:
+                break
+
+        fd, tmp_name = tempfile.mkstemp(dir=base, prefix=f".{cache_file.name}_")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, cache_file)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    return _parse_hotpotqa_rows(rows, split=split, max_queries=max_queries)
+

@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Dict, List, Sequence
+from typing import Callable, Dict, List, Sequence
 import urllib.error
 
 import numpy as np
 
 from ..embeddings import Embedder
-from ..models import normalize
+from ..llm import CitationResult, LLMGenerator
+from ..models import KnowledgeCell, normalize
 
 
 def _text_hash(text: str) -> str:
@@ -185,3 +187,176 @@ class CachedEmbedder(Embedder):
                     time.sleep(1.5 * (2**attempt))
         assert last_err is not None
         raise last_err
+
+
+def _llm_model_id(generator: LLMGenerator) -> str:
+    model_name = getattr(generator, "model", "default")
+    return f"{type(generator).__name__}:{model_name}"
+
+
+class CachedLLMGenerator(LLMGenerator):
+    """Disk-cached wrapper around any LLMGenerator for deterministic, zero-repeat-billing Phase 2b runs.
+
+    Keys each call by SHA-256 of `(model_id, question, [(cell_id, content), ...])`, persists
+    atomically with `mkstemp` + `os.replace`, and verifies `model_id` on load to prevent
+    cross-model cache contamination.
+    """
+
+    def __init__(
+        self,
+        inner: LLMGenerator,
+        cache_path: str | Path,
+        *,
+        max_retries: int = 3,
+    ) -> None:
+        self.inner = inner
+        self.cache_path = Path(cache_path)
+        self.max_retries = max_retries
+        self.model_id = _llm_model_id(inner)
+
+        self._entries: Dict[str, Dict[str, object]] = {}
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+        self.api_calls: int = 0
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        if not self.cache_path.exists():
+            return
+        payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        saved_model = str(payload.get("model_id", ""))
+        if saved_model and saved_model != self.model_id:
+            raise ValueError(
+                f"LLM cache model mismatch at {self.cache_path}: "
+                f"expected '{self.model_id}', found '{saved_model}'"
+            )
+        entries = payload.get("entries", {})
+        if isinstance(entries, dict):
+            self._entries = entries
+
+    def save_cache(self) -> None:
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.cache_path.parent,
+            prefix=f".{self.cache_path.stem}_",
+            suffix=".json",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_text(
+                json.dumps(
+                    {"model_id": self.model_id, "entries": self._entries},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.cache_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    def _make_key(self, question: str, candidates: Sequence[KnowledgeCell]) -> str:
+        sig = json.dumps(
+            {
+                "m": self.model_id,
+                "q": question,
+                "c": [(c.cell_id, c.content) for c in candidates],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:32]
+
+    def generate(self, question: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
+        key = self._make_key(question, candidates)
+        if key in self._entries:
+            self.cache_hits += 1
+            hit = self._entries[key]
+            raw_cites = hit.get("citations", {})
+            cites = {str(k): float(v) for k, v in raw_cites.items()} if isinstance(raw_cites, dict) else {}
+            return CitationResult(answer=str(hit.get("answer", "")), citations=cites)
+
+        self.cache_misses += 1
+        result = self._generate_with_retry(question, candidates)
+        self.api_calls += 1
+        self._entries[key] = {
+            "answer": result.answer,
+            "citations": result.citations,
+        }
+        self.save_cache()
+        return result
+
+    def _generate_with_retry(self, question: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                return self.inner.generate(question, candidates)
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                if exc.code in (400, 401, 403, 404):
+                    raise RuntimeError(f"HTTP {exc.code} from LLM API: {detail}") from exc
+                last_err = RuntimeError(f"HTTP {exc.code} from LLM API: {detail}")
+                if attempt + 1 < self.max_retries:
+                    time.sleep(1.5 * (2**attempt))
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(1.5 * (2**attempt))
+        assert last_err is not None
+        raise last_err
+
+
+class CachedKeyValueStore:
+    """Generic atomic JSON cache for deterministic LLM paraphrases or auxiliary generation artifacts."""
+
+    def __init__(self, cache_path: str | Path, *, namespace: str) -> None:
+        self.cache_path = Path(cache_path)
+        self.namespace = namespace
+        self._data: Dict[str, str] = {}
+        self.hits: int = 0
+        self.misses: int = 0
+        if self.cache_path.exists():
+            payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if payload.get("namespace") not in (None, "", namespace):
+                raise ValueError(
+                    f"Cache namespace mismatch at {self.cache_path}: expected '{namespace}', got '{payload.get('namespace')}'"
+                )
+            raw = payload.get("data", {})
+            if isinstance(raw, dict):
+                self._data = {str(k): str(v) for k, v in raw.items()}
+
+    def get_or_compute(self, key: str, fn: Callable[[], str]) -> str:
+        if key in self._data:
+            self.hits += 1
+            return self._data[key]
+        self.misses += 1
+        val = fn()
+        self._data[key] = val
+        self.save()
+        return val
+
+    def save(self) -> None:
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.cache_path.parent,
+            prefix=f".{self.cache_path.stem}_",
+            suffix=".json",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_text(
+                json.dumps({"namespace": self.namespace, "data": self._data}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.cache_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
