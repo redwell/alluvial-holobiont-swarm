@@ -99,9 +99,11 @@ class AlluvialHolobiontSwarm:
         self.congestion_rent = congestion_rent
         self.rent_threshold = rent_threshold
         self.canopy_absorption_threshold = canopy_absorption_threshold
-        self.canopy_transmittance_margin = canopy_transmittance_margin
-        self.spore_breakthrough_margin = spore_breakthrough_margin
-        self.max_energy = max_energy
+        self.canopy_transmittance_margin = max(0.0, canopy_transmittance_margin)
+        self.spore_breakthrough_margin = max(0.0, spore_breakthrough_margin)
+        if max_energy <= 0.0:
+            raise ValueError(f"max_energy must be > 0, got {max_energy}")
+        self.max_energy = float(max_energy)
         self.germination_threshold = germination_threshold
         self.max_germinate_per_pulse = max_germinate_per_pulse
         self.residual_damping = residual_damping
@@ -286,10 +288,16 @@ class AlluvialHolobiontSwarm:
             if b_norm > 1e-6:
                 satisfied_basis.append((cand / b_norm).astype(np.float32, copy=False))
 
-        for _ in range(max_hops):
+        opaque_th = self._opaque_threshold()
+        gap_opened = False
+        hops_executed = 0
+        spore_bank_scans = 0
+
+        for hop_idx in range(max_hops):
             if budget < 0.08 or float(np.linalg.norm(q)) < 1e-6:
                 break
 
+            hops_executed += 1
             self._ensure_cache()
             prev_cell = proposals[-1].cell if proposals else None
             best_cell, best_score = self._select_best_active_cell(
@@ -300,35 +308,33 @@ class AlluvialHolobiontSwarm:
             )
 
             germinated_flag = False
-            leaked_budget = budget
-            if best_cell is not None:
-                if self.canopy_transmittance_margin <= 0.0:
-                    transmittance = 0.0
-                else:
-                    excess = max(0.0, best_score - self.canopy_absorption_threshold)
-                    transmittance = math.exp(-excess / self.canopy_transmittance_margin)
-                leaked_budget = budget * transmittance
+            should_percolate = (best_cell is None) or (
+                (hop_idx == 0 or gap_opened) and best_score < opaque_th
+            )
 
-            if best_cell is None or leaked_budget >= 0.08:
+            if should_percolate:
+                if self._spore_cells:
+                    spore_bank_scans += 1
+                min_resonance = (
+                    self.germination_threshold
+                    if best_cell is None
+                    else max(self.germination_threshold, best_score + self.spore_breakthrough_margin)
+                )
                 germinated = self._percolate_to_spores(
                     q,
-                    leaked_budget,
+                    budget,
                     visited_origins=visited_origins,
                     visited_cells=visited_cells,
-                    mutate=False,
+                    min_resonance=min_resonance,
+                    max_results=1,
+                    mutate=not read_only,
                 )
                 if germinated:
-                    cand_spore = germinated[0]
-                    cand_score = float(np.dot(cand_spore.core_vec, q))
-                    if best_cell is None or cand_score > best_score + self.spore_breakthrough_margin:
-                        best_cell = cand_spore
-                        germinated_flag = True
-                        if not read_only:
-                            best_cell.state = CellState.ACTIVE
-                            best_cell.energy = min(self.max_energy, max(0.6, leaked_budget))
-                            best_cell.motility = 0.9
-                            self._cache_dirty = True
-                            self._ensure_cache()
+                    best_cell = germinated[0]
+                    germinated_flag = True
+                    gap_opened = True
+                    if not read_only:
+                        self._ensure_cache()
                 elif best_cell is None:
                     break
 
@@ -394,7 +400,20 @@ class AlluvialHolobiontSwarm:
                     q = normalize(blended)
             budget *= self.budget_decay
 
-        return QueryTrace(initial_pulse=pulse, proposals=proposals, read_only=read_only)
+        return QueryTrace(
+            initial_pulse=pulse,
+            proposals=proposals,
+            read_only=read_only,
+            hops_executed=hops_executed,
+            spore_bank_scans=spore_bank_scans,
+        )
+
+    def _opaque_threshold(self) -> float:
+        """Strong-claim / opaque-canopy threshold shared by transmittance and immune attribution."""
+        return max(
+            self.canopy_absorption_threshold,
+            min(0.85, self.germination_threshold + self.canopy_transmittance_margin),
+        )
 
     def _sporulate_cell(self, cell: KnowledgeCell) -> None:
         """Transition a cell to dormant SPORE while preserving SporePurityInv."""
@@ -438,6 +457,8 @@ class AlluvialHolobiontSwarm:
         last_adopted_cell: KnowledgeCell | None = None
         last_adopted_payout: float = 0.0
         newly_sporulated: set[str] = set()
+        opaque_th = self._opaque_threshold()
+        q0 = normalize(trace.initial_pulse.vec)
 
         for idx, prop in enumerate(trace.proposals):
             cell = prop.cell
@@ -481,7 +502,6 @@ class AlluvialHolobiontSwarm:
                     self._maybe_speciate(cell)
             else:
                 settled_payouts[cell.cell_id] = 0.0
-                cell.rejection_count += 1
                 if idx > 0:
                     upstream = trace.proposals[idx - 1].cell
                     if cell.cell_id in upstream.tubes:
@@ -491,6 +511,22 @@ class AlluvialHolobiontSwarm:
                         else:
                             upstream.tubes[cell.cell_id] = new_w
 
+                # Adaptive immune attribution: penalize only genuine false claimants
+                # (Hop-0 hijackers, failed spore breakthroughs, unanswered-query misses,
+                # or cells claiming >= opaque_th alignment to q0 or q_hop), sparing weak
+                # post-satisfaction residual fillers from collateral eviction in compressed pools.
+                q0_align = float(np.clip(np.dot(q0, prop.pre_receptor), -1.0, 1.0))
+                claimant_align = max(prop.cos_align, q0_align)
+                is_false_claimant = (
+                    idx == 0
+                    or prop.germinated_from_spore
+                    or last_adopted_cell is None
+                    or claimant_align >= opaque_th
+                )
+                if not is_false_claimant:
+                    continue
+
+                cell.rejection_count += 1
                 if prop.germinated_from_spore:
                     self._sporulate_cell(cell)
                     newly_sporulated.add(cell.cell_id)
@@ -772,6 +808,8 @@ class AlluvialHolobiontSwarm:
         visited_origins: set[str] | None = None,
         visited_cells: set[str] | None = None,
         *,
+        min_resonance: float | None = None,
+        max_results: int | None = None,
         mutate: bool = True,
     ) -> List[KnowledgeCell]:
         """Rule 3b: Vectorized canopy-gap superbloom germination of dormant spores."""
@@ -779,8 +817,11 @@ class AlluvialHolobiontSwarm:
         if not self._spore_cells:
             return []
 
+        threshold = self.germination_threshold if min_resonance is None else float(min_resonance)
+        limit = self.max_germinate_per_pulse if max_results is None else max(1, int(max_results))
+
         resonances = self._spore_cores @ residual_q
-        hit_indices = np.flatnonzero(resonances >= self.germination_threshold)
+        hit_indices = np.flatnonzero(resonances >= threshold)
         if hit_indices.size == 0:
             return []
 
@@ -797,14 +838,14 @@ class AlluvialHolobiontSwarm:
             if sp.rejection_count >= 2:
                 continue
             if sp.rejection_count == 1:
-                if float(resonances[int(idx)]) < min(0.99, self.germination_threshold + 0.35):
+                if float(resonances[int(idx)]) < min(0.99, self._opaque_threshold() + 0.35):
                     continue
             if mutate:
                 sp.state = CellState.ACTIVE
                 sp.energy = min(self.max_energy, max(0.6, leaked_budget))
                 sp.motility = 0.9
             awakened.append(sp)
-            if len(awakened) >= self.max_germinate_per_pulse:
+            if len(awakened) >= limit:
                 break
 
         if awakened and mutate:

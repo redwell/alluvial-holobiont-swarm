@@ -34,7 +34,9 @@
 │   ├── real_data_benchmark_plan.md # 実データ検証（Step 1〜4）ロードマップ計画書
 │   ├── bench_step1_report.md      # Step 1/4: JQaRA & BEIR/SciFact 実測レポート (OpenAI Embedding)
 │   ├── bench_step2_report.md      # Step 2/4: HotpotQA マルチホップ・LLM信用割り当て・睡眠バイパス実測レポート
-│   └── bench_step3_report.md      # Step 3/4: BEIR/SciFact 語彙ドリフト・多義クローン種分化・誠実性バネ検証レポート
+│   ├── bench_step3_report.md      # Step 3/4: BEIR/SciFact 語彙ドリフト・多義クローン種分化・誠実性バネ検証レポート
+│   ├── bench_step4_report.md      # Step 4/4: BEIR/SciFact 動的ライフサイクル総合耐久テストレポート
+│   └── real_data_benchmark_results.md # Step 1〜4 実データベンチマーク総合結果 ＆ プロダクト Go/No-Go レポート
 ├── demo/
 │   └── simulator.html       # ブラウザ単体で動作するインタラクティブ群知能シミュレーター
 ├── src/
