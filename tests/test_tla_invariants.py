@@ -21,6 +21,7 @@ def _assert_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
 
     for cid, cell in swarm.cells.items():
         assert cell.energy >= 0.0, f"Negative energy on {cid}: {cell.energy}"
+        assert cell.energy <= swarm.max_energy + 1e-6, f"Energy exceeds MAX_ENERGY on {cid}: {cell.energy} > {swarm.max_energy}"
         assert cell.rejection_count >= 0, f"Negative rejection_count on {cid}"
 
         if cell.state == CellState.SPORE:

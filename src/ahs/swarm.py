@@ -58,6 +58,9 @@ class AlluvialHolobiontSwarm:
         congestion_rent: float = 0.12,
         rent_threshold: float = 0.70,
         canopy_absorption_threshold: float = 0.18,
+        canopy_transmittance_margin: float = 0.12,
+        spore_breakthrough_margin: float = 0.02,
+        max_energy: float = 3.0,
         germination_threshold: float = 0.35,
         max_germinate_per_pulse: int = 4,
         residual_damping: float = 1.0,
@@ -96,6 +99,9 @@ class AlluvialHolobiontSwarm:
         self.congestion_rent = congestion_rent
         self.rent_threshold = rent_threshold
         self.canopy_absorption_threshold = canopy_absorption_threshold
+        self.canopy_transmittance_margin = canopy_transmittance_margin
+        self.spore_breakthrough_margin = spore_breakthrough_margin
+        self.max_energy = max_energy
         self.germination_threshold = germination_threshold
         self.max_germinate_per_pulse = max_germinate_per_pulse
         self.residual_damping = residual_damping
@@ -132,6 +138,7 @@ class AlluvialHolobiontSwarm:
         initial_energy: float = 0.9,
     ) -> KnowledgeCell:
         """O(1) zero-index onboarding: drop a high-motility cell into the plain."""
+        initial_energy = max(0.0, min(initial_energy, self.max_energy))
         cell = KnowledgeCell(
             cell_id=cell_id,
             content=content,
@@ -155,6 +162,7 @@ class AlluvialHolobiontSwarm:
     ) -> List[KnowledgeCell]:
         """Batch-release multiple documents without intermediate matrix rebuilds."""
         created: List[KnowledgeCell] = []
+        initial_energy = max(0.0, min(initial_energy, self.max_energy))
         for cell_id, content, core_vec in items:
             cell = KnowledgeCell(
                 cell_id=cell_id,
@@ -284,7 +292,7 @@ class AlluvialHolobiontSwarm:
 
             self._ensure_cache()
             prev_cell = proposals[-1].cell if proposals else None
-            best_cell = self._select_best_active_cell(
+            best_cell, best_score = self._select_best_active_cell(
                 q=q,
                 prev=prev_cell,
                 visited_cells=visited_cells,
@@ -292,20 +300,36 @@ class AlluvialHolobiontSwarm:
             )
 
             germinated_flag = False
-            if best_cell is None:
+            leaked_budget = budget
+            if best_cell is not None:
+                if self.canopy_transmittance_margin <= 0.0:
+                    transmittance = 0.0
+                else:
+                    excess = max(0.0, best_score - self.canopy_absorption_threshold)
+                    transmittance = math.exp(-excess / self.canopy_transmittance_margin)
+                leaked_budget = budget * transmittance
+
+            if best_cell is None or leaked_budget >= 0.08:
                 germinated = self._percolate_to_spores(
                     q,
-                    budget,
+                    leaked_budget,
                     visited_origins=visited_origins,
                     visited_cells=visited_cells,
-                    mutate=not read_only,
+                    mutate=False,
                 )
                 if germinated:
-                    best_cell = germinated[0]
-                    germinated_flag = True
-                    if not read_only:
-                        self._ensure_cache()
-                else:
+                    cand_spore = germinated[0]
+                    cand_score = float(np.dot(cand_spore.core_vec, q))
+                    if best_cell is None or cand_score > best_score + self.spore_breakthrough_margin:
+                        best_cell = cand_spore
+                        germinated_flag = True
+                        if not read_only:
+                            best_cell.state = CellState.ACTIVE
+                            best_cell.energy = min(self.max_energy, max(0.6, leaked_budget))
+                            best_cell.motility = 0.9
+                            self._cache_dirty = True
+                            self._ensure_cache()
+                elif best_cell is None:
                     break
 
             pre_receptor = best_cell.receptor_vec.copy()
@@ -437,6 +461,7 @@ class AlluvialHolobiontSwarm:
                 payout = weight * prop.proposed_payout
                 cell.energy += payout
                 cell.delta_energy += payout
+                cell.energy = min(cell.energy, self.max_energy)
 
                 shear = 1.0 - prop.cos_align
                 cell.motility = min(1.0, cell.motility + 0.25 * shear)
@@ -501,9 +526,9 @@ class AlluvialHolobiontSwarm:
         prev: KnowledgeCell | None,
         visited_cells: set[str],
         visited_origins: set[str],
-    ) -> KnowledgeCell | None:
+    ) -> Tuple[KnowledgeCell | None, float]:
         if not self._active_cells:
-            return None
+            return None, 0.0
 
         # Single BLAS SGEMV pass over all active receptors and cores
         receptor_matches = np.maximum(0.0, self._active_receptors @ q)
@@ -530,9 +555,10 @@ class AlluvialHolobiontSwarm:
                 scores[c_idx] = -1.0
 
         best_idx = int(np.argmax(scores))
-        if float(scores[best_idx]) <= self.canopy_absorption_threshold:
-            return None
-        return self._active_cells[best_idx]
+        best_score = float(scores[best_idx])
+        if best_score <= self.canopy_absorption_threshold:
+            return None, best_score
+        return self._active_cells[best_idx], best_score
 
     def _accumulate_bipolar_strain(
         self,
@@ -775,7 +801,7 @@ class AlluvialHolobiontSwarm:
                     continue
             if mutate:
                 sp.state = CellState.ACTIVE
-                sp.energy = max(0.6, leaked_budget)
+                sp.energy = min(self.max_energy, max(0.6, leaked_budget))
                 sp.motility = 0.9
             awakened.append(sp)
             if len(awakened) >= self.max_germinate_per_pulse:
@@ -824,6 +850,7 @@ class AlluvialHolobiontSwarm:
 
         for c in active:
             c.energy += reflux_deltas[c.cell_id]
+            c.energy = min(c.energy, self.max_energy)
 
         # 2. Block-vectorized similarity crowding (avoids O(N^2) Python loops & bounds peak memory)
         n_active = len(active)
