@@ -25,14 +25,20 @@ def _assert_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
         assert cell.rejection_count >= 0, f"Negative rejection_count on {cid}"
 
         if cell.state == CellState.SPORE:
-            # SporePurityInv: SPORE has zero energy, zero outgoing tubes, and zero incoming tubes
+            # SporePurityInv: SPORE has zero energy, zero delta_energy, zero outgoing tubes, and zero incoming tubes
             assert cell.energy == 0.0, f"SporePurityInv violated: SPORE {cid} has energy={cell.energy}"
+            assert cell.delta_energy == 0.0, (
+                f"SporePurityInv violated: SPORE {cid} has delta_energy={cell.delta_energy}"
+            )
             assert not cell.tubes, f"SporePurityInv violated: SPORE {cid} has outgoing tubes={cell.tubes}"
             for other_id, other in swarm.cells.items():
                 assert cid not in other.tubes, (
                     f"SporePurityInv violated: {other_id} retains dangling tube to SPORE {cid}"
                 )
         else:
+            assert cell.rejection_count < 3, (
+                f"ActiveChronicOffenderInv violated: ACTIVE {cid} has rejection_count={cell.rejection_count}"
+            )
             oid = cell.origin_id or cid
             active_by_origin[oid] = active_by_origin.get(oid, 0) + 1
 
@@ -199,6 +205,34 @@ def test_tla_counterexample_5_canopy_germination_respects_active_clone_cap() -> 
     _assert_tla_safety_invariants(swarm)
 
 
+def test_tla_counterexample_6_competitive_displacement_purges_dangling_incoming_tubes() -> None:
+    """Verify competitive niche displacement in settle_feedback preserves SporePurityInv & zero false quarantine."""
+    swarm = AlluvialHolobiontSwarm(
+        competitive_displacement=0.80,
+        displacement_threshold=0.80,
+        cone_preserving=False,
+        enable_speciation=False,
+    )
+    c_v2 = swarm.release_document("v2", "Revised v2", [1.0, 0.0, 0.0], initial_energy=0.8)
+    c_v1 = swarm.release_document("v1", "Stale v1", [0.98, 0.20, 0.0], initial_energy=0.3)
+    c_hub = swarm.release_document("hub", "Hub", [0.0, 0.0, 1.0], initial_energy=1.0)
+    c_hub.tubes["v1"] = 0.8
+    c_v1.tubes["hub"] = 0.6
+
+    tr = swarm.propose_chain(QueryPulse([1.0, 0.0, 0.0], budget=1.2), max_hops=1, read_only=False)
+    assert tr.proposals[0].cell.cell_id == "v2"
+    swarm.settle_feedback(tr, adoption_weights={"v2": 1.0})
+
+    assert c_v2.state == CellState.ACTIVE
+    assert c_v1.state == CellState.SPORE
+    assert c_v1.energy == 0.0
+    assert c_v1.delta_energy == 0.0
+    assert c_v1.rejection_count == 0
+    assert "v1" not in c_hub.tubes
+    assert not c_v1.tubes
+    _assert_tla_safety_invariants(swarm)
+
+
 def test_tla_invariants_hold_under_randomized_interleaved_fuzzing() -> None:
     """Fuzzes 300 randomized interleaved AHS operations asserting all TLA+ Safety & Action properties."""
     rng = np.random.default_rng(2026)
@@ -214,9 +248,13 @@ def test_tla_invariants_hold_under_randomized_interleaved_fuzzing() -> None:
         germination_threshold=0.35,
     )
 
-    for idx in range(6):
+    for idx in range(5):
         vec = rng.normal(size=dim).astype(np.float32)
         swarm.release_document(f"doc_{idx}", f"Document {idx}", vec, initial_energy=0.9)
+    # Seed a high-cosine near-duplicate rival pair (cos > 0.95) to exercise competitive displacement
+    base_vec = swarm.cells["doc_0"].core_vec
+    near_dup = base_vec + 0.15 * rng.normal(size=dim).astype(np.float32)
+    swarm.release_document("doc_5_rival", "Near-duplicate rival of doc_0", near_dup, initial_energy=0.9)
 
     pending_trace = None
     for step in range(300):
@@ -228,16 +266,16 @@ def test_tla_invariants_hold_under_randomized_interleaved_fuzzing() -> None:
 
         op = int(rng.integers(0, 6))
         if op == 0:
-            # Read-only query: must NEVER mutate state, energy, rejects, or tubes
+            # Read-only query: must NEVER mutate state, energy, delta_energy, motility, rejects, or tubes
             snap = {
-                cid: (c.state, c.energy, c.rejection_count, dict(c.tubes))
+                cid: (c.state, c.energy, c.delta_energy, c.motility, c.rejection_count, dict(c.tubes))
                 for cid, c in swarm.cells.items()
             }
             q_vec = rng.normal(size=dim).astype(np.float32)
             swarm.propose_chain(QueryPulse(q_vec, budget=1.2), max_hops=3, read_only=True)
             for cid, prev_state in snap.items():
                 c = swarm.cells[cid]
-                assert (c.state, c.energy, c.rejection_count, dict(c.tubes)) == prev_state
+                assert (c.state, c.energy, c.delta_energy, c.motility, c.rejection_count, dict(c.tubes)) == prev_state
         elif op in (1, 2) and pending_trace is None:
             q_vec = rng.normal(size=dim).astype(np.float32)
             pending_trace = swarm.propose_chain(QueryPulse(q_vec, budget=1.3), max_hops=3)
@@ -246,7 +284,9 @@ def test_tla_invariants_hold_under_randomized_interleaved_fuzzing() -> None:
                 prop.cell.cell_id: (1.0 if rng.random() > 0.45 else 0.0)
                 for prop in pending_trace.proposals
             }
-            swarm.settle_feedback(pending_trace, adoption_weights=weights, rejection_penalty=0.35)
+            # Mix low and high rejection penalties so 3-strike active apoptosis fires even while energy > 0
+            penalty = float(rng.choice([0.05, 0.35]))
+            swarm.settle_feedback(pending_trace, adoption_weights=weights, rejection_penalty=penalty)
             pending_trace = None
         elif op == 4:
             dt = float(rng.choice([0.5, 1.0, 3.0]))

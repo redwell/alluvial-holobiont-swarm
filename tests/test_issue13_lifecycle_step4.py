@@ -538,15 +538,11 @@ def test_immune_attribution_protects_compressed_bystanders_and_blocks_1strike_zo
     c_bs = swarm.release_document("bs_doc", "Black swan dormant truth", bs_vec, initial_energy=0.2)
 
     # Put bs_doc to sleep naturally (0 rejections)
-    c_bs.state = CellState.SPORE
-    c_bs.energy = 0.0
-    swarm._cache_dirty = True
+    swarm._sporulate_cell(c_bs)
 
     # Query where doc_v2 wins Hop 0, doc_v1 is strong competing Hop 1 (>= opaque_th), bystander is weak Hop 2 (< opaque_th)
-    c_ck.state = CellState.SPORE
-    c_ck.energy = 0.0
+    swarm._sporulate_cell(c_ck)
     c_ck.rejection_count = 1  # Already rejected once as a false claimant and died to SPORE!
-    swarm._cache_dirty = True
 
     tr = swarm.propose_chain(QueryPulse(q_topic, budget=1.15), max_hops=3, read_only=False)
     ids = [p.cell.cell_id for p in tr.proposals]
@@ -570,13 +566,10 @@ def test_immune_attribution_protects_compressed_bystanders_and_blocks_1strike_zo
     # 3. 1-strike rejected cuckoo spore (cos ~ 0.86 < opaque_th + 0.35 = 0.90) must NOT zombie-germinate,
     #    whereas 0-strike Black-Swan spore germinates cleanly on its crisis query!
     # Remove v2/v1 so canopy gap opens on q_topic
-    c_v2.state = CellState.SPORE
-    c_v2.energy = 0.0
+    swarm._sporulate_cell(c_v2)
     c_v2.rejection_count = 2
-    c_v1.state = CellState.SPORE
-    c_v1.energy = 0.0
+    swarm._sporulate_cell(c_v1)
     c_v1.rejection_count = 2
-    swarm._cache_dirty = True
 
     tr_zombie = swarm.propose_chain(QueryPulse(q_topic, budget=1.15), max_hops=2, read_only=False)
     assert "cuckoo_1" not in [p.cell.cell_id for p in tr_zombie.proposals]
