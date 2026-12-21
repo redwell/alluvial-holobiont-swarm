@@ -71,6 +71,13 @@ class AlluvialHolobiontSwarm:
         budget_decay: float = 0.65,
         cone_preserving: bool = True,
         global_cone_axis: VectorLike | None = None,
+        # Rule 1b: Adaptive hop early-stopping (mature canopy absorption saturation)
+        adaptive_hop_stopping: bool = True,
+        hop_stop_ratio: float = 0.85,
+        hop_stop_saturation_margin: float = 0.05,
+        hop_stop_adapt_margin: float = 0.04,
+        hop_stop_maturity_ratio: float = 0.65,
+        hop_stop_max_active_ratio: float = 0.50,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
         self._dim: int | None = None
@@ -134,6 +141,35 @@ class AlluvialHolobiontSwarm:
         self.residual_damping = residual_damping
         self.budget_decay = budget_decay
         self.cone_preserving = cone_preserving
+        self.adaptive_hop_stopping = bool(adaptive_hop_stopping)
+        if not math.isfinite(hop_stop_ratio) or not (0.0 < hop_stop_ratio <= 1.0):
+            raise ValueError(
+                f"hop_stop_ratio must be finite and in (0.0, 1.0], got {hop_stop_ratio}"
+            )
+        self.hop_stop_ratio = float(hop_stop_ratio)
+        if not math.isfinite(hop_stop_saturation_margin) or not (0.0 <= hop_stop_saturation_margin <= 1.0):
+            raise ValueError(
+                "hop_stop_saturation_margin must be finite and in [0.0, 1.0], "
+                f"got {hop_stop_saturation_margin}"
+            )
+        self.hop_stop_saturation_margin = float(hop_stop_saturation_margin)
+        if not math.isfinite(hop_stop_adapt_margin) or not (0.0 <= hop_stop_adapt_margin <= 1.0):
+            raise ValueError(
+                f"hop_stop_adapt_margin must be finite and in [0.0, 1.0], got {hop_stop_adapt_margin}"
+            )
+        self.hop_stop_adapt_margin = float(hop_stop_adapt_margin)
+        if not math.isfinite(hop_stop_maturity_ratio) or not (0.0 <= hop_stop_maturity_ratio <= 1.0):
+            raise ValueError(
+                "hop_stop_maturity_ratio must be finite and in [0.0, 1.0], "
+                f"got {hop_stop_maturity_ratio}"
+            )
+        self.hop_stop_maturity_ratio = float(hop_stop_maturity_ratio)
+        if not math.isfinite(hop_stop_max_active_ratio) or not (0.0 < hop_stop_max_active_ratio <= 1.0):
+            raise ValueError(
+                "hop_stop_max_active_ratio must be finite and in (0.0, 1.0], "
+                f"got {hop_stop_max_active_ratio}"
+            )
+        self.hop_stop_max_active_ratio = float(hop_stop_max_active_ratio)
         self._explicit_cone_axis: Vector | None = (
             normalize(global_cone_axis) if global_cone_axis is not None else None
         )
@@ -279,6 +315,7 @@ class AlluvialHolobiontSwarm:
         max_hops: int = 3,
         *,
         read_only: bool = False,
+        adaptive_stop: bool | None = None,
     ) -> QueryTrace:
         """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards.
 
@@ -314,7 +351,15 @@ class AlluvialHolobiontSwarm:
                 satisfied_basis.append((cand / b_norm).astype(np.float32, copy=False))
 
         opaque_th = self._opaque_threshold()
+        use_adaptive_stop = self.adaptive_hop_stopping if adaptive_stop is None else bool(adaptive_stop)
+        total_cells = len(self._active_cells) + len(self._spore_cells)
+        canopy_differentiated = (
+            total_cells > 0
+            and (len(self._active_cells) / total_cells) <= self.hop_stop_max_active_ratio + 1e-12
+        )
         gap_opened = False
+        hop0_score = 0.0
+        hop0_saturated = False
         hops_executed = 0
         spore_bank_scans = 0
 
@@ -322,7 +367,6 @@ class AlluvialHolobiontSwarm:
             if budget < 0.08 or float(np.linalg.norm(q)) < 1e-6:
                 break
 
-            hops_executed += 1
             self._ensure_cache()
             prev_cell = proposals[-1].cell if proposals else None
             best_cell, best_score = self._select_best_active_cell(
@@ -332,6 +376,28 @@ class AlluvialHolobiontSwarm:
                 visited_origins=visited_origins,
             )
 
+            # Rule 1b: Adaptive Hop Early-Stopping (Mature Canopy Absorption Saturation)
+            # When the swarm has differentiated into a compressed canopy and Hop 0 was a
+            # trusted, mature, thriving, query-adapted specialist (without opening a crisis
+            # spore gap), stop early on Hop 1+ if no strong or tube-connected complement
+            # remains instead of padding the LLM prompt. Checked BEFORE incrementing
+            # hops_executed so aborted probes never inflate fast-path denominators.
+            if hop_idx >= 1 and hop0_saturated and not gap_opened:
+                if best_cell is None:
+                    break
+                has_tube = prev_cell is not None and best_cell.cell_id in prev_cell.tubes
+                if (
+                    not has_tube
+                    and best_score < opaque_th
+                    and best_score < self.hop_stop_ratio * hop0_score
+                ):
+                    break
+                # An unconnected active cell that cleared the stop bar shows Hop 0 did not
+                # uniquely saturate the query; do not compare deeper orthogonalized hops to h0.
+                if not has_tube:
+                    hop0_saturated = False
+
+            hops_executed += 1
             germinated_flag = False
             incumbent_permeable = best_cell is not None and (
                 best_cell.rejection_count > 0
@@ -377,6 +443,25 @@ class AlluvialHolobiontSwarm:
             receptor_absorption = max(0.0, cos_align)
             core_sufficiency = max(0.0, float(np.dot(q, best_cell.core_vec)))
             fidelity = max(0.25, float(np.dot(pre_receptor, best_cell.core_vec)))
+
+            if hop_idx == 0:
+                hop0_score = best_score if not germinated_flag else core_sufficiency
+                hop0_mature_and_thriving = (
+                    best_cell.energy >= self.hop_stop_maturity_ratio * self.max_energy
+                    and (
+                        self.canopy_vitality_ratio <= 0.0
+                        or best_cell.delta_energy >= self.canopy_vitality_ratio * best_cell.energy
+                    )
+                )
+                hop0_saturated = (
+                    use_adaptive_stop
+                    and canopy_differentiated
+                    and (not germinated_flag)
+                    and (best_cell.rejection_count < 2)
+                    and hop0_mature_and_thriving
+                    and (hop0_score >= opaque_th + self.hop_stop_saturation_margin)
+                    and ((receptor_absorption - core_sufficiency) >= self.hop_stop_adapt_margin)
+                )
 
             effective_sufficiency = max(core_sufficiency, receptor_absorption * fidelity)
             proposed_payout = budget * max(0.2, effective_sufficiency)
