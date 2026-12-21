@@ -368,7 +368,26 @@ class AlluvialHolobiontSwarm:
                     q = normalize(blended)
             budget *= self.budget_decay
 
-        return QueryTrace(initial_pulse=pulse, proposals=proposals)
+        return QueryTrace(initial_pulse=pulse, proposals=proposals, read_only=read_only)
+
+    def _sporulate_cell(self, cell: KnowledgeCell) -> None:
+        """Transition a cell to dormant SPORE while preserving SporePurityInv."""
+        cell.energy = 0.0
+        cell.motility = 0.0
+        cell.state = CellState.SPORE
+        cell.tubes.clear()
+        cell.shear_strain = 0.0
+        self._cache_dirty = True
+
+    def _purge_incoming_tubes(self, dead_ids: set[str]) -> None:
+        """Remove dangling incoming mycelial tubes pointing to newly sporulated cells."""
+        if not dead_ids:
+            return
+        for other in self.cells.values():
+            if other.tubes:
+                for tid in list(other.tubes.keys()):
+                    if tid in dead_ids:
+                        del other.tubes[tid]
 
     def settle_feedback(
         self,
@@ -379,12 +398,23 @@ class AlluvialHolobiontSwarm:
         ltd_factor: float = 0.45,
     ) -> Dict[str, float]:
         """Phase 2 of credit-assigned retrieval: reward adopted cells and penalize cuckoo free-riders."""
+        if trace.read_only:
+            raise ValueError("Cannot settle feedback on a read_only QueryTrace")
+        if trace.settled:
+            raise ValueError("QueryTrace has already been settled")
+        trace.settled = True
+
         settled_payouts: Dict[str, float] = {}
         last_adopted_cell: KnowledgeCell | None = None
         last_adopted_payout: float = 0.0
+        newly_sporulated: set[str] = set()
 
         for idx, prop in enumerate(trace.proposals):
             cell = prop.cell
+            # Guard against interleaved sporulation between propose_chain and settle_feedback
+            if cell.state != CellState.ACTIVE:
+                settled_payouts[cell.cell_id] = 0.0
+                continue
             if adoption_weights is None:
                 weight = 1.0
             else:
@@ -431,10 +461,8 @@ class AlluvialHolobiontSwarm:
                             upstream.tubes[cell.cell_id] = new_w
 
                 if prop.germinated_from_spore:
-                    cell.energy = 0.0
-                    cell.motility = 0.0
-                    cell.state = CellState.SPORE
-                    self._cache_dirty = True
+                    self._sporulate_cell(cell)
+                    newly_sporulated.add(cell.cell_id)
                 else:
                     recoil = normalize(
                         cell.receptor_vec + 2.5 * self.honesty_spring * (cell.core_vec - cell.receptor_vec)
@@ -447,12 +475,11 @@ class AlluvialHolobiontSwarm:
 
                     cell.energy -= rejection_penalty
                     if cell.energy <= 0.0:
-                        cell.energy = 0.0
-                        cell.motility = 0.0
-                        cell.state = CellState.SPORE
-                        cell.tubes.clear()
-                        cell.shear_strain = 0.0
-                        self._cache_dirty = True
+                        self._sporulate_cell(cell)
+                        newly_sporulated.add(cell.cell_id)
+
+        if newly_sporulated:
+            self._purge_incoming_tubes(newly_sporulated)
 
         return settled_payouts
 
@@ -643,7 +670,12 @@ class AlluvialHolobiontSwarm:
 
     def _reinforce_tube(self, source: KnowledgeCell, target_id: str, flux: float) -> None:
         """Superlinear Hill-type Physarum conductance growth with homeostatic capacity cap."""
-        if flux <= 0.0 or source.cell_id == target_id:
+        if flux <= 0.0 or source.cell_id == target_id or source.state != CellState.ACTIVE:
+            return
+        target = self.cells.get(target_id)
+        if target is None or target.state != CellState.ACTIVE:
+            return
+        if source.origin_id and target.origin_id and source.origin_id == target.origin_id:
             return
         j_gamma = flux ** self.tube_gamma
         k_gamma = self.tube_half_flux ** self.tube_gamma
@@ -720,23 +752,38 @@ class AlluvialHolobiontSwarm:
         if not active:
             return
 
-        # 1. Mycelial nutrient reflux & natural tube decay (-lambda * D_ij)
+        # 1. Bounded Wood-Wide-Web nutrient reflux (energy-conserving for arbitrary dt) & tube decay
         decay_factor = max(0.0, 1.0 - self.tube_decay * dt)
+        reflux_deltas: Dict[str, float] = {c.cell_id: 0.0 for c in active}
         for c in active:
+            outgoing_fluxes: List[Tuple[KnowledgeCell, float]] = []
             for target_id, weight in list(c.tubes.items()):
                 partner = self.cells.get(target_id)
                 if partner is None or partner.state != CellState.ACTIVE:
                     del c.tubes[target_id]
                     continue
-                flux = self.mycelial_reflux_rate * dt * weight * (c.energy - partner.energy)
-                c.energy -= flux
-                partner.energy += flux
+                if c.energy > partner.energy:
+                    raw_flux = self.mycelial_reflux_rate * dt * weight * (c.energy - partner.energy)
+                    if raw_flux > 0.0:
+                        outgoing_fluxes.append((partner, raw_flux))
 
                 new_w = weight * decay_factor
                 if new_w < self.min_tube_weight:
                     del c.tubes[target_id]
                 else:
                     c.tubes[target_id] = new_w
+
+            if outgoing_fluxes and c.energy > 0.0:
+                total_out = sum(f for _, f in outgoing_fluxes)
+                max_give = 0.5 * c.energy
+                scale = (max_give / total_out) if total_out > max_give else 1.0
+                for partner, raw_flux in outgoing_fluxes:
+                    actual_flux = raw_flux * scale
+                    reflux_deltas[c.cell_id] -= actual_flux
+                    reflux_deltas[partner.cell_id] += actual_flux
+
+        for c in active:
+            c.energy += reflux_deltas[c.cell_id]
 
         # 2. Block-vectorized similarity crowding (avoids O(N^2) Python loops & bounds peak memory)
         n_active = len(active)
@@ -753,22 +800,18 @@ class AlluvialHolobiontSwarm:
                 crowding[start:end] = np.sum(excess, axis=1) - diag_excess
 
         # 3. Apply metabolism + congestion rent -> transition starved cells to dormant SPORE
-        sporulated = False
+        newly_sporulated: set[str] = set()
         for idx, c in enumerate(active):
             cost = dt * (self.base_metabolism + self.congestion_rent * max(0.0, float(crowding[idx])))
             c.energy -= cost
             c.motility *= 0.92 ** dt
             c.delta_energy *= 0.85 ** dt
             if c.energy <= 0.0:
-                c.energy = 0.0
-                c.motility = 0.0
-                c.state = CellState.SPORE
-                c.tubes.clear()
-                c.shear_strain = 0.0
-                sporulated = True
+                self._sporulate_cell(c)
+                newly_sporulated.add(c.cell_id)
 
-        if sporulated:
-            self._cache_dirty = True
+        if newly_sporulated:
+            self._purge_incoming_tubes(newly_sporulated)
 
     # ------------------------------------------------------------------
     # Rule 4: Sleep Replay & Synaptic Homeostasis Pruning
@@ -782,8 +825,9 @@ class AlluvialHolobiontSwarm:
     ) -> int:
         """Rule 4: Compress multi-hop paths A -> B -> C into direct bypasses A -> C and downscale weak tubes."""
         self._ensure_cache()
-        bypasses_created = 0
         active = self._active_cells
+        pre_existing_edges: Dict[str, set[str]] = {c.cell_id: set(c.tubes.keys()) for c in active}
+        proposed_bypasses: List[Tuple[KnowledgeCell, str]] = []
 
         for a in active:
             if a.delta_energy < replay_delta_threshold:
@@ -805,23 +849,36 @@ class AlluvialHolobiontSwarm:
                     ):
                         continue
                     candidate_w = 0.5 * min(w_ab, w_bc)
+                    # Only synthesize bypasses that will survive homeostatic downscaling (NoPhantomBypassInv)
+                    if candidate_w * downscale_factor < prune_threshold:
+                        continue
                     if candidate_w > new_bypasses.get(c_id, 0.0):
                         new_bypasses[c_id] = candidate_w
 
             for c_id, w_ac in new_bypasses.items():
                 a.tubes[c_id] = w_ac
-                bypasses_created += 1
+                proposed_bypasses.append((a, c_id))
             if new_bypasses:
                 self._enforce_tube_capacity(a)
 
-        # Synaptic homeostasis downscaling
+        # Synaptic homeostasis downscaling & dangling-edge purge
         pruned_count = 0
         for cell in active:
+            orig_targets = pre_existing_edges[cell.cell_id]
             for target_id in list(cell.tubes.keys()):
+                partner = self.cells.get(target_id)
+                if partner is None or partner.state != CellState.ACTIVE:
+                    del cell.tubes[target_id]
+                    if target_id in orig_targets:
+                        pruned_count += 1
+                    continue
                 cell.tubes[target_id] *= downscale_factor
                 if cell.tubes[target_id] < prune_threshold:
                     del cell.tubes[target_id]
-                    pruned_count += 1
+                    if target_id in orig_targets:
+                        pruned_count += 1
 
+        # Count only newly created bypasses that actually survived capacity enforcement & downscaling
+        bypasses_created = sum(1 for a, c_id in proposed_bypasses if c_id in a.tubes)
         self.last_sleep_pruned = pruned_count
         return bypasses_created
