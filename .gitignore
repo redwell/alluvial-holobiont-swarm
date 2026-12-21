@@ -28,3 +28,7 @@ venv/
 .ahs_store/
 .ahs_cache/
 
+
+# TLA+ / TLC2 temporary trace & state files
+specs/states/
+specs/*_TTrace_*
