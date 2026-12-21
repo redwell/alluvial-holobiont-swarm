@@ -800,8 +800,8 @@ def evaluate_phase2b_sleep_bypass(
             swarm_live.dispatch_query(QueryPulse(ab_vecs[idx], budget=1.25), max_hops=2)
             swarm_live.dispatch_query(QueryPulse(bc_vecs[idx], budget=1.25), max_hops=2)
     for idx in range(len(noise_vecs)):
-        # Low-budget transient coincidence creates a genuine weak tube (~0.13) above 0.12 but pruned after *0.85!
-        swarm_live.dispatch_query(QueryPulse(noise_vecs[idx], budget=0.40), max_hops=2)
+        # Low-budget transient coincidence creates genuine weak tubes (0.12 <= w < 0.141) pruned after *0.85!
+        swarm_live.dispatch_query(QueryPulse(noise_vecs[idx], budget=0.28), max_hops=2)
 
     def _eval_on_real_bridge_queries(
         name: str,

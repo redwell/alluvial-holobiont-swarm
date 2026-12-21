@@ -128,6 +128,8 @@ class QueryTrace:
 
     initial_pulse: QueryPulse
     proposals: list[QueryHopProposal] = field(default_factory=list)
+    read_only: bool = False
+    settled: bool = False
 
     @property
     def cells(self) -> list[KnowledgeCell]:

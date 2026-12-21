@@ -1,0 +1,209 @@
+"""Regression and randomized invariant tests mirroring specs/AHS_Core.tla.
+
+Directly replays every counterexample discovered by the TLA+ / TLC2 audit against
+the real Python `AlluvialHolobiontSwarm` engine, then fuzzes interleaved operations
+to confirm every TLA+ Safety and Action invariant holds at runtime.
+"""
+
+from __future__ import annotations
+
+import math
+import numpy as np
+import pytest
+
+from ahs.models import CellState, QueryPulse
+from ahs.swarm import AlluvialHolobiontSwarm
+
+
+def _assert_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
+    """Assert every state invariant from `specs/AHS_Core.tla` on a live Python swarm."""
+    active_by_origin: dict[str, int] = {}
+
+    for cid, cell in swarm.cells.items():
+        assert cell.energy >= 0.0, f"Negative energy on {cid}: {cell.energy}"
+        assert cell.rejection_count >= 0, f"Negative rejection_count on {cid}"
+
+        if cell.state == CellState.SPORE:
+            # SporePurityInv: SPORE has zero energy, zero outgoing tubes, and zero incoming tubes
+            assert cell.energy == 0.0, f"SporePurityInv violated: SPORE {cid} has energy={cell.energy}"
+            assert not cell.tubes, f"SporePurityInv violated: SPORE {cid} has outgoing tubes={cell.tubes}"
+            for other_id, other in swarm.cells.items():
+                assert cid not in other.tubes, (
+                    f"SporePurityInv violated: {other_id} retains dangling tube to SPORE {cid}"
+                )
+        else:
+            oid = cell.origin_id or cid
+            active_by_origin[oid] = active_by_origin.get(oid, 0) + 1
+
+        # TubeCapacityAndDegreeInv + NoSelfOrSiblingLoopsInv
+        assert len(cell.tubes) <= swarm.max_tubes_per_cell
+        assert sum(cell.tubes.values()) <= swarm.max_tube_capacity + 1e-5
+        for tid, weight in cell.tubes.items():
+            assert weight > 0.0
+            assert tid != cid, f"NoSelfOrSiblingLoopsInv violated: self-loop on {cid}"
+            target = swarm.cells[tid]
+            assert target.state == CellState.ACTIVE, f"Dangling tube {cid} -> SPORE {tid}"
+            assert (cell.origin_id or cid) != (target.origin_id or tid), (
+                f"NoSelfOrSiblingLoopsInv violated: sibling loop {cid} -> {tid}"
+            )
+
+    # ActiveCloneCapInv
+    for oid, count in active_by_origin.items():
+        assert count <= swarm.max_clones_per_doc, (
+            f"ActiveCloneCapInv violated for origin {oid}: {count} > {swarm.max_clones_per_doc}"
+        )
+
+
+def test_tla_counterexample_1_interleaved_metabolism_before_settle_preserves_spore_purity() -> None:
+    """Replays TLC counterexample: ProposeChain -> StepMetabolism (sporulates) -> SettleFeedback."""
+    swarm = AlluvialHolobiontSwarm(base_metabolism=0.5)
+    c1 = swarm.release_document("o1", "Doc 1", [1.0, 0.0, 0.0], initial_energy=0.4)
+    swarm.release_document("o2", "Doc 2", [0.0, 1.0, 0.0], initial_energy=1.0)
+
+    trace = swarm.propose_chain(QueryPulse([1.0, 0.0, 0.0], budget=1.0), max_hops=1)
+    assert trace.cells[0].cell_id == "o1"
+
+    # Interleaved metabolism starves o1 into SPORE before settle_feedback arrives
+    swarm.step_metabolism(dt=1.0)
+    assert c1.state == CellState.SPORE and c1.energy == 0.0
+
+    # Delayed settlement must NOT corrupt SPORE purity (energy must stay 0.0)
+    payouts = swarm.settle_feedback(trace, adoption_weights={"o1": 1.0})
+    assert payouts["o1"] == 0.0
+    assert c1.state == CellState.SPORE and c1.energy == 0.0
+    _assert_tla_safety_invariants(swarm)
+
+    # Settling the same trace twice or settling a read_only trace must raise ValueError
+    with pytest.raises(ValueError, match="already been settled"):
+        swarm.settle_feedback(trace, adoption_weights={"o1": 1.0})
+
+    ro_trace = swarm.propose_chain(QueryPulse([0.0, 1.0, 0.0], budget=1.0), max_hops=1, read_only=True)
+    with pytest.raises(ValueError, match="read_only"):
+        swarm.settle_feedback(ro_trace, adoption_weights={"o2": 1.0})
+
+
+def test_tla_counterexample_2_settle_eviction_purges_dangling_incoming_tubes() -> None:
+    """Replays dangling incoming tube bug when a downstream cell is evicted in settle_feedback."""
+    swarm = AlluvialHolobiontSwarm(base_metabolism=0.05)
+    c1 = swarm.release_document("o1", "Doc 1", [1.0, 0.0, 0.0], initial_energy=1.0)
+    c2 = swarm.release_document("o2", "Doc 2", [0.0, 1.0, 0.0], initial_energy=0.2)
+
+    # First query builds an active tube o1 -> o2
+    t1 = swarm.propose_chain(QueryPulse([0.8, 0.6, 0.0], budget=1.2), max_hops=2)
+    swarm.settle_feedback(t1, adoption_weights={"o1": 1.0, "o2": 1.0})
+    assert "o2" in c1.tubes
+
+    # Second query rejects o2 strongly enough to evict it to SPORE immediately
+    t2 = swarm.propose_chain(QueryPulse([0.8, 0.6, 0.0], budget=1.0), max_hops=2)
+    swarm.settle_feedback(t2, adoption_weights={"o1": 1.0, "o2": 0.0}, rejection_penalty=5.0)
+    assert c2.state == CellState.SPORE
+    assert "o2" not in c1.tubes  # Immediately purged, not left dangling until step_metabolism!
+    _assert_tla_safety_invariants(swarm)
+
+
+def test_tla_counterexample_3_large_dt_reflux_never_creates_phantom_energy() -> None:
+    """Replays reflux overshoot where large dt previously drove donor < 0 and created total energy."""
+    swarm = AlluvialHolobiontSwarm(
+        mycelial_reflux_rate=0.5,
+        base_metabolism=0.01,
+        congestion_rent=0.0,
+        max_tube_capacity=3.0,
+    )
+    a = swarm.release_document("a", "Rich hub", [1.0, 0.0, 0.0], initial_energy=1.0)
+    b = swarm.release_document("b", "Poor 1", [0.0, 1.0, 0.0], initial_energy=0.05)
+    c = swarm.release_document("c", "Poor 2", [0.0, 0.0, 1.0], initial_energy=0.05)
+    a.tubes["b"] = 1.5
+    a.tubes["c"] = 1.5
+
+    total_before = sum(cell.energy for cell in swarm.cells.values())
+    swarm.step_metabolism(dt=10.0)
+    total_after = sum(cell.energy for cell in swarm.cells.values())
+
+    assert total_after <= total_before + 1e-9
+    _assert_tla_safety_invariants(swarm)
+
+
+def test_tla_counterexample_4_sleep_replay_never_counts_phantom_bypasses() -> None:
+    """Replays phantom bypass bug where 0.5*min(w_ab, w_bc)*0.85 < prune_threshold was created & pruned in one call."""
+    swarm = AlluvialHolobiontSwarm()
+    a = swarm.release_document("a", "A", [1.0, 0.0, 0.0], initial_energy=1.0)
+    b = swarm.release_document("b", "B", [0.0, 1.0, 0.0], initial_energy=1.0)
+    swarm.release_document("c", "C", [0.0, 0.0, 1.0], initial_energy=1.0)
+
+    # w_ab = 0.25, w_bc = 0.25 -> candidate_w = 0.125, but 0.125 * 0.85 = 0.10625 < 0.12!
+    a.delta_energy = 1.0
+    a.tubes["b"] = 0.25
+    b.tubes["c"] = 0.25
+
+    created = swarm.run_sleep_replay(prune_threshold=0.12, downscale_factor=0.85)
+    assert created == 0
+    assert "c" not in a.tubes
+    assert swarm.last_sleep_pruned == 0  # Neither pre-existing edge (0.25*0.85=0.2125) was pruned!
+    _assert_tla_safety_invariants(swarm)
+
+
+def test_tla_invariants_hold_under_randomized_interleaved_fuzzing() -> None:
+    """Fuzzes 300 randomized interleaved AHS operations asserting all TLA+ Safety & Action properties."""
+    rng = np.random.default_rng(2026)
+    dim = 12
+    swarm = AlluvialHolobiontSwarm(
+        base_metabolism=0.08,
+        congestion_rent=0.05,
+        mycelial_reflux_rate=0.25,
+        enable_speciation=True,
+        max_clones_per_doc=3,
+        max_tubes_per_cell=4,
+        max_tube_capacity=2.5,
+        germination_threshold=0.35,
+    )
+
+    for idx in range(6):
+        vec = rng.normal(size=dim).astype(np.float32)
+        swarm.release_document(f"doc_{idx}", f"Document {idx}", vec, initial_energy=0.9)
+
+    pending_trace = None
+    for step in range(300):
+        # Snapshot quarantined spores BEFORE step to check ImmuneQuarantineAction
+        quarantined_before = {
+            cid for cid, c in swarm.cells.items() if c.state == CellState.SPORE and c.rejection_count >= 2
+        }
+        total_energy_before = sum(c.energy for c in swarm.cells.values())
+
+        op = int(rng.integers(0, 6))
+        if op == 0:
+            # Read-only query: must NEVER mutate state, energy, rejects, or tubes
+            snap = {
+                cid: (c.state, c.energy, c.rejection_count, dict(c.tubes))
+                for cid, c in swarm.cells.items()
+            }
+            q_vec = rng.normal(size=dim).astype(np.float32)
+            swarm.propose_chain(QueryPulse(q_vec, budget=1.2), max_hops=3, read_only=True)
+            for cid, prev_state in snap.items():
+                c = swarm.cells[cid]
+                assert (c.state, c.energy, c.rejection_count, dict(c.tubes)) == prev_state
+        elif op in (1, 2) and pending_trace is None:
+            q_vec = rng.normal(size=dim).astype(np.float32)
+            pending_trace = swarm.propose_chain(QueryPulse(q_vec, budget=1.3), max_hops=3)
+        elif op == 3 and pending_trace is not None:
+            weights = {
+                prop.cell.cell_id: (1.0 if rng.random() > 0.45 else 0.0)
+                for prop in pending_trace.proposals
+            }
+            swarm.settle_feedback(pending_trace, adoption_weights=weights, rejection_penalty=0.35)
+            pending_trace = None
+        elif op == 4:
+            dt = float(rng.choice([0.5, 1.0, 3.0]))
+            swarm.step_metabolism(dt=dt)
+            total_energy_after = sum(c.energy for c in swarm.cells.values())
+            assert total_energy_after <= total_energy_before + 1e-6
+        else:
+            byp = swarm.run_sleep_replay()
+            assert byp >= 0
+            assert swarm.last_sleep_pruned >= 0
+
+        # ImmuneQuarantineAction: quarantined spores must remain SPORE with energy 0.0
+        for cid in quarantined_before:
+            assert swarm.cells[cid].state == CellState.SPORE
+            assert swarm.cells[cid].energy == 0.0
+
+        _assert_tla_safety_invariants(swarm)
