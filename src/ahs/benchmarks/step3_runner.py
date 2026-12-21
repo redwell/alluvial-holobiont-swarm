@@ -99,7 +99,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cal_doc_mat = embedder.embed_texts([cal_ds.corpus[d] for d in cal_ds.corpus.keys()])
     global_cone_axis = _compute_global_cone_axis(cal_doc_mat)
 
-    # Phase 3b-1: Polysemous Clonal Speciation (1:1 Symmetric & 3:1 Asymmetric)
+    # Phase 3b-1: Polysemous Clonal Speciation (1:1 Symmetric & 3:1 Asymmetric; exclude cal_ds queries)
     p3b_spec = evaluate_phase3b_polysemous_speciation(
         eval_ds,
         [full_train_ds, eval_ds],
@@ -111,12 +111,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_mono_controls=args.phase3b_mono_controls,
         context_shift_fn=ctx_shift_fn,
         drift_cache=drift_cache,
+        exclude_qids=set(cal_ds.queries.keys()),
+        seed=args.seed,
     )
 
-    # Phase 3b-2: Honesty Spring (kappa) Pareto Boundary
+    # Phase 3b-2: Honesty Spring (kappa) Pareto Boundary (Zero test qrels in training!)
     p3b_kappa = evaluate_phase3b_honesty_spring_pareto(
         eval_ds,
         embedder,
+        generator,
         p3a.similarity_profile,
         global_cone_axis,
         num_target_docs=args.phase3b_kappa_docs,

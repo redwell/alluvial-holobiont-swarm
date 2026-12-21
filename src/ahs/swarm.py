@@ -104,6 +104,8 @@ class AlluvialHolobiontSwarm:
         self._explicit_cone_axis: Vector | None = (
             normalize(global_cone_axis) if global_cone_axis is not None else None
         )
+        if self._explicit_cone_axis is not None:
+            self._validate_dim(int(self._explicit_cone_axis.shape[0]))
         self.last_sleep_pruned: int = 0
 
         # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
@@ -377,6 +379,10 @@ class AlluvialHolobiontSwarm:
         cell.state = CellState.SPORE
         cell.tubes.clear()
         cell.shear_strain = 0.0
+        if cell.mean_shear_vec is not None:
+            cell.mean_shear_vec = np.zeros(cell.dim, dtype=np.float32)
+        if cell.strain_dipole is not None:
+            cell.strain_dipole = np.zeros(cell.dim, dtype=np.float32)
         self._cache_dirty = True
 
     def _purge_incoming_tubes(self, dead_ids: set[str]) -> None:
@@ -544,7 +550,9 @@ class AlluvialHolobiontSwarm:
         vocabulary drift or high-cosine paraphrase jitter.
         """
         r = cell.receptor_vec
-        tangent = q - cos_align * r
+        # Recompute alignment against current receptor_vec so interleaved settlements stay strictly tangent
+        cos_now = float(np.clip(np.dot(q, r), -1.0, 1.0))
+        tangent = q - cos_now * r
         tan_norm = float(np.linalg.norm(tangent))
         decay = self.strain_ema_decay
 
@@ -554,6 +562,7 @@ class AlluvialHolobiontSwarm:
         if tan_norm < 1e-6:
             cell.shear_strain *= 1.0 - decay
             cell.mean_shear_vec *= 1.0 - decay
+            cell.strain_dipole *= 1.0 - decay
             return
 
         # 1. Parallel transport prior tangent moments onto current hyperplane T_r S^{d-1}
@@ -575,19 +584,21 @@ class AlluvialHolobiontSwarm:
         else:
             dev = tangent
 
-        # 3. Evaluate Hookean quadratic elastic tear on opposing pole bounces
+        # 3. Hookean quadratic elastic tear with paraphrase-jitter deadzone (0.14 suppresses
+        #    same-context paraphrase ping-pong cos >= 0.80 while passing true polysemous pulls)
         dev_norm = float(np.linalg.norm(dev))
         trans_tear = 0.0
         if d_norm > 1e-6 and dev_norm > 1e-6:
             proj_dip = float(np.dot(dev, d_tan)) / d_norm
             if proj_dip < 0.0:
-                trans_tear = 1.35 * (-proj_dip) * max(dev_norm, d_norm)
+                raw_bounce = (-proj_dip) * max(dev_norm, d_norm)
+                trans_tear = 1.80 * max(0.0, raw_bounce - 0.14)
 
         opposing_tear = max(long_tear, trans_tear)
 
-        strain_relax = 0.12
-        gain = min(1.0, max(0.30, decay) * max(0.30, payout))
-        cell.shear_strain = (1.0 - strain_relax) * cell.shear_strain + gain * opposing_tear
+        # Proper convex EMA (0 < alpha <= 0.5) prevents steady-state strain over-amplification
+        alpha = min(0.50, max(0.20, decay * max(0.50, min(1.50, payout))))
+        cell.shear_strain = (1.0 - alpha) * cell.shear_strain + alpha * opposing_tear
 
         # Update signed mean lateral pull on current tangent plane
         cell.mean_shear_vec = ((1.0 - decay) * s_tan + decay * tangent).astype(np.float32, copy=False)

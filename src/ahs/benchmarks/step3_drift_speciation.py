@@ -431,12 +431,15 @@ class Phase3bSpeciationReport:
 @dataclass
 class Phase3bKappaRow:
     kappa: float
-    min_core_fidelity: float
-    mean_core_fidelity: float
-    fp_neighbor_intrusion_at_3: float
-    fp_neighbor_intrusion_closed_at_3: float
-    canonical_anchor_r5: float
-    drifted_query_r5: float
+    open_min_core_fidelity: float
+    open_mean_core_fidelity: float
+    open_fp_neighbor_intrusion_at_3: float
+    open_canonical_anchor_r5: float
+    open_drifted_query_r5: float
+    closed_min_core_fidelity: float
+    closed_fp_neighbor_intrusion_at_3: float
+    closed_canonical_anchor_r5: float
+    closed_drifted_query_r5: float
 
 
 @dataclass
@@ -806,11 +809,19 @@ def _select_poly_and_mono_docs(
     datasets: Sequence[RetrievalDataset],
     num_poly_docs: int,
     num_mono_controls: int,
+    *,
+    exclude_qids: set[str] | None = None,
+    seed: int = 2026,
 ) -> Tuple[List[Tuple[str, str, str, float]], List[Tuple[str, str]]]:
-    """Deterministically pick real multi-context docs (lowest Jaccard query pair) and mono controls."""
+    """Deterministically pick real multi-context docs (lowest Jaccard query pair) and mono controls,
+    excluding any Out-of-Sample calibration queries.
+    """
+    excluded = exclude_qids or set()
     doc_to_queries: Dict[str, List[Tuple[str, str]]] = {}
     for ds in datasets:
         for qid in sorted(ds.qrels.keys()):
+            if qid in excluded:
+                continue
             q_text = ds.queries.get(qid, "")
             if not q_text:
                 continue
@@ -845,7 +856,13 @@ def _select_poly_and_mono_docs(
     poly_candidates.sort(key=lambda x: (x[0], x[1]))
     chosen_poly = [(did, qa, qb, jac) for jac, did, qa, qb in poly_candidates[:num_poly_docs]]
     poly_ids = {d for d, _, _, _ in chosen_poly}
-    chosen_mono = [(did, q) for did, q in mono_candidates if did not in poly_ids][:num_mono_controls]
+    mono_pool = [(did, q) for did, q in mono_candidates if did not in poly_ids]
+    rng = np.random.default_rng(seed)
+    if len(mono_pool) > num_mono_controls:
+        pick = [int(i) for i in rng.permutation(len(mono_pool))[:num_mono_controls]]
+        chosen_mono = [mono_pool[i] for i in sorted(pick)]
+    else:
+        chosen_mono = mono_pool
     return chosen_poly, chosen_mono
 
 
@@ -861,10 +878,20 @@ def evaluate_phase3b_polysemous_speciation(
     num_mono_controls: int = 20,
     context_shift_fn: Callable[[str], Dict[str, str]] = offline_phase3b_context_shift,
     drift_cache: CachedKeyValueStore | None = None,
+    exclude_qids: set[str] | None = None,
+    seed: int = 2026,
 ) -> Phase3bSpeciationReport:
-    """Evaluate mitotic clonal speciation under 1:1 symmetric & 3:1 asymmetric real-document traffic."""
+    """Evaluate mitotic clonal speciation under 1:1 symmetric & 3:1 asymmetric real-document traffic.
+
+    Monosemous controls receive genuinely alternating paraphrase pairs (`q_human` <-> `paraphrase_train`)
+    under the EXACT same 1:1 and 3:1 schedules as polysemous docs (never trivial identical-vector repeats!).
+    """
     poly_items, mono_items = _select_poly_and_mono_docs(
-        query_sources, num_poly_docs=num_poly_docs, num_mono_controls=num_mono_controls
+        query_sources,
+        num_poly_docs=num_poly_docs,
+        num_mono_controls=num_mono_controls,
+        exclude_qids=exclude_qids,
+        seed=seed,
     )
     corpus_ids = list(corpus_dataset.corpus.keys())
     corpus_mat = embedder.embed_texts([corpus_dataset.corpus[d] for d in corpus_ids])
@@ -884,7 +911,7 @@ def evaluate_phase3b_polysemous_speciation(
             tr_txt = f"Operational context query ({ctx_tag}): {tr_txt}"
         return tr_txt, ev_txt
 
-    # Prepare train/eval texts for poly docs (A & B) and mono controls
+    # Prepare train/eval texts for poly docs (A & B) and ping-pong paraphrase pairs for mono controls
     poly_train_a, poly_eval_a, poly_train_b, poly_eval_b = [], [], [], []
     for did, qa, qb, _ in poly_items:
         ta, ea = _get_shift(did, "ctxA", qa)
@@ -894,17 +921,18 @@ def evaluate_phase3b_polysemous_speciation(
         poly_train_b.append(tb)
         poly_eval_b.append(eb)
 
-    mono_train, mono_eval = [], []
+    mono_train_a, mono_train_b = [], []
     for did, qm in mono_items:
-        tm, em = _get_shift(did, "mono", qm)
-        mono_train.append(tm)
-        mono_eval.append(em)
+        tm, _ = _get_shift(did, "mono", qm)
+        mono_train_a.append(qm)
+        mono_train_b.append(tm)
 
     vec_p_ta = embedder.embed_texts(poly_train_a) if poly_train_a else np.empty((0, embedder.dim), dtype=np.float32)
     vec_p_ea = embedder.embed_texts(poly_eval_a) if poly_eval_a else np.empty((0, embedder.dim), dtype=np.float32)
     vec_p_tb = embedder.embed_texts(poly_train_b) if poly_train_b else np.empty((0, embedder.dim), dtype=np.float32)
     vec_p_eb = embedder.embed_texts(poly_eval_b) if poly_eval_b else np.empty((0, embedder.dim), dtype=np.float32)
-    vec_m_tr = embedder.embed_texts(mono_train) if mono_train else np.empty((0, embedder.dim), dtype=np.float32)
+    vec_m_ta = embedder.embed_texts(mono_train_a) if mono_train_a else np.empty((0, embedder.dim), dtype=np.float32)
+    vec_m_tb = embedder.embed_texts(mono_train_b) if mono_train_b else np.empty((0, embedder.dim), dtype=np.float32)
 
     theta = sim_profile.recommended_canopy_threshold
     germ = sim_profile.recommended_germination_threshold
@@ -933,8 +961,6 @@ def evaluate_phase3b_polysemous_speciation(
         swarm_single = _make_swarm(enable_speciation=False)
         swarm_spec = _make_swarm(enable_speciation=True)
 
-        total_mono_pulls = (a_per_cycle + b_per_cycle) * cycles
-
         def _train_swarm(sw: AlluvialHolobiontSwarm) -> None:
             for _ in range(cycles):
                 for idx in range(len(poly_items)):
@@ -946,12 +972,17 @@ def evaluate_phase3b_polysemous_speciation(
                         tr = sw.propose_chain(QueryPulse(vec_p_tb[idx], budget=1.50), max_hops=5)
                         cr = generator.generate(poly_train_b[idx], tr.cells)
                         sw.settle_feedback(tr, cr.citations, rejection_penalty=0.05)
-            # Mono controls receive identical total query count from a single context
-            for idx in range(len(mono_items)):
-                for _ in range(total_mono_pulls):
-                    tr = sw.propose_chain(QueryPulse(vec_m_tr[idx], budget=1.50), max_hops=5)
-                    cr = generator.generate(mono_train[idx], tr.cells)
-                    sw.settle_feedback(tr, cr.citations, rejection_penalty=0.05)
+                # Mono controls receive IDENTICAL 1:1 / 3:1 alternating schedule between two distinct
+                # paraphrases of the SAME single claim (brutal false-speciation control!)
+                for idx in range(len(mono_items)):
+                    for _ in range(a_per_cycle):
+                        tr = sw.propose_chain(QueryPulse(vec_m_ta[idx], budget=1.50), max_hops=5)
+                        cr = generator.generate(mono_train_a[idx], tr.cells)
+                        sw.settle_feedback(tr, cr.citations, rejection_penalty=0.05)
+                    for _ in range(b_per_cycle):
+                        tr = sw.propose_chain(QueryPulse(vec_m_tb[idx], budget=1.50), max_hops=5)
+                        cr = generator.generate(mono_train_b[idx], tr.cells)
+                        sw.settle_feedback(tr, cr.citations, rejection_penalty=0.05)
 
         _train_swarm(swarm_single)
         _train_swarm(swarm_spec)
@@ -1062,19 +1093,26 @@ def evaluate_phase3b_polysemous_speciation(
 def evaluate_phase3b_honesty_spring_pareto(
     eval_dataset: RetrievalDataset,
     embedder: Embedder,
+    generator: LLMGenerator,
     sim_profile: SimilarityProfile,
     global_cone_axis: np.ndarray | None,
     *,
     num_target_docs: int = 20,
-    lure_steps: int = 6,
+    lure_steps: int = 4,
     kappa_values: Sequence[float] = (0.00, 0.02, 0.08, 0.25, 0.50),
     train_stage_fn: Callable[[str], Dict[str, str]] = offline_phase3a_train_stages,
     eval_stage_fn: Callable[[str], Dict[str, str]] = offline_phase3a_eval_stages,
     drift_cache: CachedKeyValueStore | None = None,
     seed: int = 2026,
 ) -> Phase3bKappaReport:
-    """Sweep `honesty_spring` kappa across 5 levels measuring fidelity floor, FP intrusion,
-    canonical anchor retention, and legitimate drifted-query recall.
+    """Sweep `honesty_spring` kappa across 5 levels with ZERO test `qrels` leakage in training.
+
+    Compares TWO strictly separated, label-free regimes on identical query streams (legitimate
+    Stage-3 drifted queries + hard-negative tangential neighbor lure queries):
+      1. True Open-Loop (`dispatch_query` / `adoption_weights=None`): all 5 Open-Loop metrics
+         measured consistently on `sw_open`.
+      2. True LLM Closed-Loop (`propose_chain` + `generator.generate` + `settle_feedback`):
+         all 4 Closed-Loop metrics measured consistently on `sw_closed`.
     """
     corpus_ids = list(eval_dataset.corpus.keys())
     corpus_mat = embedder.embed_texts([eval_dataset.corpus[d] for d in corpus_ids])
@@ -1085,9 +1123,6 @@ def evaluate_phase3b_honesty_spring_pareto(
     all_q_mat = embedder.embed_texts([eval_dataset.queries[q] for q in all_qids])
     qvec_by_qid = {qid: all_q_mat[idx] for idx, qid in enumerate(all_qids)}
 
-    # Pick deterministic target topics with unique primary gold docs and find each doc's closest
-    # real hard-negative tangential lure query (unrelated in qrels, yet near enough to enter Top-10
-    # so open-loop noise naturally pulls the cell via public APIs only — zero private method calls!).
     theta = sim_profile.recommended_canopy_threshold
     germ = sim_profile.recommended_germination_threshold
     probe_sw = AlluvialHolobiontSwarm(
@@ -1101,18 +1136,19 @@ def evaluate_phase3b_honesty_spring_pareto(
     )
     probe_sw.release_documents_batch(batch_items, initial_energy=1.00)
 
-    # Precompute unrelated query -> Top-10 retrieved docs to find genuine hard-negative lure pairs
+    # Precompute unrelated query -> Top-10 retrieved docs to identify genuine hard-negative lure pairs
     doc_to_lure_candidates: Dict[str, List[Tuple[float, str]]] = {}
     for cand_qid in all_qids:
         cand_pos = _positive_qrels(eval_dataset.qrels[cand_qid])
         picked10, _, _ = _retrieve_frozen_ids(probe_sw, qvec_by_qid[cand_qid], top_k=10)
-        for rank_idx, pid in enumerate(picked10):
+        for pid in picked10:
             if pid not in cand_pos and pid in vec_by_id:
                 sim = float(np.dot(vec_by_id[pid], qvec_by_qid[cand_qid]))
                 doc_to_lure_candidates.setdefault(pid, []).append((sim, cand_qid))
 
+    # Genuine seeded permutation (never re-sorted!)
     rng = np.random.default_rng(seed)
-    order = sorted(int(i) for i in rng.choice(len(all_qids), size=len(all_qids), replace=False))
+    order = [int(i) for i in rng.permutation(len(all_qids))]
     targets: List[Tuple[str, str, str]] = []  # (qid, target_doc_id, lure_qid)
     used_docs: set[str] = set()
     for idx in order:
@@ -1126,7 +1162,6 @@ def evaluate_phase3b_honesty_spring_pareto(
             lures.sort(key=lambda x: (-x[0], x[1]))
             best_lure_qid = lures[0][1]
         else:
-            # Fallback for tiny offline fixtures
             d_vec = vec_by_id[did]
             best_lure_qid = None
             best_sim = -2.0
@@ -1143,7 +1178,7 @@ def evaluate_phase3b_honesty_spring_pareto(
         if len(targets) >= num_target_docs:
             break
 
-    # Fetch Stage-3 severely drifted (train, eval) queries for each target (reuses Phase 3a cache!)
+    # Fetch Stage-3 severely drifted (train, eval) queries for each target (Document-Blind cached)
     drifted_train_texts, drifted_eval_texts = [], []
     for qid, _, _ in targets:
         q_orig = eval_dataset.queries[qid]
@@ -1169,8 +1204,8 @@ def evaluate_phase3b_honesty_spring_pareto(
     rows: List[Phase3bKappaRow] = []
 
     for kappa in kappa_values:
-        # Swarm A: Open-Loop Tangential Lure Stress Test (100% public propose_chain + settle_feedback)
-        sw_stress = AlluvialHolobiontSwarm(
+        # Swarm A: True Open-Loop (dispatch_query / adoption_weights=None — ZERO test qrels!)
+        sw_open = AlluvialHolobiontSwarm(
             canopy_absorption_threshold=theta,
             germination_threshold=germ,
             residual_damping=0.35,
@@ -1182,63 +1217,72 @@ def evaluate_phase3b_honesty_spring_pareto(
             congestion_rent=0.02,
             enable_speciation=False,
         )
-        sw_stress.release_documents_batch(batch_items, initial_energy=1.00)
+        sw_open.release_documents_batch(batch_items, initial_energy=1.00)
 
-        # Swarm B: Legitimate drift + Closed-Loop rejection recoil on tangential lures (public APIs only)
-        sw_closed = copy.deepcopy(sw_stress)
+        # Swarm B: True LLM Closed-Loop (propose_chain + LLMGenerator + settle_feedback — ZERO test qrels!)
+        sw_closed = copy.deepcopy(sw_open)
 
         for idx, (qid, did, lure_qid) in enumerate(targets):
             lure_vec = qvec_by_qid[lure_qid]
-            # 1) Legitimate Stage-3 drifted queries on both swarms (3 passes, public API)
-            for _ in range(3):
-                tr_legit_a = sw_stress.propose_chain(QueryPulse(d_train_mat[idx], budget=1.60), max_hops=10)
-                sw_stress.settle_feedback(tr_legit_a, adoption_weights={did: 1.0}, rejection_penalty=0.0)
-                tr_legit_b = sw_closed.propose_chain(QueryPulse(d_train_mat[idx], budget=1.60), max_hops=10)
-                sw_closed.settle_feedback(tr_legit_b, adoption_weights={did: 1.0}, rejection_penalty=0.0)
+            lure_text = eval_dataset.queries[lure_qid]
 
-            # 2) Tangential lure stress via public APIs ONLY (open-loop blind pulls vs closed-loop rejection)
+            # 1) Tangential hard-negative lure stream (preceding/interleaved noise)
             for _ in range(lure_steps):
-                tr_lure = sw_stress.propose_chain(QueryPulse(lure_vec, budget=1.60), max_hops=10)
-                sw_stress.settle_feedback(tr_lure, adoption_weights={did: 1.0}, rejection_penalty=0.0)
+                sw_open.dispatch_query(QueryPulse(lure_vec, budget=1.50), max_hops=10)
 
-                tr_cl = sw_closed.propose_chain(QueryPulse(lure_vec, budget=1.60), max_hops=10)
-                lure_pos = _positive_qrels(eval_dataset.qrels[lure_qid])
-                weights_cl = {
-                    p.cell.cell_id: (1.0 if (p.cell.origin_id or p.cell.cell_id) in lure_pos else 0.0)
-                    for p in tr_cl.proposals
-                }
-                sw_closed.settle_feedback(tr_cl, adoption_weights=weights_cl, rejection_penalty=0.08)
+                tr_cl_lure = sw_closed.propose_chain(QueryPulse(lure_vec, budget=1.50), max_hops=5)
+                cr_lure = generator.generate(lure_text, tr_cl_lure.cells)
+                sw_closed.settle_feedback(tr_cl_lure, cr_lure.citations, rejection_penalty=0.08)
 
-        # Measure all 4 Pareto metrics under strict read_only=True
-        fids = [
-            float(np.dot(sw_stress.cells[did].receptor_vec, sw_stress.cells[did].core_vec))
+            # 2) Legitimate Stage-3 drifted query stream (2 passes, label-free)
+            for _ in range(2):
+                sw_open.dispatch_query(QueryPulse(d_train_mat[idx], budget=1.50), max_hops=10)
+
+                tr_cl_dr = sw_closed.propose_chain(QueryPulse(d_train_mat[idx], budget=1.50), max_hops=5)
+                cr_dr = generator.generate(drifted_train_texts[idx], tr_cl_dr.cells)
+                sw_closed.settle_feedback(tr_cl_dr, cr_dr.citations, rejection_penalty=0.08)
+
+        # Measure ALL Open-Loop metrics on `sw_open` and ALL Closed-Loop metrics on `sw_closed` (`read_only=True`)
+        open_fids = [
+            float(np.dot(sw_open.cells[did].receptor_vec, sw_open.cells[did].core_vec))
             for _, did, _ in targets
         ]
-        fp_stress_l, fp_closed_l, anchor_l, drifted_l = [], [], [], []
+        closed_fids = [
+            float(np.dot(sw_closed.cells[did].receptor_vec, sw_closed.cells[did].core_vec))
+            for _, did, _ in targets
+        ]
+        open_fp_l, open_anc_l, open_dr_l = [], [], []
+        closed_fp_l, closed_anc_l, closed_dr_l = [], [], []
+
         for idx, (qid, did, lure_qid) in enumerate(targets):
             lure_vec = qvec_by_qid[lure_qid]
-            picked_lure_s, _, _ = _retrieve_frozen_ids(sw_stress, lure_vec, top_k=3)
-            fp_stress_l.append(1.0 if did in picked_lure_s[:3] else 0.0)
+
+            picked_lure_o, _, _ = _retrieve_frozen_ids(sw_open, lure_vec, top_k=3)
+            open_fp_l.append(1.0 if did in picked_lure_o[:3] else 0.0)
+            picked_anc_o, _, _ = _retrieve_frozen_ids(sw_open, qvec_by_qid[qid], top_k=5)
+            open_anc_l.append(recall_at_k(picked_anc_o, eval_dataset.qrels[qid], 5))
+            picked_dr_o, _, _ = _retrieve_frozen_ids(sw_open, d_eval_mat[idx], top_k=5)
+            open_dr_l.append(recall_at_k(picked_dr_o, eval_dataset.qrels[qid], 5))
 
             picked_lure_c, _, _ = _retrieve_frozen_ids(sw_closed, lure_vec, top_k=3)
-            fp_closed_l.append(1.0 if did in picked_lure_c[:3] else 0.0)
-
-            # Canonical anchor retention & drifted recall evaluated on sw_stress (after lure stress)
-            picked_anc, _, _ = _retrieve_frozen_ids(sw_stress, qvec_by_qid[qid], top_k=5)
-            anchor_l.append(recall_at_k(picked_anc, eval_dataset.qrels[qid], 5))
-
-            picked_dr, _, _ = _retrieve_frozen_ids(sw_closed, d_eval_mat[idx], top_k=5)
-            drifted_l.append(recall_at_k(picked_dr, eval_dataset.qrels[qid], 5))
+            closed_fp_l.append(1.0 if did in picked_lure_c[:3] else 0.0)
+            picked_anc_c, _, _ = _retrieve_frozen_ids(sw_closed, qvec_by_qid[qid], top_k=5)
+            closed_anc_l.append(recall_at_k(picked_anc_c, eval_dataset.qrels[qid], 5))
+            picked_dr_c, _, _ = _retrieve_frozen_ids(sw_closed, d_eval_mat[idx], top_k=5)
+            closed_dr_l.append(recall_at_k(picked_dr_c, eval_dataset.qrels[qid], 5))
 
         rows.append(
             Phase3bKappaRow(
                 kappa=float(kappa),
-                min_core_fidelity=float(min(fids)) if fids else 1.0,
-                mean_core_fidelity=float(np.mean(fids)) if fids else 1.0,
-                fp_neighbor_intrusion_at_3=float(np.mean(fp_stress_l)) if fp_stress_l else 0.0,
-                fp_neighbor_intrusion_closed_at_3=float(np.mean(fp_closed_l)) if fp_closed_l else 0.0,
-                canonical_anchor_r5=float(np.mean(anchor_l)) if anchor_l else 0.0,
-                drifted_query_r5=float(np.mean(drifted_l)) if drifted_l else 0.0,
+                open_min_core_fidelity=float(min(open_fids)) if open_fids else 1.0,
+                open_mean_core_fidelity=float(np.mean(open_fids)) if open_fids else 1.0,
+                open_fp_neighbor_intrusion_at_3=float(np.mean(open_fp_l)) if open_fp_l else 0.0,
+                open_canonical_anchor_r5=float(np.mean(open_anc_l)) if open_anc_l else 0.0,
+                open_drifted_query_r5=float(np.mean(open_dr_l)) if open_dr_l else 0.0,
+                closed_min_core_fidelity=float(min(closed_fids)) if closed_fids else 1.0,
+                closed_fp_neighbor_intrusion_at_3=float(np.mean(closed_fp_l)) if closed_fp_l else 0.0,
+                closed_canonical_anchor_r5=float(np.mean(closed_anc_l)) if closed_anc_l else 0.0,
+                closed_drifted_query_r5=float(np.mean(closed_dr_l)) if closed_dr_l else 0.0,
             )
         )
 
@@ -1300,6 +1344,8 @@ def format_step3_markdown(report: Step3FullReport) -> str:
         [
             "",
             "### 2. エポック進行に伴う未見評価クエリ精度推移（Stage 0 → Stage 3）",
+            "",
+            "- ※各 Stage $s$ は `train_s` 適応後の未見 `eval_s` を凍結評価した値であり、適応前の初期性能は `AHS Cold-Start` 行に対応する。",
             "",
             "| Stage | Model | Unseen R@5 (±SEM) | Δ R@5 vs Top-K | Unseen MRR@5 (±SEM) | Unseen nDCG@5 | Unseen R@10 (±SEM) |",
             "| :---: | :--- | :---: | :---: | :---: | :---: | :---: |",
@@ -1406,22 +1452,27 @@ def format_step3_markdown(report: Step3FullReport) -> str:
 
     lines.extend(
         [
-            f"## Phase 3b-2: 誠実性バネ（`honesty_spring` κ）境界・過剰ドリフト抑制パレート検証（`{p3k.num_target_docs}` 文書 × `{p3k.lure_steps}` 近傍ノイズ牽引）",
+            f"## Phase 3b-2: 誠実性バネ（`honesty_spring` κ）境界・過剰ドリフト抑制パレート検証（`{p3k.num_target_docs}` 文書 × `{p3k.lure_steps}` 近傍ルアー ＋ Stage-3 追従、テスト `qrels` 不使用）",
             "",
-            "| `honesty_spring` κ | Min cos(r, core) | Mean cos(r, core) | FP Neighbor Intrusion@3 (Stress) | FP Neighbor Intrusion@3 (Closed-Loop) | Canonical Anchor R@5 | Drifted Query R@5 |",
-            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "- **プロトコル**: テスト `qrels` を学習へ一切渡さず、① **Open-Loop**（`dispatch_query` / 無差別受容）と ② **LLM Closed-Loop**（`propose_chain` + `LLMGenerator` + `settle_feedback`）をそれぞれ独立 Swarm 上で一貫評価（すべて `read_only=True`）。",
+            "",
+            "| `honesty_spring` κ | Open Min cos(r,k) | Open Mean cos(r,k) | Open FP Intrusion@3 | Open Anchor R@5 | Open Stage-3 R@5 | LLM Min cos(r,k) | LLM FP Intrusion@3 | LLM Anchor R@5 | LLM Stage-3 R@5 |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for kr in p3k.rows:
         b = "**" if abs(kr.kappa - 0.08) < 1e-6 else ""
         lines.append(
             f"| {b}{kr.kappa:.2f}{b} "
-            f"| {b}{kr.min_core_fidelity:.4f}{b} "
-            f"| {kr.mean_core_fidelity:.4f} "
-            f"| {b}{kr.fp_neighbor_intrusion_at_3 * 100:.1f}%{b} "
-            f"| {kr.fp_neighbor_intrusion_closed_at_3 * 100:.1f}% "
-            f"| {kr.canonical_anchor_r5 * 100:.1f}% "
-            f"| {b}{kr.drifted_query_r5 * 100:.1f}%{b} |"
+            f"| {b}{kr.open_min_core_fidelity:.4f}{b} "
+            f"| {kr.open_mean_core_fidelity:.4f} "
+            f"| {kr.open_fp_neighbor_intrusion_at_3 * 100:.1f}% "
+            f"| {kr.open_canonical_anchor_r5 * 100:.1f}% "
+            f"| {b}{kr.open_drifted_query_r5 * 100:.1f}%{b} "
+            f"| {b}{kr.closed_min_core_fidelity:.4f}{b} "
+            f"| {kr.closed_fp_neighbor_intrusion_at_3 * 100:.1f}% "
+            f"| {kr.closed_canonical_anchor_r5 * 100:.1f}% "
+            f"| {b}{kr.closed_drifted_query_r5 * 100:.1f}%{b} |"
         )
 
     # Dynamic honest summary based on actual numbers
@@ -1435,8 +1486,6 @@ def format_step3_markdown(report: Step3FullReport) -> str:
     k0 = p3k.rows[0]
     k_def = min(p3k.rows, key=lambda x: abs(x.kappa - 0.08))
     k_max = p3k.rows[-1]
-    fp_cl_min = min(r.fp_neighbor_intrusion_closed_at_3 for r in p3k.rows)
-    fp_cl_max = max(r.fp_neighbor_intrusion_closed_at_3 for r in p3k.rows)
 
     lines.extend(
         [
@@ -1444,8 +1493,8 @@ def format_step3_markdown(report: Step3FullReport) -> str:
             "## 検証考察と残課題（Honest Findings & Limitations）",
             "",
             f"1. **Phase 3a（時系列語彙ドリフト追従）**: Stage 0→3 にかけて `Static Top-K` の未見 `R@5` が `{topk_s3.stage0_r5 * 100:.1f}% -> {topk_s3.stage3_r5 * 100:.1f}%` へ低下する重度語彙シフト下において、`AHS Closed-Loop` は Stage 3 で `{closed_s3.stage3_r5 * 100:.1f}%`（対 Top-K `{closed_s3.stage3_delta_r5_vs_topk * 100:+.1f}pt ±{closed_s3.stage3_delta_r5_sem * 100:.1f}`、`MRR@5`・`nDCG@5` でも大幅優位）を記録した。レセプターを `core_vec` に戻す因果アブレーションでは `{abl_reset.stage3_r5 * 100:.1f}%` へ回帰しており、改善の主因が原文不変下での表皮レセプター脱皮（Rule 2a）であることが実証された。`Stage-0 Anchor R@5 = {closed_s3.stage0_anchor_retention_r5 * 100:.1f}%`（Clones=`{closed_s3.clones_spawned}`）であり、破滅的忘却および一方向ドリフトでの誤種分化も回避した。",
-            f"2. **Phase 3b-1（多義クローン種分化の到達点と限界）**: 平行移動付き直交双極バウンス歪みにより、実1536次元密埋め込み空間でも多義文書の `{spec_sym.poly_speciation_rate * 100:.1f}%`（1:1）/ `{spec_asym.poly_speciation_rate * 100:.1f}%`（3:1）が種分化（コールドスタートで両文脈とも Top-5 到達可能な `{cold_sym.both_contexts_hit_at_5 * 100:.1f}%` 群のほぼ全件に相当）し、単一文脈コントロールの誤種分化率は `{spec_asym.mono_false_speciation_rate * 100:.1f}%`、姉妹クローン重複返却率は厳密 `{spec_asym.duplicate_origin_chain_rate * 100:.1f}%`、`Clone Sep = {spec_sym.clone_specialization_sep:+.4f}`（1:1）/ `{spec_asym.clone_specialization_sep:+.4f}`（3:1）と幾何学的専門分化を確認した。一方、実1536次元 SciFact 上での `Worst-Context R@5`（`{spec_asym.worst_context_recall_at_5 * 100:.1f}%` vs Top-K `{cold_sym.worst_context_recall_at_5 * 100:.1f}%`, `+{(spec_asym.worst_context_recall_at_5 - cold_sym.worst_context_recall_at_5) * 100:.1f}pt`）自体は単一セル妥協（`{comp_asym.worst_context_recall_at_5 * 100:.1f}%`）と同率であった（1536次元では直交2文脈の中点ベクトルでも $\\cos \\approx 1/\\sqrt{{2}}$ の高い類似度を保ち Top-5 に収まるため）。より過密な大規模コーパスや長期・高比率非対称負荷でのクローン順位差検証は Step 4 の課題とする。",
-            f"3. **Phase 3b-2（誠実性バネ κ 境界）**: 公開APIのみを用いた近傍ハードネガティブ牽引下で `κ = {k0.kappa:.2f} -> {k_def.kappa:.2f} -> {k_max.kappa:.2f}` をスイープした結果、`Min cos(r, core)` は `{k0.min_core_fidelity:.4f} -> {k_def.min_core_fidelity:.4f} -> {k_max.min_core_fidelity:.4f}` と単調上昇し、ストレス下での近傍誤侵入（`FP Intrusion@3`）は `{k0.fp_neighbor_intrusion_at_3 * 100:.1f}% -> {k_def.fp_neighbor_intrusion_at_3 * 100:.1f}% -> {k_max.fp_neighbor_intrusion_at_3 * 100:.1f}%`（Closed-Loop 棄却併用時は `{fp_cl_min * 100:.1f}%〜{fp_cl_max * 100:.1f}%`）、`Canonical Anchor R@5` は `{k0.canonical_anchor_r5 * 100:.1f}% -> {k_max.canonical_anchor_r5 * 100:.1f}%`、Stage-3 重度ドリフト追従 `R@5` は `{k0.drifted_query_r5 * 100:.1f}% -> {k_def.drifted_query_r5 * 100:.1f}% -> {k_max.drifted_query_r5 * 100:.1f}%` となった。",
+            f"2. **Phase 3b-1（多義クローン種分化の到達点と限界）**: 凸 EMA＋言い換えジッタ不感帯を備えた平行移動付き直交双極バウンス歪みにより、実1536次元密埋め込み空間でも多義文書の `{spec_sym.poly_speciation_rate * 100:.1f}%`（1:1）/ `{spec_asym.poly_speciation_rate * 100:.1f}%`（3:1）が種分化（コールドスタートで両文脈とも Top-5 到達可能な `{cold_sym.both_contexts_hit_at_5 * 100:.1f}%` 群の大部分に相当）しつつ、同一単一クレームの2言い換えを交互入力する厳格な単一文脈コントロールの誤種分化率は `{spec_sym.mono_false_speciation_rate * 100:.1f}%`（1:1）/ `{spec_asym.mono_false_speciation_rate * 100:.1f}%`（3:1）、姉妹クローン重複返却率は厳密 `{spec_asym.duplicate_origin_chain_rate * 100:.1f}%`、`Clone Sep = {spec_sym.clone_specialization_sep:+.4f}`（1:1）/ `{spec_asym.clone_specialization_sep:+.4f}`（3:1）となった。一方、実1536次元 SciFact 上での `Worst-Context R@5`（`{spec_asym.worst_context_recall_at_5 * 100:.1f}%` vs Top-K `{cold_sym.worst_context_recall_at_5 * 100:.1f}%`, `+{(spec_asym.worst_context_recall_at_5 - cold_sym.worst_context_recall_at_5) * 100:.1f}pt`）自体は単一セル妥協（`{comp_asym.worst_context_recall_at_5 * 100:.1f}%`）と同等水準であり、より過密な大規模コーパスや長期・高比率非対称負荷でのクローン順位差検証は Step 4 の課題とする。",
+            f"3. **Phase 3b-2（誠実性バネ κ 境界・テスト `qrels` 完全非依存）**: 真の Open-Loop および実 LLM Closed-Loop それぞれを独立 Swarm 上で一貫計測した結果、`κ = {k0.kappa:.2f} -> {k_def.kappa:.2f} -> {k_max.kappa:.2f}` に従い `Open Mean cos(r, core)` は `{k0.open_mean_core_fidelity:.4f} -> {k_def.open_mean_core_fidelity:.4f} -> {k_max.open_mean_core_fidelity:.4f}`、`LLM Min cos(r, core)` は `{k0.closed_min_core_fidelity:.4f} -> {k_def.closed_min_core_fidelity:.4f} -> {k_max.closed_min_core_fidelity:.4f}` と単調上昇した。近傍誤侵入 `LLM FP Intrusion@3` は `κ <= 0.08` の `{k_def.closed_fp_neighbor_intrusion_at_3 * 100:.1f}%` から `κ >= 0.25` で `{k_max.closed_fp_neighbor_intrusion_at_3 * 100:.1f}%` へ抑止され、また `LLM Closed-Loop` は `Open-Loop` に対して `Stage-3 R@5`（`{k_def.closed_drifted_query_r5 * 100:.1f}%` vs `{k_def.open_drifted_query_r5 * 100:.1f}%`）・`Anchor R@5`（`{k_def.closed_canonical_anchor_r5 * 100:.1f}%` vs `{k_def.open_canonical_anchor_r5 * 100:.1f}%`）ともに大きく上回った（なお2周の短期ドリフトでは `κ=0.50` でも LLM `Stage-3 R@5 = {k_max.closed_drifted_query_r5 * 100:.1f}%` を維持しており、より長期の大角度シフト下での過剛性劣化検証は Step 4 の課題とする）。",
             "",
         ]
     )

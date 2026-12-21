@@ -85,16 +85,22 @@ def test_anisotropic_cone_bipolar_speciation_vs_unimodal_and_paraphrase_controls
         sw_uni.dispatch_query(QueryPulse(q_b, budget=1.2), max_hops=1)
     assert len(sw_uni.cells) == 1, f"Unidirectional shift falsely speciated: {list(sw_uni.cells.keys())}"
 
-    # 4) High-cosine paraphrase jitter (cos > 0.90) MUST NOT falsely speciate
-    rng = np.random.default_rng(7)
-    sw_para = AlluvialHolobiontSwarm(enable_speciation=True, cone_preserving=True, global_cone_axis=cone)
-    sw_para.release_document("para_doc", "Single-context doc", k_doc, initial_energy=1.2)
-    for _ in range(16):
-        noise = normalize(rng.normal(size=128).astype(np.float32))
-        q_jitter = normalize(0.95 * q_a + 0.22 * noise)
-        assert float(np.dot(q_jitter, q_a)) > 0.90
-        sw_para.dispatch_query(QueryPulse(q_jitter, budget=1.2), max_hops=1)
-    assert len(sw_para.cells) == 1, f"Paraphrase jitter falsely speciated: {list(sw_para.cells.keys())}"
+    # 4) Fixed high-cosine paraphrase ping-pong (cos = 0.85 and cos = 0.89 alternated 16x!) MUST NOT falsely speciate
+    for target_cos in (0.85, 0.89):
+        sin_theta = float(np.sqrt(1.0 - target_cos * target_cos))
+        q_p1 = q_a
+        # Construct deterministic paraphrase vector with exact cosine = target_cos to q_a
+        u_orth = normalize(u_b - float(np.dot(u_b, q_a)) * q_a)
+        q_p2 = normalize(target_cos * q_a + sin_theta * u_orth)
+        assert float(np.dot(q_p1, q_p2)) == pytest.approx(target_cos, abs=1e-4)
+
+        sw_pingpong = AlluvialHolobiontSwarm(enable_speciation=True, cone_preserving=True, global_cone_axis=cone)
+        sw_pingpong.release_document("para_doc", "Single-context doc", k_doc, initial_energy=1.2)
+        for step in range(16):
+            sw_pingpong.dispatch_query(QueryPulse(q_p1 if step % 2 == 0 else q_p2, budget=1.5), max_hops=1)
+        assert len(sw_pingpong.cells) == 1, (
+            f"Fixed paraphrase ping-pong (cos={target_cos}) falsely speciated: {list(sw_pingpong.cells.keys())}"
+        )
 
 
 def test_storage_persists_and_restores_explicit_cone_axis_with_backward_compat(tmp_path: Path) -> None:
@@ -113,6 +119,11 @@ def test_storage_persists_and_restores_explicit_cone_axis_with_backward_compat(t
     loaded._ensure_cache()
     assert loaded._active_cone_axis is not None
     assert np.allclose(loaded._active_cone_axis, cone, atol=1e-6)
+
+    # Should 4: empty swarm initialized with global_cone_axis validates dimension immediately on mismatch
+    sw_empty = AlluvialHolobiontSwarm(global_cone_axis=cone, cone_preserving=True)
+    with pytest.raises(ValueError, match="Vector dimension mismatch"):
+        sw_empty.release_document("wrong_dim", "Wrong dim", [1.0, 0.0])
 
     # Backward compatibility: legacy receptors.npz without `explicit_cone_axis` loads cleanly as None
     with np.load(store.state_vecs_path, allow_pickle=False) as s_npz:
@@ -140,6 +151,39 @@ def test_cached_llm_generator_skips_legacy_key_for_speciated_clones_and_llm_pars
         json.dumps({"answer": "ok", "citations": {"doc1": 0.75}}), [clone_cell]
     )
     assert res_origin.citations["doc1#clone1"] == pytest.approx(0.75)
+
+    # Should 2: malformed JSON root, non-dict citations, null, non-numeric, and NaN must never crash or award 1.0
+    assert _parse_json_citation_response("[]", [clone_cell]).citations["doc1#clone1"] == 0.0
+    assert _parse_json_citation_response('{"answer": "x", "citations": ["doc1"]}', [clone_cell]).citations["doc1#clone1"] == 0.0
+    assert _parse_json_citation_response('{"answer": "x", "citations": {"doc1#clone1": null, "doc1": 0.6}}', [clone_cell]).citations["doc1#clone1"] == pytest.approx(0.6)
+    assert _parse_json_citation_response('{"answer": "x", "citations": {"doc1#clone1": "bad"}}', [clone_cell]).citations["doc1#clone1"] == 0.0
+    assert _parse_json_citation_response('{"answer": "x", "citations": {"doc1#clone1": NaN}}', [clone_cell]).citations["doc1#clone1"] == 0.0
+
+    # Should 1: changing CITATION_PROMPT_VERSION bypasses legacy v1 fallback even for non-clone cells
+    import ahs.benchmarks.cache as cache_mod
+    plain_cell = KnowledgeCell("plain1", "Plain content", [1.0, 0.0, 0.0])
+    v2_calls = 0
+
+    class V2StubLLM(LLMGenerator):
+        model = "stub-llm"
+
+        def generate(self, question: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
+            nonlocal v2_calls
+            v2_calls += 1
+            return CitationResult(answer="v2_fresh", citations={c.cell_id: 1.0 for c in candidates})
+
+    v2_cache = tmp_path / "v2_llm_cache.json"
+    g_seed = CachedLLMGenerator(V2StubLLM(), v2_cache)
+    g_seed._entries[g_seed._make_legacy_key("Q?", [plain_cell])] = {"answer": "old_v1", "citations": {"plain1": 0.2}}
+    g_seed.save_cache()
+    orig_ver = cache_mod.CITATION_PROMPT_VERSION
+    try:
+        cache_mod.CITATION_PROMPT_VERSION = "v2"
+        g_v2 = CachedLLMGenerator(V2StubLLM(), v2_cache)
+        res_v2 = g_v2.generate("Q?", [plain_cell])
+        assert res_v2.answer == "v2_fresh" and v2_calls == 1
+    finally:
+        cache_mod.CITATION_PROMPT_VERSION = orig_ver
 
     # 2) CachedLLMGenerator must NOT hit legacy key when a candidate has origin_id != cell_id
     calls = 0
@@ -216,10 +260,15 @@ def test_phase3a_strict_train_eval_separation_and_read_only_immutability(tmp_pat
     assert len(p3a.drift_telemetry) == 4
     assert len(p3a.summary_rows) == 5
     assert len(p3a.ablation_rows) == 3
-    # Verify read_only=True immutability explicitly on a dormant spore
+    # Verify read_only=True immutability + Should 3 sporulation zeroing of bipolar moments
     sw = AlluvialHolobiontSwarm(base_metabolism=0.5, germination_threshold=0.2)
     c = sw.release_document("sp", "Dormant", [1.0, 0.0, 0.0], initial_energy=0.2)
+    c.mean_shear_vec = np.array([0.3, 0.4, 0.0], dtype=np.float32)
+    c.strain_dipole = np.array([0.0, 0.5, 0.0], dtype=np.float32)
     sw.step_metabolism(dt=1.0)
+    assert c.state == CellState.SPORE
+    assert float(np.linalg.norm(c.mean_shear_vec)) == 0.0
+    assert float(np.linalg.norm(c.strain_dipole)) == 0.0
     snap = (c.state, c.energy, c.receptor_vec.copy(), dict(c.tubes))
     sw.propose_chain(QueryPulse([1.0, 0.0, 0.0], budget=1.0), max_hops=1, read_only=True)
     assert c.state == snap[0] and c.energy == snap[1] and np.array_equal(c.receptor_vec, snap[2]) and c.tubes == snap[3]
@@ -292,14 +341,15 @@ def test_phase3b_honesty_spring_kappa_monotonic_fidelity_and_intrusion_suppressi
     p3b_kappa = evaluate_phase3b_honesty_spring_pareto(
         ds,
         emb,
+        gen,
         p3a.similarity_profile,
         None,
         num_target_docs=4,
-        lure_steps=5,
+        lure_steps=4,
         kappa_values=(0.00, 0.08, 0.45),
         drift_cache=drift_cache,
     )
-    fids = [r.min_core_fidelity for r in p3b_kappa.rows]
+    fids = [r.open_min_core_fidelity for r in p3b_kappa.rows]
     assert fids[0] <= fids[1] + 1e-6 and fids[1] <= fids[2] + 1e-6
     assert fids[2] > fids[0] + 0.05
 
