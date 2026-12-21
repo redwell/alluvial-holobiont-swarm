@@ -16,9 +16,12 @@ from .models import KnowledgeCell
 
 _BRACKET_HEADER_RE = re.compile(r"^\[[^\]]*\]\s*")
 _PLACEHOLDER_RE = re.compile(
-    r"^(tbd|todo|wip|準備中|作成中|リンク切れ|see link|coming soon|n/a)[\s.!。！]*$",
+    r"(?:^(?:tbd|todo|wip|n/a)\b|"
+    r"\b(?:placeholder|under construction|coming soon|content pending|see (?:internal )?link)\b|"
+    r"準備中|作成中|リンク切れ)",
     re.IGNORECASE,
 )
+CITATION_PROMPT_VERSION = "v1"
 
 
 @dataclass
@@ -66,7 +69,7 @@ class ExtractiveCitationGenerator(LLMGenerator):
         for cell in candidates:
             body = _strip_heading_prefix(cell.content)
             # 1. Cuckoo free-rider filter: reject stub/placeholder bodies with flashy titles
-            if len(body) < self.min_body_chars or _PLACEHOLDER_RE.match(body):
+            if len(body) < self.min_body_chars or (len(body) < 120 and _PLACEHOLDER_RE.search(body)):
                 citations[cell.cell_id] = 0.0
                 continue
 
@@ -83,7 +86,7 @@ class ExtractiveCitationGenerator(LLMGenerator):
             novel_tokens = set(body_feats.keys()) - covered_features
             novelty_ratio = len(novel_tokens) / max(1, len(body_feats))
 
-            if (lexical_sim < self.min_relevance and len(adopted_snippets) > 0) or novelty_ratio < 0.15:
+            if lexical_sim < self.min_relevance or novelty_ratio < 0.15:
                 citations[cell.cell_id] = 0.0
                 continue
 
