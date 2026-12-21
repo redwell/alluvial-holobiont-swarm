@@ -827,12 +827,18 @@ class AlluvialHolobiontSwarm:
 
         # Sort awakened spores by resonance descending
         order = hit_indices[np.argsort(-resonances[hit_indices])]
+        active_by_origin: Dict[str, int] = {
+            oid: len(idxs) for oid, idxs in self._active_origin_to_indices.items()
+        }
         awakened: List[KnowledgeCell] = []
         for idx in order:
             sp = self._spore_cells[int(idx)]
             if visited_cells and sp.cell_id in visited_cells:
                 continue
             if visited_origins and sp.origin_id in visited_origins:
+                continue
+            oid = sp.origin_id or sp.cell_id
+            if active_by_origin.get(oid, 0) >= self.max_clones_per_doc:
                 continue
             # Adaptive immune memory: quarantine spores repeatedly rejected by credit assignment
             if sp.rejection_count >= 2:
@@ -845,6 +851,7 @@ class AlluvialHolobiontSwarm:
                 sp.energy = min(self.max_energy, max(0.6, leaked_budget))
                 sp.motility = 0.9
             awakened.append(sp)
+            active_by_origin[oid] = active_by_origin.get(oid, 0) + 1
             if len(awakened) >= limit:
                 break
 

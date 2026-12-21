@@ -143,6 +143,62 @@ def test_tla_counterexample_4_sleep_replay_never_counts_phantom_bypasses() -> No
     _assert_tla_safety_invariants(swarm)
 
 
+def test_tla_counterexample_5_canopy_germination_respects_active_clone_cap() -> None:
+    """Replays canopy-transmittance germination when an origin already has max_clones_per_doc active clones."""
+    swarm = AlluvialHolobiontSwarm(
+        max_clones_per_doc=2,
+        canopy_transmittance_margin=0.25,
+        spore_breakthrough_margin=0.05,
+        split_strain_threshold=0.05,
+        split_energy_threshold=1.10,
+        drift_lr=0.60,
+        honesty_spring=0.01,
+        base_metabolism=0.35,
+        congestion_rent=0.0,
+        enable_speciation=True,
+    )
+    swarm.release_document("o1", "Polysemous doc", [1.0, 0.0, 0.0], initial_energy=1.0)
+
+    # 1. Split o1 into o1 + o1#clone1 via opposing bipolar queries
+    for q in ([0.6, 0.8, 0.0], [0.6, -0.8, 0.0]) * 4:
+        tr = swarm.propose_chain(QueryPulse(q, budget=1.2), max_hops=1)
+        swarm.settle_feedback(tr, adoption_weights={tr.proposals[0].cell.cell_id: 1.0})
+        if "o1#clone1" in swarm.cells:
+            break
+    assert "o1#clone1" in swarm.cells
+
+    # 2. Starve o1#clone1 naturally to SPORE (rejection_count=0) while keeping o1 active
+    for _ in range(8):
+        tr = swarm.propose_chain(QueryPulse(swarm.cells["o1"].receptor_vec, budget=1.0), max_hops=1)
+        swarm.settle_feedback(tr, adoption_weights={"o1": 1.0})
+        swarm.step_metabolism(dt=1.0)
+        if swarm.cells["o1#clone1"].state == CellState.SPORE:
+            break
+    assert swarm.cells["o1#clone1"].state == CellState.SPORE
+    assert swarm.cells["o1#clone1"].rejection_count == 0
+
+    # 3. Drift o1 away from [1, 0, 0] and split again into o1 + o1#clone2 (2 == max_clones_per_doc active)
+    for _ in range(4):
+        tr = swarm.propose_chain(QueryPulse([0.0, -1.0, 0.0], budget=1.2), max_hops=1)
+        if tr.proposals:
+            swarm.settle_feedback(tr, adoption_weights={"o1": 1.0})
+    for q in ([0.0, -0.8, 0.6], [0.0, -0.8, -0.6]) * 6:
+        tr = swarm.propose_chain(QueryPulse(q, budget=1.2), max_hops=1)
+        if tr.proposals:
+            swarm.settle_feedback(tr, adoption_weights={"o1": 1.0})
+        if "o1#clone2" in swarm.cells:
+            break
+    assert "o1#clone2" in swarm.cells
+    _assert_tla_safety_invariants(swarm)
+
+    # 4. Query along [1, 0, 0] triggers canopy transmittance; o1#clone1 must NOT germinate and breach 3 > 2
+    ro_trace = swarm.propose_chain(QueryPulse([1.0, 0.0, 0.0], budget=1.2), max_hops=1, read_only=True)
+    live_trace = swarm.propose_chain(QueryPulse([1.0, 0.0, 0.0], budget=1.2), max_hops=1, read_only=False)
+    assert [p.cell.cell_id for p in ro_trace.proposals] == [p.cell.cell_id for p in live_trace.proposals]
+    assert swarm.cells["o1#clone1"].state == CellState.SPORE
+    _assert_tla_safety_invariants(swarm)
+
+
 def test_tla_invariants_hold_under_randomized_interleaved_fuzzing() -> None:
     """Fuzzes 300 randomized interleaved AHS operations asserting all TLA+ Safety & Action properties."""
     rng = np.random.default_rng(2026)

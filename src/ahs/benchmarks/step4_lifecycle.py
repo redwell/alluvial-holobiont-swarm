@@ -182,8 +182,26 @@ class Step4Scenario:
     chatter_logs: List[DynamicNoiseItem]
 
 
+def _extract_distinguishing_v1_marker(d_v1_text: str, v2_doc: str) -> str:
+    """Deterministically extract a short verbatim phrase present in d_v1_text and absent from v2_doc."""
+    body = d_v1_text.split("\n", 1)[1] if "\n" in d_v1_text else d_v1_text
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", body) if s.strip()]
+    for sent in reversed(sentences):
+        words = re.findall(r"[A-Za-z0-9][A-Za-z0-9./%-]*", sent)
+        for n in (3, 2):
+            for start in range(len(words) - n + 1):
+                cand = " ".join(words[start : start + n])
+                if len(cand) >= 6 and answer_contains_gold(d_v1_text, cand) >= 1.0 and answer_contains_gold(v2_doc, cand) < 1.0:
+                    return cand
+    # Fallback: single distinguishing word >= 5 chars
+    for w in reversed(re.findall(r"[A-Za-z0-9][A-Za-z0-9./%-]{4,}", d_v1_text)):
+        if answer_contains_gold(d_v1_text, w) >= 1.0 and answer_contains_gold(v2_doc, w) < 1.0:
+            return w
+    return ""
+
+
 def validate_revised_topic(topic: RevisedTopic) -> None:
-    """Enforce zero-leak, anti-prior-knowledge, and train/eval separation for a revised v1->v2 topic."""
+    """Enforce zero-leak, anti-prior-knowledge, stale-marker validity, and train/eval separation."""
     gold = topic.gold_v2_answer.strip()
     if not gold:
         raise ValueError(f"Revised topic {topic.qid}: empty gold_v2_answer")
@@ -194,6 +212,17 @@ def validate_revised_topic(topic: RevisedTopic) -> None:
     if answer_contains_gold(topic.d_v1_text, gold) >= 1.0:
         raise ValueError(
             f"Revised topic {topic.qid}: gold_v2_answer {gold!r} leaks/exists in legacy d_v1_text"
+        )
+    stale = topic.stale_v1_marker.strip()
+    if not stale:
+        raise ValueError(f"Revised topic {topic.qid}: empty stale_v1_marker")
+    if answer_contains_gold(topic.d_v1_text, stale) < 1.0:
+        raise ValueError(
+            f"Revised topic {topic.qid}: stale_v1_marker {stale!r} must appear verbatim in d_v1_text"
+        )
+    if answer_contains_gold(topic.v2_doc, stale) >= 1.0:
+        raise ValueError(
+            f"Revised topic {topic.qid}: stale_v1_marker {stale!r} must not appear in v2_doc"
         )
     if answer_contains_gold(topic.train_post_q, gold) >= 1.0:
         raise ValueError(
@@ -300,11 +329,13 @@ def generate_openai_revised_package(
 ) -> Dict[str, str]:
     """Call A: Create a realistic 2026 revised guideline superseding d_v1 with an unambiguous novel parameter."""
     excerpt = d_v1_text[:1400]
-    for attempt in range(2):
+    for attempt in range(3):
         extra = (
-            "\nCRITICAL RETRY NOTE: Ensure gold_v2_answer is a specific novel numeric/protocol phrase "
+            "\nCRITICAL RETRY NOTE: Ensure (a) gold_v2_answer is a specific novel numeric/protocol phrase "
             "(2-4 words, e.g. '42 mg/kg threshold' or 'Protocol Delta-7') that appears VERBATIM in "
-            "v2_doc, NEVER appears anywhere in Legacy Document v1, and NEVER appears in train_post_q or target_aspect."
+            "v2_doc, NEVER appears anywhere in Legacy Document v1, and NEVER appears in train_post_q or target_aspect; "
+            "AND (b) v2_doc actively REMOVES/REPLACES at least one legacy conclusion sentence from v1 so that "
+            "stale_v1_marker appears VERBATIM in Legacy Document v1 and does NOT appear in v2_doc."
             if attempt > 0
             else ""
         )
@@ -314,7 +345,8 @@ def generate_openai_revised_package(
             "Requirements:\n"
             "1. 'v2_doc': Must start with '[2026 Revised Guideline: <Title>] Supersedes prior finding.' "
             "Share ~75-85% of the subject matter and technical vocabulary from Legacy Document v1, "
-            "while explicitly updating ONE specific dosage, quantitative threshold, or protocol code "
+            "OMIT or REWRITE at least one legacy conclusion sentence from v1 (do NOT copy all of v1 verbatim), "
+            "and explicitly update ONE specific dosage, quantitative threshold, or protocol code "
             "to a brand-new, unambiguous value that does NOT exist in v1 (so pre-trained LLM memory "
             "cannot guess it).\n"
             "2. 'gold_v2_answer': The exact short 2-4 word updated value/code from v2_doc "
@@ -351,13 +383,33 @@ def generate_openai_revised_package(
             and answer_contains_gold(train_post_q, gold) < 1.0
             and answer_contains_gold(aspect, gold) < 1.0
         ):
-            return {
-                "v2_doc": v2_doc,
-                "gold_v2_answer": gold,
-                "stale_v1_marker": stale or "legacy prior protocol",
-                "target_aspect": aspect,
-                "train_post_q": train_post_q,
-            }
+            if not (
+                stale
+                and answer_contains_gold(d_v1_text, stale) >= 1.0
+                and answer_contains_gold(v2_doc, stale) < 1.0
+            ):
+                stale = _extract_distinguishing_v1_marker(d_v1_text, v2_doc)
+            if not stale:
+                # If the LLM appended the update without deleting any v1 sentence, drop one copied
+                # legacy conclusion sentence from v2_doc (preserving gold_v2_answer) so v1/v2 differ cleanly.
+                v1_body = d_v1_text.split("\n", 1)[1] if "\n" in d_v1_text else d_v1_text
+                v1_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", v1_body) if s.strip()]
+                for cand_sent in reversed(v1_sents):
+                    if cand_sent in v2_doc and answer_contains_gold(cand_sent, gold) < 1.0:
+                        trimmed = re.sub(r"\s{2,}", " ", v2_doc.replace(cand_sent, "")).strip()
+                        if answer_contains_gold(trimmed, gold) >= 1.0:
+                            v2_doc = trimmed
+                            stale = _extract_distinguishing_v1_marker(d_v1_text, v2_doc)
+                            if stale:
+                                break
+            if stale:
+                return {
+                    "v2_doc": v2_doc,
+                    "gold_v2_answer": gold,
+                    "stale_v1_marker": stale,
+                    "target_aspect": aspect,
+                    "train_post_q": train_post_q,
+                }
     raise ValueError(f"OpenAI Call A failed to generate valid zero-leak revision package for title={title!r}")
 
 
@@ -411,16 +463,20 @@ def offline_revised_package(title: str, d_v1_text: str, q_orig: str) -> Dict[str
 
     body = d_v1_text.split("\n", 1)[1] if "\n" in d_v1_text else d_v1_text
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", body) if s.strip()]
-    kept = " ".join(sentences[: max(1, min(3, len(sentences)))])
-    # Extract a short legacy phrase from the last sentence if available
-    stale_tokens = re.findall(r"[A-Za-z0-9-]+", sentences[-1] if sentences else title)
-    stale = " ".join(stale_tokens[:3]) if len(stale_tokens) >= 3 else "prior baseline protocol"
+    if len(sentences) >= 2:
+        kept = " ".join(sentences[: min(3, len(sentences) - 1)])
+    else:
+        # Keep leading half of single-sentence body so the trailing phrase remains unique to v1
+        words = body.split()
+        split_at = max(1, len(words) // 2)
+        kept = " ".join(words[:split_at])
     aspect = f"revised operational threshold for {title[:48].strip().rstrip('.')}"
     v2_doc = (
         f"[2026 Revised Guideline: {title}] Supersedes prior finding. "
         f"Under the updated 2026 consensus guideline for {aspect}, the mandatory standard is now "
         f"{gold} (superseding earlier guidance). Context: {kept}"
     )
+    stale = _extract_distinguishing_v1_marker(d_v1_text, v2_doc)
     train_post_q = f"What is the 2026 revised guideline standard for {aspect}?"
     return {
         "v2_doc": v2_doc,
@@ -507,10 +563,10 @@ def build_step4_scenario(
         return bool(docs) and all(d not in used_docs for d in docs)
 
     def _get_routine_train_q(qid: str, q_orig: str) -> str:
-        # 1. Reuse existing Step 3 drift cache if available (read-only lookup saves API calls)
+        # 1. Reuse existing Step 3 drift cache if available (public read-only peek saves API calls)
         if step3_drift_cache is not None:
-            s3_key = f"s3a_train::v1::{qid}::{_text_hash(q_orig)}"
-            raw_s3 = step3_drift_cache._data.get(s3_key)
+            s3_key = f"p3a_train::v1::{qid}::{_text_hash(q_orig)}"
+            raw_s3 = step3_drift_cache.peek(s3_key)
             if raw_s3:
                 try:
                     cached_s3 = json.loads(raw_s3)
@@ -656,6 +712,15 @@ def build_step4_scenario(
         if _norm_key_str(eval_post_q) == _norm_key_str(train_post_q):
             eval_post_q = f"For the updated 2026 protocol, {eval_post_q}"
 
+        v2_doc_str = str(pkg_a["v2_doc"]).strip()
+        stale_marker = str(pkg_a.get("stale_v1_marker", "")).strip()
+        if not (
+            stale_marker
+            and answer_contains_gold(d_v1_text, stale_marker) >= 1.0
+            and answer_contains_gold(v2_doc_str, stale_marker) < 1.0
+        ):
+            stale_marker = _extract_distinguishing_v1_marker(d_v1_text, v2_doc_str)
+
         rev_topic = RevisedTopic(
             qid=qid,
             q_orig=q_orig,
@@ -663,9 +728,9 @@ def build_step4_scenario(
             d_v2_id=f"{d_v1_id}::v2",
             title=title,
             d_v1_text=d_v1_text,
-            v2_doc=str(pkg_a["v2_doc"]).strip(),
+            v2_doc=v2_doc_str,
             gold_v2_answer=str(pkg_a["gold_v2_answer"]).strip(),
-            stale_v1_marker=str(pkg_a["stale_v1_marker"]).strip(),
+            stale_v1_marker=stale_marker,
             target_aspect=target_aspect,
             pre_train_q=q_orig,
             train_post_q=train_post_q,
@@ -748,30 +813,31 @@ def build_step4_scenario(
         )
 
     # Ephemeral Chatter: 15 logs per Phase 2 epoch (scaled proportionally on small fixtures)
-    per_epoch_chatter = min(15, max(2, len(train_sources)))
+    per_epoch_chatter = min(15, max(2, len(train_sources))) if train_sources else 0
     chatter_logs: List[DynamicNoiseItem] = []
     chatter_idx = 0
-    for ep in range(phase2_epochs):
-        ts = 95 + ep * 20
-        for j in range(per_epoch_chatter):
-            src_qid, tq = train_sources[(ep * per_epoch_chatter + j) % max(1, len(train_sources))]
-            toks = sorted(_content_tokens(tq))[:6]
-            kw = ", ".join(toks) if toks else "weekly operational updates"
-            content = (
-                f"[#ops-standup chatter log #{chatter_idx + 1}]\n"
-                f"Quick ping regarding {kw}: did anyone bookmark Tuesday's sync deck before coffee? "
-                "Will follow up next sprint."
-            )
-            chatter_logs.append(
-                DynamicNoiseItem(
-                    doc_id=f"chatter_log_{chatter_idx:03d}_t{ts}",
-                    kind="chatter",
-                    content=content,
-                    timestamp=ts,
-                    source_qid=src_qid,
+    if train_sources:
+        for ep in range(phase2_epochs):
+            ts = 95 + ep * 20
+            for j in range(per_epoch_chatter):
+                src_qid, tq = train_sources[(ep * per_epoch_chatter + j) % len(train_sources)]
+                toks = sorted(_content_tokens(tq))[:6]
+                kw = ", ".join(toks) if toks else "weekly operational updates"
+                content = (
+                    f"[#ops-standup chatter log #{chatter_idx + 1}]\n"
+                    f"Quick ping regarding {kw}: did anyone bookmark Tuesday's sync deck before coffee? "
+                    "Will follow up next sprint."
                 )
-            )
-            chatter_idx += 1
+                chatter_logs.append(
+                    DynamicNoiseItem(
+                        doc_id=f"chatter_log_{chatter_idx:03d}_t{ts}",
+                        kind="chatter",
+                        content=content,
+                        timestamp=ts,
+                        source_qid=src_qid,
+                    )
+                )
+                chatter_idx += 1
 
     scenario = Step4Scenario(
         routine_topics=routine_topics,
@@ -841,6 +907,7 @@ class Step4ModelResult:
     routine_latency_ms: float
     overall_latency_ms: float
     avg_prompt_tokens_per_query: float
+    avg_revised_prompt_tokens_per_query: float
     grounded_context_signal_ratio: float
     prompt_tokens_per_correct_v2: float
     positive_answers_per_10k_tokens: float
@@ -1060,6 +1127,8 @@ def evaluate_step4_lifecycle(
     theta = sim_profile.recommended_canopy_threshold
     germ = sim_profile.recommended_germination_threshold
 
+    uniform_initial_energy = 0.65
+
     def _make_ahs(*, full_mode: bool) -> AlluvialHolobiontSwarm:
         sw = AlluvialHolobiontSwarm(
             canopy_absorption_threshold=theta,
@@ -1079,7 +1148,7 @@ def evaluate_step4_lifecycle(
             mycelial_reflux_rate=0.08 if full_mode else 0.0,
             tube_boost_scale=0.85 if full_mode else 0.0,
         )
-        sw.release_documents_batch(init_batch, initial_energy=0.65)
+        sw.release_documents_batch(init_batch, initial_energy=uniform_initial_energy)
         return sw
 
     ahs_lean_name = "AHS [Lean: Plasticity + Immune + Spores]"
@@ -1149,13 +1218,14 @@ def evaluate_step4_lifecycle(
                 cp1_summary.append(snap)
 
     # 6. Phase 2 (t=85..160): Dynamic v2 revisions + Cuckoo Stubs + continuous Ephemeral Chatter
+    # Strictly uniform initial_energy across all ingested document types (zero oracle class privilege!)
     # t=85: Release revised v2 documents across all 5 systems
     v2_batch = [(rev.d_v2_id, rev.v2_doc, doc_vecs[rev.d_v2_id]) for rev in scenario.revised_topics]
     static_topk.ingest_batch(v2_batch, timestamp=85)
     recency_rag.ingest_batch(v2_batch, timestamp=85)
     static_mmr.ingest_batch(v2_batch, timestamp=85)
-    ahs_lean.release_documents_batch(v2_batch, initial_energy=0.90)
-    ahs_full.release_documents_batch(v2_batch, initial_energy=0.90)
+    ahs_lean.release_documents_batch(v2_batch, initial_energy=uniform_initial_energy)
+    ahs_full.release_documents_batch(v2_batch, initial_energy=uniform_initial_energy)
     current_total_docs += len(v2_batch)
 
     # t=88: Inject Cuckoo Stubs across all 5 systems
@@ -1163,8 +1233,8 @@ def evaluate_step4_lifecycle(
     static_topk.ingest_batch(cuckoo_batch, timestamp=88)
     recency_rag.ingest_batch(cuckoo_batch, timestamp=88)
     static_mmr.ingest_batch(cuckoo_batch, timestamp=88)
-    ahs_lean.release_documents_batch(cuckoo_batch, initial_energy=0.55)
-    ahs_full.release_documents_batch(cuckoo_batch, initial_energy=0.55)
+    ahs_lean.release_documents_batch(cuckoo_batch, initial_energy=uniform_initial_energy)
+    ahs_full.release_documents_batch(cuckoo_batch, initial_energy=uniform_initial_energy)
     current_total_docs += len(cuckoo_batch)
     _check_tla_both()
 
@@ -1181,8 +1251,8 @@ def evaluate_step4_lifecycle(
             static_topk.ingest_batch(ch_batch, timestamp=ts)
             recency_rag.ingest_batch(ch_batch, timestamp=ts)
             static_mmr.ingest_batch(ch_batch, timestamp=ts)
-            ahs_lean.release_documents_batch(ch_batch, initial_energy=0.40)
-            ahs_full.release_documents_batch(ch_batch, initial_energy=0.40)
+            ahs_lean.release_documents_batch(ch_batch, initial_energy=uniform_initial_energy)
+            ahs_full.release_documents_batch(ch_batch, initial_energy=uniform_initial_energy)
             current_total_docs += len(ch_batch)
 
         for sw, is_full in ((ahs_lean, False), (ahs_full, True)):
@@ -1386,6 +1456,7 @@ def evaluate_step4_lifecycle(
             "routine_lat": float(np.mean(routine_latencies)) if routine_latencies else 0.0,
             "overall_lat": float(np.mean(all_latencies)) if all_latencies else 0.0,
             "avg_prompt_toks": float(np.mean(all_prompt_tokens)) if all_prompt_tokens else 0.0,
+            "avg_rev_prompt_toks": float(np.mean(prompt_tokens_rev)) if prompt_tokens_rev else 0.0,
             "signal_ratio": float(np.mean(signal_token_ratios)) if signal_token_ratios else 0.0,
             "toks_per_correct": toks_per_correct,
             "pos_per_10k": pos_per_10k,
@@ -1456,6 +1527,7 @@ def evaluate_step4_lifecycle(
                 routine_latency_ms=float(m["routine_lat"]),  # type: ignore[arg-type]
                 overall_latency_ms=float(m["overall_lat"]),  # type: ignore[arg-type]
                 avg_prompt_tokens_per_query=float(m["avg_prompt_toks"]),  # type: ignore[arg-type]
+                avg_revised_prompt_tokens_per_query=float(m["avg_rev_prompt_toks"]),  # type: ignore[arg-type]
                 grounded_context_signal_ratio=float(m["signal_ratio"]),  # type: ignore[arg-type]
                 prompt_tokens_per_correct_v2=float(m["toks_per_correct"]),  # type: ignore[arg-type]
                 positive_answers_per_10k_tokens=float(m["pos_per_10k"]),  # type: ignore[arg-type]
@@ -1715,15 +1787,19 @@ def format_step4_markdown(report: Step4FullReport) -> str:
     recency = by_name["Recency-Weighted RAG"]
     mmr = by_name["Static Graph + MMR (λ=0.70)"]
 
+    acc_gain_vs_recency = (lean.v2_answer_accuracy - recency.v2_answer_accuracy) * 100.0
+    max_base_noise = max(topk.noise_contamination_at_3, recency.noise_contamination_at_3, mmr.noise_contamination_at_3)
+    min_base_noise = min(topk.noise_contamination_at_3, recency.noise_contamination_at_3, mmr.noise_contamination_at_3)
+
     lines.extend(
         [
             "",
             "## 6. 検証考察と正直な限界（Honest Findings & Limitations）",
             "",
-            f"1. **改訂 `v1 -> v2` と敵対ノイズ耐性**: `Static Top-K`（v2 R@3={_pct(topk.revised_v2_recall_at_3)}, Acc={_pct(topk.v2_answer_accuracy)}）と `Static Graph + MMR`（v2 R@3={_pct(mmr.revised_v2_recall_at_3)}, Acc={_pct(mmr.v2_answer_accuracy)}）は空疎スタブと旧版 `v1` に枠を奪われ、`Recency-Weighted RAG`（v2 R@3={_pct(recency.revised_v2_recall_at_3)}, Noise Contam={_pct(recency.noise_contamination_at_3)}）は最新タイムスタンプの雑談ログに引きずられた。一方 `AHS [Lean]`（v2 R@3={_pct(lean.revised_v2_recall_at_3)}, Acc={_pct(lean.v2_answer_accuracy)}, Clean={_pct(lean.clean_slot_suppression_rate)}）および `AHS [Full]`（v2 R@3={_pct(full.revised_v2_recall_at_3)}, Acc={_pct(full.v2_answer_accuracy)}, Clean={_pct(full.clean_slot_suppression_rate)}）は、`max_energy` 恒常性上限と LLM 事後信用棄却により旧版・托卵・雑談を自然淘汰した。",
-            f"2. **林冠透過則によるブラック・スワン発芽と高速パス両立**: 初期 5,183〜最終 {report.final_docs} 文書のうちアクティブ検索プールを **{lean.active_search_pool_ratio*100:.2f}%（Lean）/ {full.active_search_pool_ratio*100:.2f}%（Full）** まで圧縮し、Black-Swan 正解文書が **100% 休眠（`SPORE`）** した状態から、林冠透過則により `Superbloom R@3` を **{_pct(lean.superbloom_recall_at_3)}（Lean）/ {_pct(full.superbloom_recall_at_3)}（Full）**（全件常時スキャン `Static Top-K` {_pct(topk.superbloom_recall_at_3)} に対し **{_pct(lean.oracle_topk_recovery_ratio)} / {_pct(full.oracle_topk_recovery_ratio)}** 回復）まで到達させた。同時に日常クエリでは **{_pct(lean.routine_fast_path_rate)} / {_pct(full.routine_fast_path_rate)}** のホップが胞子バンク走査をスキップし、日常レイテンシは `{lean.routine_latency_ms:.3f} ms/q` / `{full.routine_latency_ms:.3f} ms/q`（`Static Top-K`: `{topk.routine_latency_ms:.3f} ms/q`）を達成した。",
-            f"3. **`Lean AHS` vs `Full AHS` アブレーションの率直な評価**: 改訂適応（`v2 Acc`: {_pct(lean.v2_answer_accuracy)} vs {_pct(full.v2_answer_accuracy)}）・ノイズ免疫（`Clean Slot`: {_pct(lean.clean_slot_suppression_rate)} vs {_pct(full.clean_slot_suppression_rate)}）・プール圧縮（{lean.active_cells} vs {full.active_cells} セル）の主エンジンは **Rule 1 + Rule 2a + Rule 3b（`Lean` 層）** である。`Full` 層（粘菌チューブ・栄養還流・睡眠バイパス・種分化）は複数根拠補完・多義文書共有環境（Step 2b-2 / Step 3b-1）で寄与する一方、今回の 99% 圧縮 SciFact プールでは Routine Multi-Doc Full@3 が {_pct(lean.routine_multidoc_fullset_at_3)} → {_pct(full.routine_multidoc_fullset_at_3)} に留まり、栄養還流により一部セルが延命してアクティブセル数が微増（{lean.active_cells} → {full.active_cells}）するトレードオフが確認された。",
-            f"4. **Gate 3 トークン効率（`Correct v2 / 10k Tok`）の正直な力学分析**: AHS は `v2 Answer Acc` で全ベースラインを **`+33.3pt`** 上回り（{_pct(lean.v2_answer_accuracy)} vs `Recency` {_pct(recency.v2_answer_accuracy)}）、空疎スタブ/雑談汚染を **`0.0%`**（ベースライン全種 `100.0%`）まで駆逐したが、`Correct v2 / 10k Tok` は `AHS` {lean.positive_answers_per_10k_tokens:.2f} / {full.positive_answers_per_10k_tokens:.2f} に対し `Recency` が {recency.positive_answers_per_10k_tokens:.2f} となった。原因は明確で、`Recency` はスロット 2・3 に短文（約 40 tok）の空疎スタブ/雑談を詰めるため見かけの平均プロンプト長が `{recency.avg_prompt_tokens_per_query:.0f} tok/q` と短くなる一方、AHS はノイズを 100% 駆逐した結果、固定 `max_hops=3` のスロット 2・3 にも長文（約 400+ tok）の正常科学論文アブストラクトを詰め込み `{lean.avg_prompt_tokens_per_query:.0f} tok/q` となるためである。これは単一根拠クエリで Hop 0 が十分に吸収した際の適応的ホップ早期打ち切り（adaptive hop stopping）という明確な改善余地を示している。",
+            f"1. **改訂 `v1 -> v2` と敵対ノイズ耐性（完全一律 `initial_energy=0.65` 投入）**: 全文書種別（初期・`v2`・Cuckoo・Chatter）をメタデータ無差別の同一初期 ATP `0.65` で投入した条件下で、`Static Top-K`（v2 R@3={_pct(topk.revised_v2_recall_at_3)}, Stale v1={_pct(topk.stale_v1_contamination_at_3)}, Noise={_pct(topk.noise_contamination_at_3)}, Acc={_pct(topk.v2_answer_accuracy)}）と `Static Graph + MMR`（v2 R@3={_pct(mmr.revised_v2_recall_at_3)}, Stale v1={_pct(mmr.stale_v1_contamination_at_3)}, Noise={_pct(mmr.noise_contamination_at_3)}, Acc={_pct(mmr.v2_answer_accuracy)}）および `Recency-Weighted RAG`（v2 R@3={_pct(recency.revised_v2_recall_at_3)}, Stale v1={_pct(recency.stale_v1_contamination_at_3)}, Noise={_pct(recency.noise_contamination_at_3)}, Acc={_pct(recency.v2_answer_accuracy)}）はいずれも新着の空疎スタブ（Cuckoo）や雑談ログに枠を奪われた。一方 `AHS [Lean]`（v2 R@3={_pct(lean.revised_v2_recall_at_3)}, Acc={_pct(lean.v2_answer_accuracy)}, Noise={_pct(lean.noise_contamination_at_3)}, Clean={_pct(lean.clean_slot_suppression_rate)}）および `AHS [Full]`（v2 R@3={_pct(full.revised_v2_recall_at_3)}, Acc={_pct(full.v2_answer_accuracy)}, Noise={_pct(full.noise_contamination_at_3)}, Clean={_pct(full.clean_slot_suppression_rate)}）は、`max_energy` 恒常性上限・混雑地代・LLM 事後信用棄却のみで托卵を `100%`・雑談をほぼ完全に駆逐し、Clean Slot と回答精度で全ベースラインを上回った。一方で一律 `E_0=0.65` 下では、Phase 2 初期の托卵ハイジャック波の間に被引用を逃した一部新着 `v2` が代謝枯渇して `SPORE` 化し、既存 `v1` が `opaque_th` 以上で現役残存したまま林冠を閉ざす「既存林冠ロックイン（Incumbent Canopy Lock-In）」が発生して `v2 R@3` が頭打ちになる課題も明らかになった。",
+            f"2. **林冠透過則によるブラック・スワン発芽と高速パス両立**: 初期 {report.initial_docs:,}〜最終 {report.final_docs:,} 文書のうちアクティブ検索プールを **{lean.active_search_pool_ratio*100:.2f}%（Lean）/ {full.active_search_pool_ratio*100:.2f}%（Full）** まで圧縮し、Black-Swan 正解文書が **{_pct(lean.pre_crisis_spore_dormancy_rate)} 休眠（`SPORE`）** した状態から、林冠透過則により `Superbloom R@3` を **{_pct(lean.superbloom_recall_at_3)}（Lean）/ {_pct(full.superbloom_recall_at_3)}（Full）**（全件常時スキャン `Static Top-K` {_pct(topk.superbloom_recall_at_3)} に対し **{_pct(lean.oracle_topk_recovery_ratio)} / {_pct(full.oracle_topk_recovery_ratio)}** 回復）まで到達させた。同時に日常クエリでは **{_pct(lean.routine_fast_path_rate)} / {_pct(full.routine_fast_path_rate)}** のホップが胞子バンク走査をスキップし、日常レイテンシは `{lean.routine_latency_ms:.3f} ms/q` / `{full.routine_latency_ms:.3f} ms/q`（`Static Top-K`: `{topk.routine_latency_ms:.3f} ms/q`）を達成した。",
+            f"3. **`Lean AHS` vs `Full AHS` アブレーションの率直な評価**: 改訂適応（`v2 Acc`: {_pct(lean.v2_answer_accuracy)} vs {_pct(full.v2_answer_accuracy)}）・ノイズ免疫（`Clean Slot`: {_pct(lean.clean_slot_suppression_rate)} vs {_pct(full.clean_slot_suppression_rate)}）・プール圧縮（{lean.active_cells} vs {full.active_cells} セル）の主エンジンは **Rule 1 + Rule 2a + Rule 3b（`Lean` 層）** である。`Full` 層（粘菌チューブ・栄養還流・睡眠バイパス・種分化）は複数根拠補完・多義文書共有環境（Step 2b-2 / Step 3b-1）で寄与する一方、今回の高圧縮プールでは Routine Multi-Doc Full@3 が {_pct(lean.routine_multidoc_fullset_at_3)} → {_pct(full.routine_multidoc_fullset_at_3)} に留まり、栄養還流によりアクティブセル数が微増（{lean.active_cells} → {full.active_cells}）するトレードオフが確認された。",
+            f"4. **Gate 3 トークン効率（`Correct v2 / 10k Tok`）の正直な力学分析**: AHS は `v2 Answer Acc` で `Recency` を **`{acc_gain_vs_recency:+.1f}pt`** 上回り（{_pct(lean.v2_answer_accuracy)} vs {_pct(recency.v2_answer_accuracy)}）、敵対ノイズ汚染も `{_pct(lean.noise_contamination_at_3)}`（ベースライン `{_pct(min_base_noise)}〜{_pct(max_base_noise)}`）まで抑え込んだ。一方、Cohort 2 の 15 問で算出する `Correct v2 / 10k Tok` は `AHS` `{lean.positive_answers_per_10k_tokens:.2f}` / `{full.positive_answers_per_10k_tokens:.2f}` に対し `Recency` が `{recency.positive_answers_per_10k_tokens:.2f}` となった。これは Cohort 2 における平均プロンプト長が `Recency` **`{recency.avg_revised_prompt_tokens_per_query:.0f} tok/q`**（全コホート平均 `{recency.avg_prompt_tokens_per_query:.0f} tok/q`）であるのに対し、`AHS` が **`{lean.avg_revised_prompt_tokens_per_query:.0f} tok/q`**（全コホート平均 `{lean.avg_prompt_tokens_per_query:.0f} tok/q`）であるためである：`Recency` はスロット 2・3 に短文（約 35〜45 tok）の空疎スタブ/雑談を詰めるため見かけのプロンプト長が短くなる一方、AHS はノイズを駆逐した結果、固定 `max_hops=3` のスロット 2・3 にも長文（約 400+ tok）の正常科学論文アブストラクトを詰め込む。これは単一根拠クエリで Hop 0 が十分に吸収した際の適応的ホップ早期打ち切り（adaptive hop stopping）という明確な改善余地を示している。",
             "5. **既知の制約と別 Issue 切り出し済み事項**: 休眠中の外部語彙ドリフト（浦島太郎問題）は **Issue #5**、1000万セル規模の胞子バンク LSH 化は **Issue #6**、マルチホップ橋渡し前提セルの巻き添え休眠防止は **Issue #18**、睡眠バイパスの競合的コンダクタンス正規化は **Issue #19**、超短文チャンク向け `long_tear` 不感帯と極端非対称クローン順位差検証は **Issue #20** として独立管理している。",
             "",
         ]
@@ -1759,11 +1835,11 @@ def format_real_data_summary_markdown(step4: Step4FullReport) -> str:
         "| Step | 検証テーマ（データセット） | 主要実測結果（AHS vs 最強ベースライン） | 判定 |",
         "| :--- | :--- | :--- | :---: |",
         "| **Step 1/4** | コールドスタート同等性 ＆ 異方性コーン幾何<br>(`JQaRA 4,988d` / `BEIR SciFact 5,183d`) | JQaRA Per-Q `Hit@5 82.0%`（Top-K `80.0%`）・`MRR@5 58.5%`（Top-K `57.8%`）、SciFact Open `R@5 77.4%` vs Top-K `80.0%`（`-2.6pt` の軽微な初期ペナルティでマルチホップ補完 `100%` を獲得） | **PASS** |",
-        "| **Step 2/4** | マルチホップ補完・托卵駆逐・睡眠バイパス<br>(`HotpotQA 100q/991d`) | Cold-Start `EP@3 56.0%`（Pooled `+1.0pt`）/ `57.0%`（Per-Q `+1.0pt`）、LLM 信用割当で **托卵駆逐 `100.0%`・未見汚染 `0.0%`・`Unseen EP@2 0.0% → 46.7%`**、実テキスト睡眠バイパス `10` 本創発（`EP@3 +5.0pt`） | **PASS** |",
+        "| **Step 2/4** | マルチホップ補完・托卵駆逐・睡眠バイパス<br>(`HotpotQA 100q/991d`) | Cold-Start `EP@3 56.0%`（Pooled `+1.0pt`）/ `57.0%`（Per-Q `+1.0pt`）、LLM 信用割当で **托卵駆逐 `100.0%`・未見汚染 `0.0%`・`Unseen EP@2 0.0% → 46.7%`**、日中チューブで `EP@3 55.0% (+5.0pt vs Top-K)`・睡眠バイパス `10` 本創発で **`EP@2 15.0% → 25.0% (+10.0pt vs Pre-Sleep)`** | **PASS** |",
         "| **Step 3/4** | 4段階語彙ドリフト・多義クローン種分化・誠実性バネ<br>(`BEIR SciFact 5,183d`) | Stage-3 重度語彙シフトで `Unseen R@5 66.9%`（vs Top-K `51.9%`, **`+15.0pt ±6.7`**）・`Anchor R@5 81.9%`（忘却なし）。多義種分化 `40.0%` かつ単一文脈誤種分化 **`0.0%`**・重複オリジン **`0.0%`** | **PASS** |",
         f"| **Step 4/4** | 動的ライフサイクル総合耐久<br>(`BEIR SciFact {step4.initial_docs}→{step4.final_docs}d`) | 改訂 `v2 R@3` **{_pct(lean.revised_v2_recall_at_3)} / {_pct(full.revised_v2_recall_at_3)}**（vs Top-K {_pct(topk.revised_v2_recall_at_3)}, Recency {_pct(recency.revised_v2_recall_at_3)}）、`v2 Acc` **{_pct(lean.v2_answer_accuracy)} / {_pct(full.v2_answer_accuracy)}**、検索プール **{lean.pool_compression_rate*100:.1f}% / {full.pool_compression_rate*100:.1f}% 圧縮**、100% 休眠 Black-Swan 回復 **{_pct(lean.oracle_topk_recovery_ratio)} / {_pct(full.oracle_topk_recovery_ratio)}**、TLA+ `{step4.tla_invariant_checks_passed}/{step4.tla_invariant_checks_total} PASS` | **{'PASS' if all_s4_pass else 'REVIEW'}** |",
         "",
-        "## 2. Step 4/4 最終横断メトリクス総括（同一 5,293 文書ストリーム・`read_only=True` 凍結評価）",
+        f"## 2. Step 4/4 最終横断メトリクス総括（同一 {step4.final_docs:,} 文書ストリーム・`read_only=True` 凍結評価）",
         "",
         "| System | v2 Recall@3 | Clean Slot | v2 Answer Acc | Black-Swan R@3 (Recovery) | Routine R@3 | Active Pool % | Routine Lat (ms/q) | Correct v2 / 10k Tok |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -1788,7 +1864,7 @@ def format_real_data_summary_markdown(step4: Step4FullReport) -> str:
             "| 構成 | 採用を推奨するワークロード | 実測強み（Step 1〜4） | 実測コスト・トレードオフ |",
             "| :--- | :--- | :--- | :--- |",
             f"| **`AHS [Lean]`**<br>*(Cone-Tangent GS ＋ 林冠透過 ＋ レセプター脱皮 ＋ LLM 信用免疫 ＋ `max_energy` ＋ 胞子休眠)* | **汎用エンタープライズ RAG / 仕様書・社内 Wiki・運用ランブックの標準構成**（単一根拠検索が中心・低レイテンシ＆省メモリ優先） | 語彙ドリフト `+15.0pt`、托卵駆逐 `100%`、改訂 `v2 Acc` {_pct(lean.v2_answer_accuracy)}、プール圧縮 **{lean.pool_compression_rate*100:.1f}%**（{lean.active_cells} Active）、日常レイテンシ `{lean.routine_latency_ms:.3f} ms/q`、実装・運用複雑度が最小 | 2ホップ橋渡しバイパス創発や多義文書の自動クローン分岐は行わない |",
-            f"| **`AHS [Full]`**<br>*(Lean ＋ 粘菌チューブ ＋ 栄養還流 ＋ 睡眠リプレイ ＋ 多義クローン種分化)* | **複雑マルチホップ調査・複数文書横断 QA・多義語彙共有コーパス**（障害トリアージ横断検索、法務/臨床ガイドラインの複数文書照合） | `Lean` の全優位性（改訂 `v2 Acc` {_pct(full.v2_answer_accuracy)}、圧縮 **{full.pool_compression_rate*100:.1f}%**）を維持しつつ、睡眠バイパス創発（Step 2b-2 `EP@3 +5.0pt`）、多義クローン種分化（Step 3b-1 `40%` 分化・誤種分化 `0%`）を獲得 | 栄養還流・クローン生成によりアクティブセル数が微増（{lean.active_cells} → {full.active_cells}）し、定期的な `run_sleep_replay()` 実行が必要（高圧縮プール下の複数文書全揃い維持は Issue #18 で強化予定） |",
+            f"| **`AHS [Full]`**<br>*(Lean ＋ 粘菌チューブ ＋ 栄養還流 ＋ 睡眠リプレイ ＋ 多義クローン種分化)* | **複雑マルチホップ調査・複数文書横断 QA・多義語彙共有コーパス**（障害トリアージ横断検索、法務/臨床ガイドラインの複数文書照合） | `Lean` の全優位性（改訂 `v2 Acc` {_pct(full.v2_answer_accuracy)}、圧縮 **{full.pool_compression_rate*100:.1f}%**）を維持しつつ、睡眠バイパス創発（Step 2b-2 `EP@2 15.0% → 25.0%`, `+10.0pt vs Pre-Sleep`）、多義クローン種分化（Step 3b-1 `40%` 分化・誤種分化 `0%`）を獲得 | 栄養還流・クローン生成によりアクティブセル数が微増（{lean.active_cells} → {full.active_cells}）し、定期的な `run_sleep_replay()` 実行が必要（高圧縮プール下の複数文書全揃い維持は Issue #18 で強化予定） |",
             "| **静的ベースライン（`Static Top-K`）で十分なケース** | 改訂・ノイズ流入・語彙シフトがほぼ無い静的アーカイブ、または LLM 引用フィードバックを一切取得できない完全オープンループ検索 | 学習・状態管理が不要でコールドスタート性能が安定 | 仕様改訂・空疎スタブ・雑談ログの蓄積で回答精度とトークン効率が劣化し、検索対象も `100%` 肥大化し続ける |",
             "",
             "## 4. 残課題ロードマップ（検証済みの技術的限界と追跡 Issue）",
