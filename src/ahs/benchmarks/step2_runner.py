@@ -32,7 +32,7 @@ def main() -> None:
     parser.add_argument("--cal-queries", type=int, default=30, help="HotpotQA train queries for Out-of-Sample calibration")
     parser.add_argument("--eval-queries", type=int, default=100, help="HotpotQA validation queries for Phase 2a")
     parser.add_argument("--phase2b-queries", type=int, default=30, help="Queries for Phase 2b LLM credit assignment")
-    parser.add_argument("--sleep-triplets", type=int, default=15, help="Real-doc (A, B, C) triplets for sleep bypass eval")
+    parser.add_argument("--sleep-queries", type=int, default=20, help="Real HotpotQA bridge queries for sleep bypass eval")
     parser.add_argument("--markdown-out", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
@@ -65,7 +65,7 @@ def main() -> None:
     val_ds = load_hotpotqa(args.cache_dir / "datasets", split="validation", max_queries=args.eval_queries)
 
     p2a = evaluate_phase2a_multihop(val_ds, cached_emb, calibration_dataset=cal_ds)
-    n_cuckoos, p2b_results = evaluate_phase2b_credit_and_cuckoo(
+    n_cuckoos, p2b_results, p2b_ablations = evaluate_phase2b_credit_and_cuckoo(
         val_ds,
         cached_emb,
         cached_llm,
@@ -78,7 +78,7 @@ def main() -> None:
         val_ds,
         cached_emb,
         p2a.similarity_profile,
-        num_triplets=args.sleep_triplets,
+        num_bridge_queries=args.sleep_queries,
     )
 
     report = Step2FullReport(
@@ -86,6 +86,7 @@ def main() -> None:
         phase2b_num_queries=min(args.phase2b_queries, len(val_ds.queries)),
         phase2b_num_cuckoos=n_cuckoos,
         phase2b_results=p2b_results,
+        phase2b_ablations=p2b_ablations,
         phase2b_sleep_bypass=sleep_res,
         embed_cache_stats={
             "hits": cached_emb.cache_hits,
@@ -96,6 +97,10 @@ def main() -> None:
             "hits": cached_llm.cache_hits,
             "misses": cached_llm.cache_misses,
             "api_calls": cached_llm.api_calls,
+        },
+        paraphrase_cache_stats={
+            "hits": para_cache.hits,
+            "misses": para_cache.misses,
         },
     )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import html
 import json
 import os
 from pathlib import Path
@@ -281,6 +282,24 @@ def _parse_jqara_rows(
     )
 
 
+def _count_valid_hotpotqa_row(r: Dict[str, object]) -> bool:
+    q_text = str(r.get("question", "")).strip()
+    if not q_text:
+        return False
+    ctx = r.get("context", {})
+    titles = list(ctx.get("title", [])) if isinstance(ctx, dict) else []  # type: ignore[union-attr]
+    sent_lists = list(ctx.get("sentences", [])) if isinstance(ctx, dict) else []  # type: ignore[union-attr]
+    sf = r.get("supporting_facts", {})
+    sf_titles = {html.unescape(str(t)).strip() for t in (sf.get("title", []) if isinstance(sf, dict) else [])}  # type: ignore[union-attr]
+    matched: set[str] = set()
+    for t_raw, sents in zip(titles, sent_lists):
+        title = html.unescape(str(t_raw)).strip()
+        body = " ".join(html.unescape(str(s)).strip() for s in sents if str(s).strip()).strip()
+        if title and body and title in sf_titles:
+            matched.add(title)
+    return len(matched) >= 2
+
+
 def _parse_hotpotqa_rows(rows: List[Dict[str, object]], *, split: str, max_queries: int) -> RetrievalDataset:
     """Parse HotpotQA distractor rows into RetrievalDataset with 2 supporting facts & 10-doc pools."""
     corpus: Dict[str, str] = {}
@@ -294,8 +313,8 @@ def _parse_hotpotqa_rows(rows: List[Dict[str, object]], *, split: str, max_queri
         if len(queries) >= max_queries:
             break
         qid = str(r["id"])
-        q_text = str(r["question"]).strip()
-        ans = str(r.get("answer", "")).strip()
+        q_text = html.unescape(str(r["question"])).strip()
+        ans = html.unescape(str(r.get("answer", ""))).strip()
         q_type = str(r.get("type", "unknown")).strip()
 
         ctx = r.get("context", {})
@@ -303,17 +322,17 @@ def _parse_hotpotqa_rows(rows: List[Dict[str, object]], *, split: str, max_queri
         sent_lists = list(ctx.get("sentences", [])) if isinstance(ctx, dict) else []  # type: ignore[union-attr]
 
         sf = r.get("supporting_facts", {})
-        sf_titles = set(sf.get("title", [])) if isinstance(sf, dict) else set()  # type: ignore[union-attr]
+        sf_titles = {html.unescape(str(t)).strip() for t in (sf.get("title", []) if isinstance(sf, dict) else [])}  # type: ignore[union-attr]
 
         pool: List[str] = []
         pool_seen: set[str] = set()
         pos_rels: Dict[str, int] = {}
 
         for title_raw, sents in zip(titles, sent_lists):
-            title = str(title_raw).strip()
+            title = html.unescape(str(title_raw)).strip()
             if not title:
                 continue
-            body = " ".join(str(s).strip() for s in sents if str(s).strip()).strip()
+            body = " ".join(html.unescape(str(s)).strip() for s in sents if str(s).strip()).strip()
             if not body:
                 continue
             doc_id = title
@@ -351,8 +370,9 @@ def load_hotpotqa(
     split: str = "validation",
     max_queries: int = 100,
     config: str = "distractor",
+    max_raw_cap: int = 2000,
 ) -> RetrievalDataset:
-    """Download (once) and load HotpotQA distractor split (`train` or `validation`) with atomic JSONL cache."""
+    """Download (once) and load HotpotQA distractor split until `max_queries` valid multi-hop rows are gathered."""
     base = Path(cache_dir)
     base.mkdir(parents=True, exist_ok=True)
     cache_file = base / f"hotpotqa_{config}_{split}_q{max_queries}.jsonl"
@@ -365,10 +385,9 @@ def load_hotpotqa(
     else:
         page_size = 50
         offset = 0
-        # Over-fetch slightly in case any record has < 2 distinct supporting fact titles
-        target_raw = max_queries + 15
-        while len(rows) < target_raw:
-            length = min(page_size, target_raw - len(rows))
+        valid_count = 0
+        while valid_count < max_queries and offset < max_raw_cap:
+            length = min(page_size, max_raw_cap - offset)
             params = urllib.parse.urlencode(
                 {
                     "dataset": _HF_HOTPOTQA_DATASET,
@@ -385,7 +404,12 @@ def load_hotpotqa(
             if not batch_rows:
                 break
             for item in batch_rows:
-                rows.append(item["row"])
+                r = item["row"]
+                rows.append(r)
+                if _count_valid_hotpotqa_row(r):
+                    valid_count += 1
+                    if valid_count >= max_queries:
+                        break
             offset += len(batch_rows)
             if len(batch_rows) < length:
                 break

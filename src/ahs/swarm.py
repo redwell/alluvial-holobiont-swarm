@@ -52,6 +52,7 @@ class AlluvialHolobiontSwarm:
         max_tube_capacity: float = 3.0,
         max_tubes_per_cell: int = 16,
         mycelial_reflux_rate: float = 0.08,
+        tube_boost_scale: float = 0.85,
         # Rule 3b: Metabolism, congestion rent & canopy-gap superbloom
         base_metabolism: float = 0.05,
         congestion_rent: float = 0.12,
@@ -62,6 +63,7 @@ class AlluvialHolobiontSwarm:
         residual_damping: float = 1.0,
         budget_decay: float = 0.65,
         cone_preserving: bool = True,
+        global_cone_axis: VectorLike | None = None,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
         self._dim: int | None = None
@@ -88,6 +90,7 @@ class AlluvialHolobiontSwarm:
         self.max_tube_capacity = max_tube_capacity
         self.max_tubes_per_cell = max_tubes_per_cell
         self.mycelial_reflux_rate = mycelial_reflux_rate
+        self.tube_boost_scale = tube_boost_scale
 
         self.base_metabolism = base_metabolism
         self.congestion_rent = congestion_rent
@@ -98,6 +101,10 @@ class AlluvialHolobiontSwarm:
         self.residual_damping = residual_damping
         self.budget_decay = budget_decay
         self.cone_preserving = cone_preserving
+        self._explicit_cone_axis: Vector | None = (
+            normalize(global_cone_axis) if global_cone_axis is not None else None
+        )
+        self.last_sleep_pruned: int = 0
 
         # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
         self._cache_dirty: bool = True
@@ -194,9 +201,12 @@ class AlluvialHolobiontSwarm:
         if active:
             self._active_cores = np.vstack([c.core_vec for c in active]).astype(np.float32, copy=False)
             self._active_receptors = np.vstack([c.receptor_vec for c in active]).astype(np.float32, copy=False)
-            # Detect genuine anisotropic corpus cone (all docs packed inside a narrow cone, e.g. dense neural embeddings)
+            # Use explicit Out-of-Sample global cone axis if provided; otherwise auto-detect only on >=24 docs
+            # so tiny per-question candidate pools (e.g. 10 docs) don't mistake topic centroids for language cones.
             n_act = len(active)
-            if n_act >= 8:
+            if self._explicit_cone_axis is not None:
+                self._active_cone_axis = self._explicit_cone_axis
+            elif n_act >= 24:
                 mean_vec = np.mean(self._active_cores, axis=0)
                 cone_norm = float(np.linalg.norm(mean_vec))
                 excess_anisotropy = (cone_norm * cone_norm) - (1.0 / n_act)
@@ -226,8 +236,18 @@ class AlluvialHolobiontSwarm:
     # Rule 1 & Rule 2: Vectorized Query Dispatch, Plasticity & Speciation
     # ------------------------------------------------------------------
 
-    def propose_chain(self, pulse: QueryPulse, max_hops: int = 3) -> QueryTrace:
-        """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards."""
+    def propose_chain(
+        self,
+        pulse: QueryPulse,
+        max_hops: int = 3,
+        *,
+        read_only: bool = False,
+    ) -> QueryTrace:
+        """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards.
+
+        When `read_only=True`, canopy-gap spore lookups never mutate spore `state` or `energy`,
+        guaranteeing strict state immutability during frozen test evaluation.
+        """
         q0: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
         q: Vector = q0.copy()
         if self._dim is not None and q.shape[0] != self._dim:
@@ -271,11 +291,18 @@ class AlluvialHolobiontSwarm:
 
             germinated_flag = False
             if best_cell is None:
-                germinated = self._percolate_to_spores(q, budget, visited_origins)
+                germinated = self._percolate_to_spores(
+                    q,
+                    budget,
+                    visited_origins=visited_origins,
+                    visited_cells=visited_cells,
+                    mutate=not read_only,
+                )
                 if germinated:
                     best_cell = germinated[0]
                     germinated_flag = True
-                    self._ensure_cache()
+                    if not read_only:
+                        self._ensure_cache()
                 else:
                     break
 
@@ -370,6 +397,7 @@ class AlluvialHolobiontSwarm:
             weight = max(0.0, min(2.0, weight))
 
             if weight > 0.05:
+                cell.rejection_count = max(0, cell.rejection_count - 1)
                 payout = weight * prop.proposed_payout
                 cell.energy += payout
                 cell.delta_energy += payout
@@ -392,6 +420,7 @@ class AlluvialHolobiontSwarm:
                     self._maybe_speciate(cell)
             else:
                 settled_payouts[cell.cell_id] = 0.0
+                cell.rejection_count += 1
                 if idx > 0:
                     upstream = trace.proposals[idx - 1].cell
                     if cell.cell_id in upstream.tubes:
@@ -449,11 +478,14 @@ class AlluvialHolobiontSwarm:
         scores = 0.6 * receptor_matches + 0.4 * core_matches
 
         # Sparse O(degree) mycelial tube boost from previous hop
+        # In anisotropic dense cones, apply tanh saturation so strong tubes cannot hijack narrow cosine bands.
         if prev is not None and prev.tubes:
+            in_dense_cone = self.cone_preserving and self._active_cone_axis is not None
             for target_id, weight in prev.tubes.items():
                 t_idx = self._active_index.get(target_id)
                 if t_idx is not None:
-                    scores[t_idx] *= 1.0 + weight
+                    gain = self.tube_boost_scale * math.tanh(weight) if in_dense_cone else weight
+                    scores[t_idx] *= 1.0 + gain
 
         # O(hops) masking of already visited cells and sibling clones sharing the same origin document
         for cid in visited_cells:
@@ -640,6 +672,9 @@ class AlluvialHolobiontSwarm:
         residual_q: Vector,
         leaked_budget: float,
         visited_origins: set[str] | None = None,
+        visited_cells: set[str] | None = None,
+        *,
+        mutate: bool = True,
     ) -> List[KnowledgeCell]:
         """Rule 3b: Vectorized canopy-gap superbloom germination of dormant spores."""
         self._ensure_cache()
@@ -656,16 +691,25 @@ class AlluvialHolobiontSwarm:
         awakened: List[KnowledgeCell] = []
         for idx in order:
             sp = self._spore_cells[int(idx)]
+            if visited_cells and sp.cell_id in visited_cells:
+                continue
             if visited_origins and sp.origin_id in visited_origins:
                 continue
-            sp.state = CellState.ACTIVE
-            sp.energy = max(0.6, leaked_budget)
-            sp.motility = 0.9
+            # Adaptive immune memory: quarantine spores repeatedly rejected by credit assignment
+            if sp.rejection_count >= 2:
+                continue
+            if sp.rejection_count == 1:
+                if float(resonances[int(idx)]) < min(0.99, self.germination_threshold + 0.35):
+                    continue
+            if mutate:
+                sp.state = CellState.ACTIVE
+                sp.energy = max(0.6, leaked_budget)
+                sp.motility = 0.9
             awakened.append(sp)
             if len(awakened) >= self.max_germinate_per_pulse:
                 break
 
-        if awakened:
+        if awakened and mutate:
             self._cache_dirty = True
         return awakened
 
@@ -771,10 +815,13 @@ class AlluvialHolobiontSwarm:
                 self._enforce_tube_capacity(a)
 
         # Synaptic homeostasis downscaling
+        pruned_count = 0
         for cell in active:
             for target_id in list(cell.tubes.keys()):
                 cell.tubes[target_id] *= downscale_factor
                 if cell.tubes[target_id] < prune_threshold:
                     del cell.tubes[target_id]
+                    pruned_count += 1
 
+        self.last_sleep_pruned = pruned_count
         return bypasses_created

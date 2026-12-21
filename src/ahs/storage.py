@@ -32,6 +32,7 @@ _CONFIG_KEYS = (
     "max_tube_capacity",
     "max_tubes_per_cell",
     "mycelial_reflux_rate",
+    "tube_boost_scale",
     "base_metabolism",
     "congestion_rent",
     "rent_threshold",
@@ -155,6 +156,7 @@ class SwarmSnapshotStore:
                 "tubes": {tid: round(float(w), 6) for tid, w in c.tubes.items()},
                 "delta_energy": round(float(c.delta_energy), 6),
                 "shear_strain": round(float(c.shear_strain), 6),
+                "rejection_count": int(c.rejection_count),
             }
             for c in cells_ordered
         ]
@@ -235,6 +237,7 @@ class SwarmSnapshotStore:
                 tubes={str(k): float(w) for k, w in c_meta.get("tubes", {}).items()},
                 delta_energy=float(c_meta.get("delta_energy", 0.0)),
                 shear_strain=float(c_meta.get("shear_strain", 0.0)),
+                rejection_count=int(c_meta.get("rejection_count", 0)),
                 mean_shear_vec=mean_shears[idx],
                 strain_dipole=dipoles[idx],
             )

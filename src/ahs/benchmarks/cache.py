@@ -14,7 +14,7 @@ import urllib.error
 import numpy as np
 
 from ..embeddings import Embedder
-from ..llm import CitationResult, LLMGenerator
+from ..llm import CITATION_PROMPT_VERSION, CitationResult, LLMGenerator
 from ..models import KnowledgeCell, normalize
 
 
@@ -224,8 +224,8 @@ class CachedLLMGenerator(LLMGenerator):
         if not self.cache_path.exists():
             return
         payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
-        saved_model = str(payload.get("model_id", ""))
-        if saved_model and saved_model != self.model_id:
+        saved_model = payload.get("model_id")
+        if not isinstance(saved_model, str) or not saved_model.strip() or saved_model != self.model_id:
             raise ValueError(
                 f"LLM cache model mismatch at {self.cache_path}: "
                 f"expected '{self.model_id}', found '{saved_model}'"
@@ -261,6 +261,19 @@ class CachedLLMGenerator(LLMGenerator):
         sig = json.dumps(
             {
                 "m": self.model_id,
+                "pv": CITATION_PROMPT_VERSION,
+                "q": question,
+                "c": [(c.cell_id, c.origin_id, c.content) for c in candidates],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:32]
+
+    def _make_legacy_key(self, question: str, candidates: Sequence[KnowledgeCell]) -> str:
+        sig = json.dumps(
+            {
+                "m": self.model_id,
                 "q": question,
                 "c": [(c.cell_id, c.content) for c in candidates],
             },
@@ -271,9 +284,15 @@ class CachedLLMGenerator(LLMGenerator):
 
     def generate(self, question: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
         key = self._make_key(question, candidates)
-        if key in self._entries:
+        hit = self._entries.get(key)
+        if hit is None:
+            legacy_key = self._make_legacy_key(question, candidates)
+            if legacy_key in self._entries:
+                # Seamlessly migrate existing cached entry without re-billing (all candidates here have origin_id == cell_id)
+                hit = self._entries[legacy_key]
+                self._entries[key] = hit
+        if hit is not None:
             self.cache_hits += 1
-            hit = self._entries[key]
             raw_cites = hit.get("citations", {})
             cites = {str(k): float(v) for k, v in raw_cites.items()} if isinstance(raw_cites, dict) else {}
             return CitationResult(answer=str(hit.get("answer", "")), citations=cites)
@@ -323,9 +342,10 @@ class CachedKeyValueStore:
         self.misses: int = 0
         if self.cache_path.exists():
             payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            if payload.get("namespace") not in (None, "", namespace):
+            saved_ns = payload.get("namespace")
+            if not isinstance(saved_ns, str) or not saved_ns.strip() or saved_ns != namespace:
                 raise ValueError(
-                    f"Cache namespace mismatch at {self.cache_path}: expected '{namespace}', got '{payload.get('namespace')}'"
+                    f"Cache namespace mismatch at {self.cache_path}: expected '{namespace}', got '{saved_ns}'"
                 )
             raw = payload.get("data", {})
             if isinstance(raw, dict):
