@@ -285,10 +285,10 @@ class CachedLLMGenerator(LLMGenerator):
     def generate(self, question: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
         key = self._make_key(question, candidates)
         hit = self._entries.get(key)
-        if hit is None:
+        if hit is None and all((c.origin_id or c.cell_id) == c.cell_id for c in candidates):
             legacy_key = self._make_legacy_key(question, candidates)
             if legacy_key in self._entries:
-                # Seamlessly migrate existing cached entry without re-billing (all candidates here have origin_id == cell_id)
+                # Seamlessly migrate existing non-clone cached entry without re-billing
                 hit = self._entries[legacy_key]
                 self._entries[key] = hit
         if hit is not None:

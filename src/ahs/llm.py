@@ -131,11 +131,14 @@ def _parse_json_citation_response(raw_text: str, candidates: Sequence[KnowledgeC
     parsed = json.loads(cleaned)
     answer = str(parsed.get("answer", ""))
     raw_cites = parsed.get("citations", {}) or {}
-    valid_ids = {c.cell_id for c in candidates}
-    citations = {
-        cid: max(0.0, min(1.0, float( raw_cites.get(cid, 0.0) )))
-        for cid in valid_ids
-    }
+    citations: Dict[str, float] = {}
+    for c in candidates:
+        raw_val = (
+            raw_cites[c.cell_id]
+            if c.cell_id in raw_cites
+            else raw_cites.get(c.origin_id or "", 0.0)
+        )
+        citations[c.cell_id] = max(0.0, min(1.0, float(raw_val)))
     return CitationResult(answer=answer, citations=citations)
 
 

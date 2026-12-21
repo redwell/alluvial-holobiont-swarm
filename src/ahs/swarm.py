@@ -535,8 +535,16 @@ class AlluvialHolobiontSwarm:
         cos_align: float,
         payout: float,
     ) -> None:
-        """Detect true multi-context tearing (opposing lateral pulls) vs one-sided drift."""
-        tangent = q - cos_align * cell.receptor_vec
+        """Detect true multi-context tearing via parallel-transported orthogonal bipolar bounce.
+
+        In anisotropic dense cones, distinct contexts sharing a document still share a positive
+        common drift axis (global cone + query/doc modality gap + honesty-spring lag). Projecting
+        previous tangent moments onto T_r S^{d-1} and subtracting the local common axis mu_hat
+        isolates pure opposing context pull (±v_diff) without false speciation on unidirectional
+        vocabulary drift or high-cosine paraphrase jitter.
+        """
+        r = cell.receptor_vec
+        tangent = q - cos_align * r
         tan_norm = float(np.linalg.norm(tangent))
         decay = self.strain_ema_decay
 
@@ -548,24 +556,45 @@ class AlluvialHolobiontSwarm:
             cell.mean_shear_vec *= 1.0 - decay
             return
 
-        mean_norm = float(np.linalg.norm(cell.mean_shear_vec))
-        opposing_tear = 0.0
-        if mean_norm > 1e-6:
-            # Negative dot product means the cell is being pulled from opposing semantic sides!
-            proj = float(np.dot(tangent, cell.mean_shear_vec)) / mean_norm
-            if proj < 0.0:
-                opposing_tear = -proj
+        # 1. Parallel transport prior tangent moments onto current hyperplane T_r S^{d-1}
+        s_tan = cell.mean_shear_vec - float(np.dot(cell.mean_shear_vec, r)) * r
+        d_tan = cell.strain_dipole - float(np.dot(cell.strain_dipole, r)) * r
+        s_norm = float(np.linalg.norm(s_tan))
+        d_norm = float(np.linalg.norm(d_tan))
+
+        # 2. Subtract local common forward drift axis to remove cone/modality/spring-lag bias
+        long_tear = 0.0
+        if s_norm > 1e-6:
+            mu_hat = s_tan / s_norm
+            p_par = float(np.dot(tangent, mu_hat))
+            if p_par < 0.0:
+                long_tear = -p_par
+                dev = tangent
+            else:
+                dev = tangent - p_par * mu_hat
+        else:
+            dev = tangent
+
+        # 3. Evaluate Hookean quadratic elastic tear on opposing pole bounces
+        dev_norm = float(np.linalg.norm(dev))
+        trans_tear = 0.0
+        if d_norm > 1e-6 and dev_norm > 1e-6:
+            proj_dip = float(np.dot(dev, d_tan)) / d_norm
+            if proj_dip < 0.0:
+                trans_tear = 1.35 * (-proj_dip) * max(dev_norm, d_norm)
+
+        opposing_tear = max(long_tear, trans_tear)
 
         strain_relax = 0.12
         gain = min(1.0, max(0.30, decay) * max(0.30, payout))
         cell.shear_strain = (1.0 - strain_relax) * cell.shear_strain + gain * opposing_tear
 
-        # Update signed mean lateral pull
-        cell.mean_shear_vec = (1.0 - decay) * cell.mean_shear_vec + decay * tangent
+        # Update signed mean lateral pull on current tangent plane
+        cell.mean_shear_vec = ((1.0 - decay) * s_tan + decay * tangent).astype(np.float32, copy=False)
 
-        # Update sign-aligned dipole axis so opposing pulls (+u, -u) reinforce the split axis
-        aligned_tangent = -tangent if float(np.dot(tangent, cell.strain_dipole)) < 0.0 else tangent
-        cell.strain_dipole = (1.0 - decay) * cell.strain_dipole + decay * aligned_tangent
+        # Orient strain_dipole toward latest pull pole so opposing bounces reinforce true split axis
+        aligned_prev = -d_tan if (d_norm > 1e-6 and float(np.dot(dev, d_tan)) < 0.0) else d_tan
+        cell.strain_dipole = ((1.0 - decay) * aligned_prev + decay * dev).astype(np.float32, copy=False)
 
     def _update_receptor_vectorized(self, cell: KnowledgeCell, q: Vector, payout: float) -> None:
         """Rule 2: Vectorized 3-force receptor update with O(1) in-place SoA row sync."""

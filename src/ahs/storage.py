@@ -181,12 +181,14 @@ class SwarmSnapshotStore:
             dipoles = np.empty((0, dim), dtype=np.float32)
 
         tmp_npz = self.state_dir / "receptors_tmp.npz"
-        np.savez(
-            tmp_npz,
-            receptors=receptors,
-            mean_shears=mean_shears,
-            dipoles=dipoles,
-        )
+        save_kwargs: Dict[str, np.ndarray] = {
+            "receptors": receptors,
+            "mean_shears": mean_shears,
+            "dipoles": dipoles,
+        }
+        if swarm._explicit_cone_axis is not None:
+            save_kwargs["explicit_cone_axis"] = np.asarray(swarm._explicit_cone_axis, dtype=np.float32)
+        np.savez(tmp_npz, **save_kwargs)
         os.replace(tmp_npz, self.state_vecs_path)
 
     def save(self, swarm: AlluvialHolobiontSwarm) -> int:
@@ -221,6 +223,8 @@ class SwarmSnapshotStore:
             receptors = s_npz["receptors"]
             mean_shears = s_npz["mean_shears"]
             dipoles = s_npz["dipoles"]
+            if "explicit_cone_axis" in s_npz.files and s_npz["explicit_cone_axis"].size > 0:
+                swarm._explicit_cone_axis = np.asarray(s_npz["explicit_cone_axis"], dtype=np.float32).copy()
 
         for idx, c_meta in enumerate(state_payload.get("cells", [])):
             oid = str(c_meta["origin_id"])
