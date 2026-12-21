@@ -355,6 +355,10 @@ class CachedKeyValueStore:
             if isinstance(raw, dict):
                 self._data = {str(k): str(v) for k, v in raw.items()}
 
+    def peek(self, key: str) -> str | None:
+        """Read-only lookup without mutating cache or hit/miss counters."""
+        return self._data.get(key)
+
     def get_or_compute(self, key: str, fn: Callable[[], str]) -> str:
         if key in self._data:
             self.hits += 1
