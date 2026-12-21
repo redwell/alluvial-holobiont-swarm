@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import json
+import math
 import os
 import re
 from typing import Dict, List, Sequence
@@ -124,18 +125,35 @@ def _build_citation_prompt(question: str, candidates: Sequence[KnowledgeCell]) -
     )
 
 
+def _safe_citation_weight(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fval = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    return max(0.0, min(1.0, fval))
+
+
 def _parse_json_citation_response(raw_text: str, candidates: Sequence[KnowledgeCell]) -> CitationResult:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
     parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        return CitationResult(answer="", citations={c.cell_id: 0.0 for c in candidates})
     answer = str(parsed.get("answer", ""))
-    raw_cites = parsed.get("citations", {}) or {}
-    valid_ids = {c.cell_id for c in candidates}
-    citations = {
-        cid: max(0.0, min(1.0, float( raw_cites.get(cid, 0.0) )))
-        for cid in valid_ids
-    }
+    raw_cites = parsed.get("citations", {})
+    if not isinstance(raw_cites, dict):
+        raw_cites = {}
+    citations: Dict[str, float] = {}
+    for c in candidates:
+        weight = _safe_citation_weight(raw_cites.get(c.cell_id))
+        if weight is None and c.origin_id:
+            weight = _safe_citation_weight(raw_cites.get(c.origin_id))
+        citations[c.cell_id] = weight if weight is not None else 0.0
     return CitationResult(answer=answer, citations=citations)
 
 
