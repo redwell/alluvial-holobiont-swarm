@@ -64,6 +64,8 @@ class AlluvialHolobiontSwarm:
         probation_breakthrough_margin: float = 0.35,
         competitive_displacement: float = 0.75,
         displacement_threshold: float = 0.82,
+        immune_niche_overlap: float = 0.68,
+        home_epitope_threshold: float = 0.82,
         max_energy: float = 3.0,
         germination_threshold: float = 0.35,
         max_germinate_per_pulse: int = 4,
@@ -133,6 +135,16 @@ class AlluvialHolobiontSwarm:
                 f"displacement_threshold must be finite and in [0.0, 1.0), got {displacement_threshold}"
             )
         self.displacement_threshold = float(displacement_threshold)
+        if not math.isfinite(immune_niche_overlap) or not (0.0 <= immune_niche_overlap <= 1.0):
+            raise ValueError(
+                f"immune_niche_overlap must be finite and in [0.0, 1.0], got {immune_niche_overlap}"
+            )
+        self.immune_niche_overlap = float(immune_niche_overlap)
+        if not math.isfinite(home_epitope_threshold) or not (0.0 <= home_epitope_threshold <= 1.0):
+            raise ValueError(
+                f"home_epitope_threshold must be finite and in [0.0, 1.0], got {home_epitope_threshold}"
+            )
+        self.home_epitope_threshold = float(home_epitope_threshold)
         if not math.isfinite(max_energy) or max_energy <= 0.0:
             raise ValueError(f"max_energy must be finite and > 0, got {max_energy}")
         self.max_energy = float(max_energy)
@@ -534,6 +546,17 @@ class AlluvialHolobiontSwarm:
             min(0.85, self.germination_threshold + self.canopy_transmittance_margin),
         )
 
+    @staticmethod
+    def _tangent_unit(vec: Vector, cone_axis: Vector | None) -> Vector:
+        """Project a unit vector onto the hyperplane orthogonal to cone_axis and normalize."""
+        if cone_axis is None:
+            return normalize(vec)
+        tan = vec - float(np.dot(vec, cone_axis)) * cone_axis
+        tan_norm = float(np.linalg.norm(tan))
+        if tan_norm > 1e-6:
+            return (tan / tan_norm).astype(np.float32, copy=False)
+        return normalize(vec)
+
     def _sporulate_cell(self, cell: KnowledgeCell) -> None:
         """Transition a cell to dormant SPORE while preserving SporePurityInv."""
         cell.energy = 0.0
@@ -542,6 +565,9 @@ class AlluvialHolobiontSwarm:
         cell.state = CellState.SPORE
         cell.tubes.clear()
         cell.shear_strain = 0.0
+        cell.adoption_count = 0
+        cell.home_query_vec = None
+        cell.home_core_affinity = -1.0
         if cell.mean_shear_vec is not None:
             cell.mean_shear_vec = np.zeros(cell.dim, dtype=np.float32)
         if cell.strain_dipole is not None:
@@ -587,26 +613,50 @@ class AlluvialHolobiontSwarm:
         newly_sporulated: set[str] = set()
         opaque_th = self._opaque_threshold()
         q0 = normalize(trace.initial_pulse.vec)
+        self._ensure_cache()
+        cone_axis = self._active_cone_axis if self.cone_preserving else None
 
-        for idx, prop in enumerate(trace.proposals):
+        # Pre-pass: resolve per-hop adoption weights and adopted winner tangent niches
+        prop_weights: List[float] = []
+        trace_winners: List[KnowledgeCell] = []
+        for prop in trace.proposals:
+            cell = prop.cell
+            if cell.state != CellState.ACTIVE:
+                prop_weights.append(0.0)
+                continue
+            if adoption_weights is None:
+                w = 1.0
+            elif cell.cell_id in adoption_weights:
+                w = float(adoption_weights[cell.cell_id])
+            elif cell.origin_id and cell.origin_id in adoption_weights:
+                w = float(adoption_weights[cell.origin_id])
+            else:
+                w = 0.0
+            w = max(0.0, min(2.0, w))
+            prop_weights.append(w)
+            if w > 0.05:
+                trace_winners.append(cell)
+
+        winner_tans = [self._tangent_unit(w_cell.core_vec, cone_axis) for w_cell in trace_winners]
+
+        for idx, (prop, weight) in enumerate(zip(trace.proposals, prop_weights)):
             cell = prop.cell
             # Guard against interleaved sporulation between propose_chain and settle_feedback
             if cell.state != CellState.ACTIVE:
                 settled_payouts[cell.cell_id] = 0.0
                 continue
-            if adoption_weights is None:
-                weight = 1.0
-            else:
-                if cell.cell_id in adoption_weights:
-                    weight = float(adoption_weights[cell.cell_id])
-                elif cell.origin_id and cell.origin_id in adoption_weights:
-                    weight = float(adoption_weights[cell.origin_id])
-                else:
-                    weight = 0.0
-            weight = max(0.0, min(2.0, weight))
 
             if weight > 0.05:
                 cell.rejection_count = max(0, cell.rejection_count - 1)
+                cell.adoption_count += 1
+                q0_core = float(np.clip(np.dot(q0, cell.core_vec), -1.0, 1.0))
+                if cell.home_query_vec is None or q0_core > cell.home_core_affinity + 0.03:
+                    cell.home_query_vec = q0.copy()
+                    cell.home_core_affinity = q0_core
+                elif q0_core >= cell.home_core_affinity - 0.05:
+                    cell.home_query_vec = normalize(0.7 * cell.home_query_vec + 0.3 * q0).copy()
+                    cell.home_core_affinity = max(cell.home_core_affinity, q0_core)
+
                 payout = weight * prop.proposed_payout
                 cell.energy = min(cell.energy + payout, self.max_energy)
                 cell.delta_energy = min(cell.delta_energy + payout, 1.5 * self.max_energy)
@@ -654,13 +704,61 @@ class AlluvialHolobiontSwarm:
                 if not is_false_claimant:
                     continue
 
+                # Peripheral Immune Self-Tolerance (Issue #31):
+                # 1. If a proven specialist is rejected on its OWN home epitope (e.g., an outdated v1
+                #    whose spec changed), immediately revoke tolerance so immune eviction proceeds.
+                # 2. Otherwise, a thriving proven specialist (adoption_count >= 1 and thriving vitality)
+                #    pulled into an unrelated boilerplate query's off-niche candidate slot recoils its
+                #    receptor back toward core_vec without incurring autoimmune friendly-fire strikes.
+                on_home_epitope = (
+                    cell.home_query_vec is not None
+                    and float(np.clip(np.dot(q0, cell.home_query_vec), -1.0, 1.0)) >= self.home_epitope_threshold
+                )
+                if on_home_epitope and cell.adoption_count > 0:
+                    cell.adoption_count = 0
+
+                has_active_tolerance = (
+                    cell.adoption_count >= 1
+                    and cell.energy > 0.0
+                    and (
+                        self.canopy_vitality_ratio <= 0.0
+                        or cell.delta_energy >= self.canopy_vitality_ratio * cell.energy
+                    )
+                )
+                q0_core = float(np.clip(np.dot(q0, cell.core_vec), -1.0, 1.0))
+                c_tan = self._tangent_unit(cell.core_vec, cone_axis)
+                same_niche_as_winner = any(
+                    float(np.dot(c_tan, wt)) >= self.immune_niche_overlap for wt in winner_tans
+                )
+                is_off_niche_specialist = (
+                    (not prop.germinated_from_spore)
+                    and has_active_tolerance
+                    and (not on_home_epitope)
+                    and (not same_niche_as_winner)
+                    and (
+                        (idx > 0 and len(trace_winners) > 0)
+                        or (idx == 0 and len(trace_winners) == 0 and q0_core < opaque_th)
+                    )
+                )
+                recoil_step = min(1.0, 2.5 * self.honesty_spring)
+                if is_off_niche_specialist:
+                    recoil = normalize(
+                        cell.receptor_vec + recoil_step * (cell.core_vec - cell.receptor_vec)
+                    )
+                    cell.receptor_vec = recoil
+                    self._ensure_cache()
+                    c_idx = self._active_index.get(cell.cell_id)
+                    if c_idx is not None:
+                        self._active_receptors[c_idx] = recoil
+                    continue
+
                 cell.rejection_count += 1
                 if prop.germinated_from_spore:
                     self._sporulate_cell(cell)
                     newly_sporulated.add(cell.cell_id)
                 else:
                     recoil = normalize(
-                        cell.receptor_vec + 2.5 * self.honesty_spring * (cell.core_vec - cell.receptor_vec)
+                        cell.receptor_vec + recoil_step * (cell.core_vec - cell.receptor_vec)
                     )
                     cell.receptor_vec = recoil
                     self._ensure_cache()
@@ -914,6 +1012,9 @@ class AlluvialHolobiontSwarm:
             state=CellState.ACTIVE,
             tubes=clone_tubes,
             delta_energy=half_energy,
+            adoption_count=cell.adoption_count,
+            home_query_vec=cell.home_query_vec.copy() if cell.home_query_vec is not None else None,
+            home_core_affinity=cell.home_core_affinity,
         )
         self.cells[clone_id] = clone
         self._cache_dirty = True

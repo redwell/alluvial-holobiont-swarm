@@ -52,13 +52,14 @@ VARIABLES
     state,              \* [CELLS -> {"ACTIVE", "SPORE"}]
     energy,             \* [CELLS -> Int] (allow Int so pre-fix overshoot is detectable!)
     rejects,            \* [CELLS -> 0..MAX_REJECTS]
+    trusted,            \* [CELLS -> BOOLEAN]: peripheral immune self-tolerance (adoption_count >= 1)
     tubes,              \* [CELLS -> [CELLS -> 0..MAX_CAP]]
     pending,            \* Sequence of at most 1 pending QueryTrace:
                         \*   record [cells |-> Seq(CELLS), germ |-> SUBSET CELLS, readOnly |-> BOOLEAN]
     lastBypasses,       \* Set of <<a, c>> bypass pairs counted as created in last RunSleepReplay
     lastMetab           \* BOOLEAN: TRUE iff last transition was StepMetabolism (for EnergyConservationAction)
 
-vars == <<exists, state, energy, rejects, tubes, pending, lastBypasses, lastMetab>>
+vars == <<exists, state, energy, rejects, trusted, tubes, pending, lastBypasses, lastMetab>>
 
 -----------------------------------------------------------------------------
 (* Helper operators *)
@@ -116,6 +117,7 @@ Init ==
     /\ state  = [c \in CELLS |-> "ACTIVE"]
     /\ energy = [c \in CELLS |-> IF IsBaseCell(c) THEN Min(3, MAX_ENERGY) ELSE 0]
     /\ rejects = [c \in CELLS |-> 0]
+    /\ trusted = [c \in CELLS |-> FALSE]
     /\ tubes  = [c \in CELLS |-> ZeroTubeMap]
     /\ pending = <<>>
     /\ lastBypasses = {}
@@ -131,7 +133,7 @@ ProposeChainReadOnly ==
     /\ \E c1 \in ExistingCells :
         \* Either active cell or unquarantined dormant spore
         /\ (state[c1] = "ACTIVE" \/ (state[c1] = "SPORE" /\ rejects[c1] < QUARANTINE_LIMIT))
-        /\ UNCHANGED <<exists, state, energy, rejects, tubes>>
+        /\ UNCHANGED <<exists, state, energy, rejects, trusted, tubes>>
         /\ lastBypasses' = {}
         /\ lastMetab' = FALSE
         /\ pending' = IF FIX_BUGS
@@ -168,7 +170,7 @@ ProposeChainLive ==
                /\ state' = [c \in CELLS |-> IF c \in germSet THEN "ACTIVE" ELSE state[c]]
                /\ energy' = [c \in CELLS |-> IF c \in germSet THEN 2 ELSE energy[c]]
                /\ pending' = <<[cells |-> chosen, germ |-> germSet, readOnly |-> FALSE]>>
-               /\ UNCHANGED <<exists, rejects, tubes>>
+               /\ UNCHANGED <<exists, rejects, trusted, tubes>>
                /\ lastBypasses' = {}
                /\ lastMetab' = FALSE
 
@@ -190,13 +192,17 @@ SettleFeedback ==
        IF FIX_BUGS /\ tr.readOnly THEN
            \* Hardened guard: reject settling read-only traces without mutating state
            /\ pending' = <<>>
-           /\ UNCHANGED <<exists, state, energy, rejects, tubes>>
+           /\ UNCHANGED <<exists, state, energy, rejects, trusted, tubes>>
            /\ lastBypasses' = {}
            /\ lastMetab' = FALSE
        ELSE
-           \E adopt1 \in BOOLEAN, adopt2 \in BOOLEAN, neutral2 \in BOOLEAN :
-               /\ (n = 1 => (adopt2 = FALSE /\ neutral2 = FALSE))
-               /\ (neutral2 => (FIX_BUGS /\ n = 2 /\ ~adopt2 /\ c2 \notin tr.germ))
+           \E adopt1 \in BOOLEAN, adopt2 \in BOOLEAN, neutral1 \in BOOLEAN, neutral2 \in BOOLEAN,
+              revoke1 \in BOOLEAN, revoke2 \in BOOLEAN :
+               /\ (n = 1 => (adopt2 = FALSE /\ neutral2 = FALSE /\ revoke2 = FALSE))
+               /\ (neutral1 => (FIX_BUGS /\ ~adopt1 /\ ~adopt2 /\ ~revoke1 /\ c1 \notin tr.germ /\ trusted[c1]))
+               /\ (neutral2 => (FIX_BUGS /\ n = 2 /\ ~adopt2 /\ ~revoke2 /\ c2 \notin tr.germ))
+               /\ (revoke1 => (FIX_BUGS /\ ~adopt1 /\ trusted[c1]))
+               /\ (revoke2 => (FIX_BUGS /\ n = 2 /\ ~adopt2 /\ trusted[c2]))
                /\ LET
                     \* Under FIX_BUGS, skip cells that already sporulated during an interleaved step
                     eff1 == (~FIX_BUGS) \/ (state[c1] = "ACTIVE")
@@ -214,21 +220,23 @@ SettleFeedback ==
                   IN
                   \E dispSet \in SUBSET dispCandidates :
                   LET
-                    \* Compute post-settlement energy, state, rejects for c1 and c2
+                    \* Compute post-settlement energy, state, rejects, trusted for c1 and c2
                     r1_new ==
                         IF ~eff1 THEN rejects[c1]
                         ELSE IF adopt1 THEN Max(0, rejects[c1] - 1)
+                        ELSE IF neutral1 THEN rejects[c1]
                         ELSE Min(MAX_REJECTS, rejects[c1] + 1)
 
                     e1_new ==
                         IF ~eff1 THEN energy[c1]
                         ELSE IF adopt1 THEN Min(MAX_ENERGY, energy[c1] + 2)
+                        ELSE IF neutral1 THEN energy[c1]
                         ELSE IF (c1 \in tr.germ) \/ (FIX_BUGS /\ r1_new >= MAX_REJECTS) THEN 0
                         ELSE Max(0, energy[c1] - 2)
 
                     s1_new ==
                         IF ~eff1 THEN state[c1]
-                        ELSE IF adopt1 THEN state[c1]
+                        ELSE IF adopt1 \/ neutral1 THEN state[c1]
                         ELSE IF (c1 \in tr.germ) \/ (e1_new = 0) THEN "SPORE"
                         ELSE state[c1]
 
@@ -279,6 +287,20 @@ SettleFeedback ==
                         ELSE IF n = 2 /\ c = c2 THEN r2_new
                         ELSE rejects[c]]
 
+                    \* Peripheral self-tolerance state: set TRUE on genuine adoption,
+                    \* revoked on home-epitope rejection or any transition to SPORE
+                    newTrusted == [c \in CELLS |->
+                        IF newState[c] = "SPORE" THEN FALSE
+                        ELSE IF c = c1 /\ eff1 THEN
+                            IF adopt1 THEN TRUE
+                            ELSE IF revoke1 THEN FALSE
+                            ELSE trusted[c1]
+                        ELSE IF n = 2 /\ c = c2 /\ eff2 THEN
+                            IF adopt2 THEN TRUE
+                            ELSE IF revoke2 THEN FALSE
+                            ELSE trusted[c2]
+                        ELSE trusted[c]]
+
                     newlyDead == {c \in CELLS : state[c] = "ACTIVE" /\ newState[c] = "SPORE"}
 
                     \* Tube update on c1 -> c2
@@ -309,6 +331,7 @@ SettleFeedback ==
                   /\ state' = newState
                   /\ energy' = newEnergy
                   /\ rejects' = newRejects
+                  /\ trusted' = newTrusted
                   /\ tubes' = t_final
                   /\ pending' = <<>>
                   /\ UNCHANGED <<exists>>
@@ -336,6 +359,7 @@ Speciate ==
                    /\ state'  = [state  EXCEPT ![slot] = "ACTIVE"]
                    /\ energy' = [energy EXCEPT ![p] = eParent, ![slot] = eClone]
                    /\ rejects' = [rejects EXCEPT ![slot] = 0]
+                   /\ trusted' = [trusted EXCEPT ![slot] = trusted[p]]
                    /\ tubes' = [tubes EXCEPT
                         ![p]    = [t \in CELLS |-> IF t \in toClone THEN 0 ELSE tubes[p][t]],
                         ![slot] = [t \in CELLS |-> IF t \in toClone THEN tubes[p][t] ELSE 0]]
@@ -399,6 +423,7 @@ StepMetabolism ==
                         IF c \in ActiveCells /\ eAfterReflux[c] < 0 THEN eAfterReflux[c]
                         ELSE eFinal[c]]
        /\ state'  = sFinal
+       /\ trusted' = [c \in CELLS |-> IF sFinal[c] = "SPORE" THEN FALSE ELSE trusted[c]]
        /\ tubes'  = tFinal
        /\ UNCHANGED <<exists, rejects, pending>>
        /\ lastBypasses' = {}
@@ -465,7 +490,7 @@ RunSleepReplay ==
        /\ tubes' = tDown
        /\ lastBypasses' = EffectiveBypasses
        /\ lastMetab' = FALSE
-       /\ UNCHANGED <<exists, state, energy, rejects, pending>>
+       /\ UNCHANGED <<exists, state, energy, rejects, trusted, pending>>
 
 -----------------------------------------------------------------------------
 (* Complete Next-State Relation *)
@@ -488,13 +513,15 @@ TypeOK ==
     /\ \A c \in CELLS : state[c] \in {"ACTIVE", "SPORE"}
     /\ \A c \in CELLS : energy[c] \in 0..MAX_ENERGY   \* Catches negative energy overshoot!
     /\ \A c \in CELLS : rejects[c] \in 0..MAX_REJECTS
+    /\ \A c \in CELLS : trusted[c] \in BOOLEAN
     /\ \A c \in CELLS, t \in CELLS : tubes[c][t] \in 0..MAX_CAP
     /\ Len(pending) \in 0..1
 
-\* 1. Dormant SPORE cells MUST have zero energy and zero outgoing OR incoming tubes
+\* 1. Dormant SPORE cells MUST have zero energy, no peripheral tolerance, and zero outgoing OR incoming tubes
 SporePurityInv ==
     \A c \in SporeCells :
         /\ energy[c] = 0
+        /\ ~trusted[c]
         /\ OutTubes(c) = {}
         /\ \A u \in ExistingCells : tubes[u][c] = 0
 
@@ -552,7 +579,7 @@ EnergyConservationAction ==
 ActionProperties ==
     [][ImmuneQuarantineAction /\ EnergyConservationAction]_vars
 
-StateView == <<exists, state, energy, rejects, tubes, pending>>
+StateView == <<exists, state, energy, rejects, trusted, tubes, pending>>
 
 \* 9. Liveness: quarantined spores stay dormant forever; pending traces eventually settle
 LivenessQuarantine ==

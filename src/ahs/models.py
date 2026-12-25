@@ -67,6 +67,9 @@ class KnowledgeCell:
     delta_energy: float = 0.0
     shear_strain: float = 0.0
     rejection_count: int = 0
+    adoption_count: int = 0
+    home_query_vec: Vector | None = None
+    home_core_affinity: float = -1.0
     mean_shear_vec: Vector | None = None
     strain_dipole: Vector | None = None
 
@@ -84,6 +87,21 @@ class KnowledgeCell:
             self.origin_id = self.cell_id
 
         dim = core.shape[0]
+        if self.home_query_vec is not None and len(self.home_query_vec) > 0:
+            hq = as_float_vector(self.home_query_vec)
+            if float(np.linalg.norm(hq)) > 1e-6:
+                self.home_query_vec = normalize(hq).copy()
+            else:
+                self.home_query_vec = None
+        else:
+            self.home_query_vec = None
+
+        if self.home_query_vec is None:
+            self.home_core_affinity = -1.0
+        else:
+            aff = float(self.home_core_affinity)
+            self.home_core_affinity = max(-1.0, min(1.0, aff)) if np.isfinite(aff) else -1.0
+
         if self.mean_shear_vec is None:
             self.mean_shear_vec = np.zeros(dim, dtype=np.float32)
         else:
