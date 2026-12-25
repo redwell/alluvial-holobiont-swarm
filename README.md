@@ -5,74 +5,35 @@
 [![CI](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml)
 [![Formal Verification: TLA+ / TLC2](https://img.shields.io/badge/TLA%2B%20%2F%20TLC2-Verified-brightgreen.svg)](specs/README.md)
 
-**Self-evolving, zero-write-LLM agent memory and dynamic RAG engine powered by alluvial swarm intelligence and immune homeostasis.**
+**A self-cleaning, zero-write-LLM long-term memory engine for AI agents — pure `NumPy`, ~1 ms CPU search, no vector DB bloat.**
 
-[日本語版 README はこちら (README.ja.md)](README.ja.md) · [arXiv Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Interactive Browser Simulator](demo/simulator.html)
-
----
-
-## Why AHS?
-
-Static vector databases and heavy write-time LLM memory extractors hit two opposite failure modes in long-running AI agents and evolving knowledge bases:
-
-- **Static RAG / Hybrid+Reranker** never forgets outdated facts (`v1`) or noisy stubs—top-`k` slots stay polluted (`Clean Slot = 26–50%`), latency climbs to hundreds of milliseconds with cross-encoders, and the active index grows unbounded.
-- **Write-LLM Memory Systems (e.g., Mem0-style extraction)** call an LLM on every ingested session (`~40k+` write tokens per user), making continuous ingestion expensive.
-- **Naive Time-Decay Memory (e.g., Ebbinghaus MemoryBank)** forgets rare but vital "Black Swan" facts permanently (`0–36%` recovery).
-
-**Alluvial Holobiont Swarm (AHS)** takes a third path: **zero write-time LLM calls**, **pure NumPy (`numpy>=2.0` only) core**, and **four decentralized biological/physical local rules** that continuously self-organize, quarantine stale/noisy cells, protect proven specialists, compress the active search pool by **~98%**, and resurrect dormant spores on demand during rare queries.
+[日本語版 README (README.ja.md)](README.ja.md) · [Technical Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Browser Simulator](demo/simulator.html)
 
 ---
 
-## Architecture Overview
+## What Is AHS? (The 30-Second Developer Pitch)
 
-Each knowledge cell $i$ carries an **immutable source core** $\mathbf{k}_i$ (stored in an append-only Vault), a **plastic surface receptor** $\mathbf{r}_i$ (in a lightweight dynamic State tier), metabolic **energy** $E_i$, **mycelial tubes** $\{D_{ij}\}$, and **peripheral self-tolerance** memory (`adoption_count`, `home_query_vec`).
+If you have ever built an AI agent or an internal RAG bot, you have probably hit one of three walls:
 
-```mermaid
-flowchart LR
-    Q["Query Pulse (q, B)"] --> P1["1. Cone-Preserving Tangent GS<br/>Multi-Hop Residual Routing"]
-    P1 -->|Canopy transmits| SP["Dormant Spore Vault<br/>(Superbloom Germination)"]
-    SP --> P1
-    P1 --> LLM["Downstream Agent / LLM<br/>(Answer + Citation Weights)"]
-    LLM --> P2["2. Two-Phase Credit Settlement<br/>(Zero Write-LLM Cost)"]
-    P2 -->|Adopted| R1["Receptor Drift + Honesty Spring<br/>+ Clonal Speciation + Home Epitope"]
-    P2 -->|Off-Niche Proven Cell| R2["Peripheral Self-Tolerance<br/>(Zero-Strike Recoil to Core)"]
-    P2 -->|Stale v1 / Cuckoo / Hijacker| R3["3-Strike Immune Quarantine<br/>(Demote to Zero-Rent Spore)"]
-    R1 --> SL["3. Sleep Cycle<br/>(Crowding Rent + Wood-Wide-Web Reflux<br/>+ Multi-Hop Bypass Replay)"]
-    R2 --> SL
-    R3 --> SL
-    SL -.->|Two-Tier Snapshot| ST["Vault (Immutable Cores)<br/>+ State (Dynamic Receptors)"]
-```
+1. **Vector DBs never forget old rules or junk.** Update a policy from `v1` to `v2`, and `v1` keeps showing up in top-`k` forever—polluting your LLM prompt and wasting tokens.
+2. **LLM-based memory extractors (like Mem0) are expensive on write.** Running an LLM to summarize/deduplicate every single ingested message costs tens of thousands of tokens per user—even for memories nobody ever asks about.
+3. **Simple time-decay caches forget rare but critical facts.** If you expire old notes by timestamp, that one disaster-recovery rule from six months ago vanishes right when you need it.
 
-### The Four Local Rules
-1. **Residual Refraction & Adaptive Multi-Hop Subcontracting**: Absorbs the query component matched by cell $i$ and passes the orthogonal tangent residual to complementary neighbors (no redundant top-`k` clones).
-2. **Alluvial Shear Drift, Honesty Spring & Clonal Speciation**: Shifts receptors $\mathbf{r}_i$ toward real query phrasing while an elastic restoring force toward immutable $\mathbf{k}_i$ prevents hallucination drift; polysemous high-strain cells split into specialized daughter clones with exact energy conservation.
-3. **Immune Quarantine + Peripheral Self-Tolerance & Superbloom Spores**: Unproven noise stubs and superseded `v1` documents lose energy and are quarantined into zero-rent dormant `SPORE`s after 3 strikes, while proven off-niche specialists recoil safely without collateral strikes ([Issue #31](docs/issue31_autoimmune_fix.md)). Dormant spores remain permanently recoverable when an under-covered "Black Swan" query pierces the active canopy.
-4. **Mycelial Reflux & Sleep Bypass Replay**: Active multi-hop chains reinforce conductive tubes and reflux energy to foundational upstream knowledge; periodic `sleep()` cycles mint direct shortcut bypasses (`A -> C`) and prune weak noise links.
+**AHS solves all three with zero write-time LLM calls and zero heavy dependencies (only `numpy>=2.0`).**
+
+| What You Get | Why It Matters in Practice |
+| :--- | :--- |
+| **$0 write-time LLM cost** | `mem.remember(text)` just embeds and stores—no LLM calls on ingestion (`12.6×` fewer total tokens than write-LLM extraction on single-shot LongMemEval). |
+| **Self-cleaning prompts (`87–96%` clean slots)** | Outdated `v1` docs and noisy stubs that keep showing up without being cited automatically retire themselves—no manual re-indexing or delete scripts. |
+| **`~98%` smaller active index (`~1–3 ms` on CPU)** | Cold memories automatically move to a zero-cost archive, so everyday queries scan only `1–2%` of your data—**226× faster** than full-corpus Hybrid + Cross-Encoder reranking, with no GPU required. |
+| **Never permanently loses rare facts** | When a rare "Black Swan" question isn't answered by the active pool, matching archived memories wake right back up on demand. |
+| **Adapts to how users actually phrase questions** | Search vectors gently drift toward real user wording while staying tethered to the original source text (so they adapt without hallucinating). |
 
 ---
 
-## Installation
+## 5-Line Quickstart
 
-AHS's core engine—including its OpenAI and Gemini REST adapters—depends **only on `numpy>=2.0`** (zero external SDK dependencies).
-
-```bash
-# Using uv (recommended)
-uv sync
-
-# Or standard pip (editable install)
-pip install -e .
-
-# Optional extras
-pip install -e ".[dev]"      # pytest & build tools
-pip install -e ".[rerank]"   # HuggingFace / SentenceTransformers cross-encoder rerankers
-pip install -e ".[bench]"    # Full open-weight GPU benchmark suite (Qwen3, ruri-v3, Gemma 4)
-```
-
----
-
-## 5-Line Quickstart (`LivingMemory` / `AgentMemory`)
-
-Runs completely offline out of the box (no API keys required):
+Works completely offline out of the box (no API keys required):
 
 ```python
 from ahs import LivingMemory  # alias: AgentMemory
@@ -81,51 +42,90 @@ mem = LivingMemory()  # or LivingMemory(embedder="openai")
 mem.remember("API rate limit v1: 60 req/min.", memory_id="rate_v1")
 mem.remember("API rate limit v2 (supersedes v1): 300 req/min.", memory_id="rate_v2")
 hits = mem.recall("What is the current API rate limit?")
-mem.feedback(hits, adopted=["rate_v2"])  # rewards v2, applies immune strike to stale v1
-mem.sleep()                              # metabolic rent + sleep bypass consolidation
+mem.feedback(hits, adopted=["rate_v2"])  # rewards v2, strikes stale v1
+mem.sleep()                              # cleans up clutter & builds shortcuts
 ```
 
-Persist and reload anytime using the two-tier Vault + State store:
+Save and reload anytime (immutable raw docs and lightweight dynamic state are stored in two separate tiers):
 
 ```python
 mem.save("./my_agent_memory")
 reloaded = LivingMemory.load("./my_agent_memory")  # pass embedder="openai" if saved with OpenAI
 ```
 
-Run the included examples:
+### Install & Try the Demo in 10 Seconds
 
 ```bash
-# Zero-API-key full lifecycle demo (revision culling, specialist protection, sleep, persistence)
+# Install (core depends ONLY on numpy>=2.0; OpenAI/Gemini use Python stdlib)
+uv sync                    # or: pip install -e .
+
+# Run the zero-API-key lifecycle demo (watches stale v1 & spam auto-quarantine in 4 turns)
 uv run python examples/quickstart_local.py
 
-# Real OpenAI (text-embedding-3-small + gpt-4o-mini) agent memory demo
+# Or try with real OpenAI (text-embedding-3-small + gpt-4o-mini)
 export OPENAI_API_KEY="sk-..."
 uv run python examples/agent_memory_openai.py
 ```
 
-### CLI Usage (`ahs`)
+Optional extras: `pip install -e ".[dev]"` (tests & wheel build), `".[rerank]"` (cross-encoder rerankers), `".[bench]"` (open-weight GPU benchmarks).
+
+### CLI (`ahs`)
 
 ```bash
-# Ingest Markdown/text files without building a centralized index
 uv run ahs --store .ahs_store ingest docs/
-
-# Query with citation-based credit assignment (use --provider openai or gemini for cloud models)
-uv run ahs --store .ahs_store ask "How do dormant spores trigger superbloom?"
-
-# Run metabolism + sleep bypass replay, and inspect swarm health
+uv run ahs --store .ahs_store ask "How does AHS clean up outdated documents?"
 uv run ahs --store .ahs_store sleep
 uv run ahs --store .ahs_store status
 ```
 
 ---
 
-## Verified Benchmark Highlights
+## How It Works (Without the Academic Jargon)
 
-All results below were measured with **live LLM synthesis (`gpt-4o-mini` or open-weight `google/gemma-4-12B-it`)**, strict zero-leak checks, `read_only` immutability checks, and runtime TLA+ invariant checks (`22/22 PASS`).
+Think of AHS as a **living front desk backed by a deep cold archive**:
 
-### 1. Dynamic Lifecycle Stress Test (`BEIR/SciFact`, 5,183 → 5,353 docs, `N=45` Independent Revisions)
+1. **Two-tier memory (Active Desk vs. Cold Archive)**: Frequently useful memories stay in the tiny active pool (`1–2%` of total docs) for ~1 ms search. Unused memories go to sleep in the cold archive at zero runtime cost.
+2. **Diverse multi-hop recall (`recall`)**: Instead of returning 3 near-duplicate chunks, each hop subtracts what the previous chunk already covered—bringing back complementary pieces of an answer.
+3. **Learn from real citations (`feedback`)**: After your LLM answers a question, you tell AHS which recalled memories were actually used (`adopted=[...]`).
+   - **Helpful memories** gain energy and nudge their search vector slightly toward the user's phrasing (anchored by an elastic restoring force to the immutable original text).
+   - **Outdated or spam memories** that repeatedly claim relevance without getting cited get benched to the cold archive after **3 strikes**.
+   - **No friendly fire**: Proven memories from *other* topics that just happened to appear as secondary candidates recoil safely without taking a strike (*Peripheral Self-Tolerance*).
+4. **On-demand wake-up & overnight cleanup (`sleep`)**: If a rare query doesn't match anything on the active desk, AHS automatically checks the cold archive and wakes up the right memory. Calling `mem.sleep()` periodically trims idle bloat and creates direct shortcuts between memories that are frequently used together.
 
-*With Issue #31 Peripheral Self-Tolerance ([full report](docs/issue31_autoimmune_fix.md)).*
+```mermaid
+flowchart LR
+    Q["User Query"] --> R["1. recall()<br/>Fast 1–2% Active Pool<br/>(Wakes Cold Archive if Needed)"]
+    R --> LLM["Your LLM / Agent<br/>Generates Answer + Citations"]
+    LLM --> F["2. feedback()<br/>Zero Write-LLM Cost"]
+    F -->|Cited| UP["Strengthen & Adapt<br/>(Anchored to Original Text)"]
+    F -->|Wrong Topic Specialist| SAFE["Safe Recoil<br/>(0 Strikes — No Friendly Fire)"]
+    F -->|Stale v1 / Spam| CULL["3-Strike Cleanup<br/>(Move to Zero-Cost Archive)"]
+    UP --> SL["3. sleep()<br/>Trim Clutter & Build Shortcuts"]
+    SAFE --> SL
+    CULL --> SL
+    SL -.-> DISK["Two-Tier Snapshot<br/>Immutable Vault + Dynamic State"]
+```
+
+Want to see the dynamics visually? Open [demo/simulator.html](demo/simulator.html) directly in your browser.
+
+---
+
+## When Should You Use AHS? (Honest Guide)
+
+| Use Case | Best Choice |
+| :--- | :--- |
+| **AI agent long-term memory, evolving wikis, SOP runbooks** (frequent updates, noisy logs, tight latency/token budget, no write-LLM budget) | **AHS [Lean]** (`98%` index compression, `~1–3 ms` CPU latency, `87–96%` clean slots, `$0` write-LLM cost) |
+| **Large-scale evolving enterprise corpora needing both high recall and clean prompts** | **AHS [Lean] + Selective Cross-Encoder Reranker** (only reranks unadapted/woken candidates: `~8×` lower GPU cost than full-corpus Hybrid+Reranker) |
+| **Static document archive that never changes** (one-shot keyword/semantic search) | **Hybrid Search (BM25 + Dense) + Reranker** (no feedback loop needed) |
+| **One-shot cold-start long-dialogue QA with generous write-time LLM budget** | **Write-LLM Memory Extraction (e.g., Mem0)** (pays `~40k` write tokens/user up front for compressed semantic facts) |
+
+---
+
+## Technical Deep Dive: Benchmarks & Formal Verification
+
+All benchmark numbers below were measured with **live LLM synthesis (`gpt-4o-mini` or open-weight `google/gemma-4-12B-it`)**, strict zero-leak train/eval splits, `read_only=True` frozen evaluation, and runtime TLA+ safety checks. Full details and raw JSONs live in [paper/main.pdf](paper/main.pdf), [docs/issue31_autoimmune_fix.md](docs/issue31_autoimmune_fix.md), and [docs/pub_step2_generalization.md](docs/pub_step2_generalization.md).
+
+### 1. Evolving Corpus Stress Test (`BEIR/SciFact`, 5,183 → 5,353 docs, `N=45` Independent Revisions)
 
 | Embedder | System | v2 R@3 | v2 Acc | Stale v1 | Noise | Clean Slot | Index Comp. | Eff. Latency | Ans / 10k Tok |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -139,39 +139,17 @@ All results below were measured with **live LLM synthesis (`gpt-4o-mini` or open
 | **`Qwen3-Emb-4B`** | **AHS [Lean]** | **80.0%** | **73.3%** | **26.7%** | **13.3%** | **86.7%** | **97.9%** | **2.49 ms** | **7.70** |
 | **`Qwen3-Emb-4B`** | **AHS [Full]** | **82.2%** | **75.6%** | **24.4%** | **28.9%** | **82.2%** | **97.9%** | **2.78 ms** | **8.16** |
 
-- **3-Seed Reproducibility (`Qwen3-Embedding-4B`, `N=15` × 3 seeds)**: `AHS [Lean]` reaches **`84.4% ± 3.8` `v2 R@3`** / **`75.6% ± 7.7` `v2 Acc`** / **`91.1%` Clean Slot** / **`9.09` Ans/10k Tok**; `AHS [Lean] + Reranker` reaches **`91.1% ± 7.7` `v2 R@3`** / **`82.2% ± 7.7` `v2 Acc`** / **`93.3%` Clean Slot** / **`9.62` Ans/10k Tok**.
-- **226× lower latency than full-corpus Hybrid+Reranker** (`1.30 ms` vs `293.96 ms`) while closing the `v2 Acc` gap to statistical non-significance (`p = 0.289` on OpenAI `N=45`, `p = 0.125` on Qwen3 `N=45`) and leading `Clean Slot` by **`+33` to `+45 pt`** (`p < 0.0001`).
+- **3-Seed Reproducibility (`Qwen3-Embedding-4B`, `N=15` × 3 seeds)**: `AHS [Lean]` reaches **`84.4% ± 3.8` `v2 R@3`** / **`75.6% ± 7.7` `v2 Acc`** / **`91.1%` Clean Slot** / **`9.09` Ans/10k Tok**; `AHS [Lean] + Reranker` reaches **`91.1% ± 7.7` `v2 R@3`** / **`9.62` Ans/10k Tok**.
+- **Severe Vocabulary Drift (Step 3a)**: `AHS Closed-Loop` reaches **`66.9%` Recall@5** vs. **`47.5%`** for `Hybrid + Reranker` (**`+19.4 pt`**) and **`19.4%`** for `BM25 + Dense`.
 
-### 2. External Public Benchmarks (`LongMemEval-S` & Japanese 100% Open-Weight `JQaRA`)
+### 2. External Benchmarks (`LongMemEval-S` & 100% Open-Weight Japanese `JQaRA`)
 
-*Full tables and statistical tests in [docs/pub_step2_generalization.md](docs/pub_step2_generalization.md).*
-
-- **`LongMemEval-S` (60q, Cold-Start, 3,200-char session cap)**:
-  - `AHS [Cone-Tangent GS]` matches `Hybrid + Reranker` (`28.3%` QA Acc vs `21.7%` Static Top-K, Bootstrap `p = 0.036*`) at **`0.75 ms/q`** (**1,044× faster** than `783.27 ms/q`) and **`3,267` total tokens/q** (**12.6× cheaper** than `Mem0-Style`'s `41,118` tokens/q with `47.3` write-LLM calls/user, though `Mem0-Style` achieves higher `51.7%` single-shot cold-start QA accuracy by paying that write-time LLM summarization cost).
-- **Japanese `JQaRA` (4,988 docs, 100% Open-Weight: `ruri-v3-310m` + `ruri-v3-reranker-310m` + `Gemma 4 12B`, zero commercial APIs)**:
-  - `AHS [Lean]` achieves **`84.0%` `v2 R@3`**, ties `Hybrid + Reranker` on **`76.0%` `v2 Acc`** (vs `52.0%` Static Top-K, `12.0%` MemoryBank), reaches **`74.7%` Clean Slot** (vs `32.0%` Hybrid+Reranker, `p < 0.0001`), **`93.3%` Black Swan recovery** (vs `0.0%` MemoryBank), **`98.8%` index compression**, and **`100.0%` strict JSON citation compliance** on `Gemma 4 12B`.
+- **`LongMemEval-S` (60q, Cold-Start, 3,200-char session cap)**: `AHS [Cone-Tangent GS]` ties `Hybrid + Reranker` (`28.3%` QA Acc vs. `21.7%` Static Top-K) at **`0.75 ms/q`** (**1,044× faster**) and **`3,267` total tokens/q** (**12.6× cheaper** than `Mem0-Style`'s `41,118` tok/q with `47.3` write-LLM calls/user; `Mem0-Style` reaches `51.7%` single-shot QA Acc by paying that write-time cost).
+- **Japanese `JQaRA` (4,988 docs, 100% Open-Weight: `ruri-v3-310m` + `Gemma 4 12B`, zero commercial APIs)**: `AHS [Lean]` ties `Hybrid + Reranker` at **`76.0%` `v2 Acc`** (vs. `52.0%` Static Top-K, `12.0%` MemoryBank), leads Clean Slot (`74.7%` vs. `32.0%`), recovers **`93.3%`** of Black Swan facts (vs. **`0.0%`** for MemoryBank), compresses **`98.8%`**, and achieves **`100.0%` strict JSON citation compliance** on `Gemma 4 12B`.
 
 ### 3. Formal Verification (`TLA+ / TLC2`)
 
-The core state machine is formally specified in [specs/AHS_Core.tla](specs/AHS_Core.tla) and exhaustively model-checked on every CI run across 4 configurations:
-
-| TLC2 Config | Scope | States Generated | Distinct States | Result |
-| :--- | :--- | :---: | :---: | :---: |
-| `AHS_Core_PreFix.cfg` | Regression proof (pre-fix semantics) | — | — | Counterexample found (expected) |
-| `AHS_Core_Liveness.cfg` | Safety + Action + Temporal Liveness | 756,209 | 35,364 | **0 errors** |
-| `AHS_Core_Speciation.cfg` | Clonal energy conservation & tube partition | 1,551,583 | 71,943 | **0 errors** |
-| `AHS_Core_Apoptosis.cfg` | 3-Strike apoptosis + peripheral self-tolerance | 617,807 | 56,892 | **0 errors** |
-
----
-
-## When to Use AHS (Honest Positioning)
-
-| Workload | Recommended Choice |
-| :--- | :--- |
-| **Long-running AI agent memory / evolving SOPs & wikis** (frequent revisions, noisy logs, tight latency/token budgets, zero write-LLM budget) | **AHS [Lean]** (98% index compression, ~1–3 ms latency, 87–95% clean context slots, zero write-LLM cost) |
-| **Large-scale evolving corpora needing both high recall and clean slots** | **AHS [Lean] + Reranker** (combines AHS immune pruning with cross-encoder precision at ~6× lower rerank latency than full-corpus Hybrid+Reranker) |
-| **Static, never-updated document archive with one-shot queries** | **Hybrid Search + Reranker** (no online feedback loop needed) |
-| **Cold-start single-question long-dialogue QA with generous write-time LLM budget** | **Write-LLM Memory Extraction (e.g., Mem0)** (pays ~40k write tokens/user up front for compressed semantic facts) |
+The core state machine ([specs/AHS_Core.tla](specs/AHS_Core.tla)) is exhaustively model-checked on every CI run across **2,925,599 states** (`164,199` distinct) with **0 errors**, plus a pre-fix mutation check confirming non-vacuity ([specs/README.md](specs/README.md)).
 
 ---
 
@@ -180,50 +158,49 @@ The core state machine is formally specified in [specs/AHS_Core.tla](specs/AHS_C
 ```text
 .
 ├── LICENSE                        # MIT License
-├── pyproject.toml                 # PEP 621 package metadata & optional extras
-├── README.md                      # English documentation (this file)
-├── README.ja.md                   # Japanese documentation
-├── REPRODUCIBILITY.md             # 1-command reproduction guide (benchmarks & TLA+)
-├── .github/workflows/ci.yml       # Automated Pytest, Wheel build, & TLC2 CI
+├── pyproject.toml                 # PEP 621/639 package metadata & optional extras
+├── README.md                      # English guide (this file)
+├── README.ja.md                   # Japanese guide
+├── REPRODUCIBILITY.md             # 1-command reproduction guide (benchmarks, TLA+, figures, PDF)
+├── .github/workflows/ci.yml       # Automated Pytest, Wheel/CLI build, & TLC2 CI
 ├── examples/
 │   ├── quickstart_local.py        # Zero-API-key 5-line LivingMemory demo
 │   └── agent_memory_openai.py     # Real OpenAI agent memory demo
 ├── demo/
-│   └── simulator.html             # Standalone interactive browser swarm simulator
-├── specs/
-│   ├── AHS_Core.tla               # TLA+ formal specification of core engine
-│   └── AHS_Core_*.cfg             # 4 TLC2 model-checking configurations
+│   └── simulator.html             # Standalone interactive browser simulator
 ├── paper/
-│   ├── main.tex                   # arXiv preprint LaTeX source (Reviewer #2 audited)
-│   ├── main.pdf                   # Compiled preprint PDF (17 pages)
+│   ├── main.tex                   # Technical preprint LaTeX source (published on GitHub)
+│   ├── main.pdf                   # Compiled technical preprint PDF
 │   ├── references.bib             # Verified bibliography (22 entries)
-│   ├── figures/                   # Reproducible PDF/PNG figures from committed JSONs
+│   ├── figures/                   # Reproducible PDF/PNG figures generated from JSONs
 │   └── scripts/generate_figures.py
-├── docs/                          # Architecture doc & Step 1–4 / Pub Step 1–2 / #31 reports & JSONs
-├── src/ahs/
-│   ├── memory.py                  # LivingMemory / AgentMemory 5-line facade
-│   ├── swarm.py                   # Core 4-rule swarm engine + peripheral self-tolerance
-│   ├── models.py                  # KnowledgeCell / QueryPulse / QueryTrace
-│   ├── storage.py                 # Two-tier Vault (immutable) + State (dynamic) store
-│   ├── embeddings.py              # Local hashing + OpenAI + Gemini REST adapters
-│   ├── llm.py                     # Extractive + OpenAI + Gemini citation generators
-│   ├── pipeline.py                # AHSRAGPipeline end-to-end RAG integration
-│   ├── cli.py                     # `ahs` command-line interface
-│   └── benchmarks/                # Reproducible benchmark & statistical test suite
+├── specs/                         # TLA+ formal specification & 4 TLC2 configs
+├── docs/                          # Architecture doc, benchmark reports, & raw JSON artifacts
+├── src/ahs/                       # Pure-NumPy core engine, LivingMemory API, & CLI
 └── tests/                         # Unit, API, benchmark, and TLA+ invariant fuzz tests
 ```
 
 ---
 
+## Research Collaboration & Attribution
+
+This project and its accompanying technical preprint ([paper/main.pdf](paper/main.pdf)) are published openly on GitHub as an independent research effort.
+
+- **Human Author (`redwell`)**: Conceived the core cross-disciplinary ideas, research hypotheses, biological/physical analogies, evaluation priorities, and project direction.
+- **AI Research & Engineering Collaborators (`Gemini Neon` & `Gemini Carbon`)**: Collaborated on mathematical formalization, engine implementation, TLA+/TLC2 formal verification, benchmark engineering, independent adversarial reviews, and drafting the technical preprint.
+
+All code, TLA+ proofs, benchmark JSONs, and figures are open-sourced for full independent verification.
+
 ## Citation
 
-If you use AHS in research or production, please cite the preprint ([paper/main.pdf](paper/main.pdf)):
+If you reference this project or its GitHub technical preprint ([paper/main.pdf](paper/main.pdf)):
 
 ```bibtex
 @misc{redwell2026ahs,
   title={Alluvial Holobiont Swarm: Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees},
   author={redwell},
   year={2026},
+  note={Independent technical preprint published on GitHub (developed in collaboration with Google Gemini Neon and Gemini Carbon)},
   howpublished={\url{https://github.com/redwell/alluvial-holobiont-swarm}}
 }
 ```
