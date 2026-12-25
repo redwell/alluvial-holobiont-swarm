@@ -44,6 +44,8 @@ _CONFIG_KEYS = (
     "probation_breakthrough_margin",
     "competitive_displacement",
     "displacement_threshold",
+    "immune_niche_overlap",
+    "home_epitope_threshold",
     "max_energy",
     "germination_threshold",
     "max_germinate_per_pulse",
@@ -171,6 +173,8 @@ class SwarmSnapshotStore:
                 "delta_energy": round(float(c.delta_energy), 6),
                 "shear_strain": round(float(c.shear_strain), 6),
                 "rejection_count": int(c.rejection_count),
+                "adoption_count": int(c.adoption_count),
+                "home_core_affinity": round(float(c.home_core_affinity), 6),
             }
             for c in cells_ordered
         ]
@@ -189,16 +193,24 @@ class SwarmSnapshotStore:
             receptors = np.vstack([c.receptor_vec for c in cells_ordered]).astype(np.float32, copy=False)
             mean_shears = np.vstack([c.mean_shear_vec for c in cells_ordered]).astype(np.float32, copy=False)  # type: ignore[misc]
             dipoles = np.vstack([c.strain_dipole for c in cells_ordered]).astype(np.float32, copy=False)  # type: ignore[misc]
+            home_queries = np.vstack(
+                [
+                    c.home_query_vec if c.home_query_vec is not None else np.zeros(dim, dtype=np.float32)
+                    for c in cells_ordered
+                ]
+            ).astype(np.float32, copy=False)
         else:
             receptors = np.empty((0, dim), dtype=np.float32)
             mean_shears = np.empty((0, dim), dtype=np.float32)
             dipoles = np.empty((0, dim), dtype=np.float32)
+            home_queries = np.empty((0, dim), dtype=np.float32)
 
         tmp_npz = self.state_dir / "receptors_tmp.npz"
         save_kwargs: Dict[str, np.ndarray] = {
             "receptors": receptors,
             "mean_shears": mean_shears,
             "dipoles": dipoles,
+            "home_queries": home_queries,
         }
         if swarm._explicit_cone_axis is not None:
             save_kwargs["explicit_cone_axis"] = np.asarray(swarm._explicit_cone_axis, dtype=np.float32)
@@ -239,6 +251,11 @@ class SwarmSnapshotStore:
             receptors = s_npz["receptors"]
             mean_shears = s_npz["mean_shears"]
             dipoles = s_npz["dipoles"]
+            home_queries = s_npz["home_queries"] if "home_queries" in s_npz.files else None
+            if home_queries is not None and home_queries.shape != receptors.shape:
+                raise ValueError(
+                    f"Corrupted snapshot: home_queries shape {home_queries.shape} != receptors shape {receptors.shape}"
+                )
             if "explicit_cone_axis" in s_npz.files and s_npz["explicit_cone_axis"].size > 0:
                 axis = np.asarray(s_npz["explicit_cone_axis"], dtype=np.float32).copy()
                 swarm._validate_dim(int(axis.shape[0]))
@@ -251,6 +268,8 @@ class SwarmSnapshotStore:
             rej_count = max(0, int(c_meta.get("rejection_count", 0)))
             raw_energy = float(c_meta.get("energy", 0.0))
             raw_delta = float(c_meta.get("delta_energy", 0.0))
+            raw_adopt = max(0, int(c_meta.get("adoption_count", 0)))
+            raw_haff = float(c_meta.get("home_core_affinity", -1.0))
             # Enforce SporePurityInv and ActiveChronicOffenderInv on legacy/corrupted snapshots
             is_spore = (
                 c_state == CellState.SPORE
@@ -261,6 +280,12 @@ class SwarmSnapshotStore:
             eff_state = CellState.SPORE if is_spore else CellState.ACTIVE
             eff_energy = 0.0 if is_spore else min(raw_energy, swarm.max_energy)
             eff_delta = 0.0 if (is_spore or not math.isfinite(raw_delta)) else max(0.0, raw_delta)
+            eff_hq = (
+                None
+                if (is_spore or home_queries is None or (raw_adopt == 0 and raw_haff == -1.0))
+                else home_queries[idx]
+            )
+            eff_haff = -1.0 if (is_spore or eff_hq is None or not math.isfinite(raw_haff)) else raw_haff
             cell = KnowledgeCell(
                 cell_id=str(c_meta["cell_id"]),
                 content=origins_text[oid],
@@ -275,6 +300,9 @@ class SwarmSnapshotStore:
                 delta_energy=eff_delta,
                 shear_strain=0.0 if is_spore else float(c_meta.get("shear_strain", 0.0)),
                 rejection_count=rej_count,
+                adoption_count=0 if is_spore else raw_adopt,
+                home_query_vec=eff_hq,
+                home_core_affinity=eff_haff,
                 mean_shear_vec=None if is_spore else mean_shears[idx],
                 strain_dipole=None if is_spore else dipoles[idx],
             )

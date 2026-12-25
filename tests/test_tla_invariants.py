@@ -23,12 +23,18 @@ def _assert_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
         assert cell.energy >= 0.0, f"Negative energy on {cid}: {cell.energy}"
         assert cell.energy <= swarm.max_energy + 1e-6, f"Energy exceeds MAX_ENERGY on {cid}: {cell.energy} > {swarm.max_energy}"
         assert cell.rejection_count >= 0, f"Negative rejection_count on {cid}"
+        assert cell.adoption_count >= 0, f"Negative adoption_count on {cid}"
 
         if cell.state == CellState.SPORE:
-            # SporePurityInv: SPORE has zero energy, zero delta_energy, zero outgoing tubes, and zero incoming tubes
+            # SporePurityInv: SPORE has zero energy, zero delta_energy, zero tolerance state, and zero tubes
             assert cell.energy == 0.0, f"SporePurityInv violated: SPORE {cid} has energy={cell.energy}"
             assert cell.delta_energy == 0.0, (
                 f"SporePurityInv violated: SPORE {cid} has delta_energy={cell.delta_energy}"
+            )
+            assert cell.adoption_count == 0, f"SporePurityInv violated: SPORE {cid} has adoption_count={cell.adoption_count}"
+            assert cell.home_query_vec is None, f"SporePurityInv violated: SPORE {cid} retains home_query_vec"
+            assert cell.home_core_affinity == -1.0, (
+                f"SporePurityInv violated: SPORE {cid} has home_core_affinity={cell.home_core_affinity}"
             )
             assert not cell.tubes, f"SporePurityInv violated: SPORE {cid} has outgoing tubes={cell.tubes}"
             for other_id, other in swarm.cells.items():
