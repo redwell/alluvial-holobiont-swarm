@@ -132,7 +132,9 @@ flowchart LR
 
 全評価で **実 LLM（`gpt-4o-mini` またはオープンウェイト `google/gemma-4-12B-it`）** を使用し、Zero-Leak = 0・`read_only` 不変性・TLA+ ランタイム不変条件を全件検証しています。詳細な数式・統計検定・生 JSON は [paper/main.pdf](paper/main.pdf)・[docs/issue31_autoimmune_fix.md](docs/issue31_autoimmune_fix.md)・[docs/pub_step2_generalization.md](docs/pub_step2_generalization.md) を参照してください。
 
-### 1. 動的ライフサイクル耐久テスト（`BEIR/SciFact` 5,183→5,353 文書, `N=45` 独立改訂）
+### 1. 動的ライフサイクル耐久テスト（`BEIR/SciFact` 5,183→5,353 文書, `N=45` 独立改訂 / **回答生成 LLM: `gpt-4o-mini`**）
+
+*同一の回答生成 LLM（`gpt-4o-mini`）のもと、商用 Embedding（OpenAI `text-embedding-3-small`）とオープンウェイト Embedding（`Qwen/Qwen3-Embedding-4B`）の 2 系統を比較した結果です。*
 
 | Embedding | システム | 最新版発見 (`v2 R@3`) | 最新版正答 (`v2 Acc`) | 旧版混入 (`v1`) | ノイズ (`Noise`) | 清浄度 (`Clean Slot`) | インデックス圧縮 | 実効遅延 | 効率 (`Ans/10k Tok`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -146,13 +148,14 @@ flowchart LR
 | **`Qwen3-Emb-4B`** | **AHS [Lean]** | **80.0%** | **73.3%** | **26.7%** | **13.3%** | **86.7%** | **97.9%** | **2.49 ms** | **7.70** |
 | **`Qwen3-Emb-4B`** | **AHS [Full]** | **82.2%** | **75.6%** | **24.4%** | **28.9%** | **82.2%** | **97.9%** | **2.78 ms** | **8.16** |
 
-- **3 シード再現性 (`Qwen3-Embedding-4B`, `N=15` × 3 シード)**: `AHS [Lean]` が **`84.4% ± 3.8` (`v2 R@3`) / `75.6% ± 7.7` (`v2 Acc`) / `91.1%` Clean Slot / `9.09` Ans/10k Tok**、`AHS [Lean] + Reranker` が **`91.1% ± 7.7` (`v2 R@3`) / `9.62` Ans/10k Tok** を達成。
-- **重度語彙ドリフト（Step 3a）**: 言い回しが大きく変わる環境で `AHS Closed-Loop` が **`66.9%` Recall@5** を記録し、`Hybrid + Reranker`（`47.5%`）を **`+19.4pt`**、`BM25 + Dense`（`19.4%`）を大幅に上回りました。
+- **小型オープンウェイト LLM（`google/gemma-4-12B-it` nf4, 英語 `N=15`）**: [Pub Step 1](docs/pub_step1_sota_baselines.md) にて `Gemma 4 12B` 単体で **JSON 引用遵守率 `99.0%`**（`300/303`）を記録し、`AHS [Lean]` が **`v2 Acc = 80.0%`**（Static Top-K `66.7%` / MemoryBank `40.0%`）、**ノイズ `0.0%`**、**清浄度 `93.3%`** を達成（全件 `Hybrid + Reranker` は清浄度 `55.6%` の一方 `v2 Acc = 86.7%` で `+1` 問上回る）。
+- **3 シード再現性（Embedding `Qwen3-Embedding-4B` ＋ LLM `gpt-4o-mini`, `N=15` × 3 シード）**: `AHS [Lean]` が **`84.4% ± 3.8` (`v2 R@3`) / `75.6% ± 7.7` (`v2 Acc`) / `91.1%` Clean Slot / `9.09` Ans/10k Tok**、`AHS [Lean] + Reranker` が **`91.1% ± 7.7` (`v2 R@3`) / `9.62` Ans/10k Tok** を達成。
+- **重度語彙ドリフト（Step 3a, LLM `gpt-4o-mini`）**: 言い回しが大きく変わる環境で `AHS Closed-Loop` が **`66.9%` Recall@5** を記録し、`Hybrid + Reranker`（`47.5%`）を **`+19.4pt`**、`BM25 + Dense`（`19.4%`）を大幅に上回りました。
 
 ### 2. 外部公認ベンチマーク（`LongMemEval-S` & 日本語完全オープンウェイト `JQaRA`）
 
-- **`LongMemEval-S`（60問・単発コールドスタート）**: `AHS [Cone-Tangent GS]` は `Hybrid + Reranker` と同等の正答率（`28.3%` vs Static Top-K `21.7%`）を **1,044 倍高速（0.75 ms）** かつ **`Mem0-Style` 比 12.6 倍の低トークン（3,267 vs 41,118 tok/q、書き込み LLM 0 回）** で達成（なお書き込み時 LLM 要約コストを払う `Mem0-Style` の単発コールドスタート QA 正答率は `51.7%`）。
-- **日本語 `JQaRA`（4,988文書・完全オープンウェイト `ruri-v3-310m` + `ruri-v3-reranker-310m` + `Gemma 4 12B`）**: 商用 API ゼロで `AHS [Lean]` が **`v2 Acc = 76.0%`**（`Hybrid + Reranker` とタイ）, **`Clean Slot = 74.7%`**（`+42.7pt`）, **希少知識回復 `93.3%`**（MemoryBank は `0.0%`）, **`Gemma 4 12B` JSON 引用遵守率 `100.0%`** を達成。
+- **`LongMemEval-S`（60問・単発コールドスタート / Embedding `text-embedding-3-small` ＋ LLM `gpt-4o-mini`）**: `AHS [Cone-Tangent GS]` は `Hybrid + Reranker` と同等の正答率（`28.3%` vs Static Top-K `21.7%`）を **1,044 倍高速（0.75 ms）** かつ **`Mem0-Style` 比 12.6 倍の低トークン（3,267 vs 41,118 tok/q、書き込み LLM 0 回）** で達成（なお書き込み時 LLM 要約コストを払う `Mem0-Style` の単発コールドスタート QA 正答率は `51.7%`）。
+- **日本語 `JQaRA`（4,988文書・完全オープンウェイト：Embedding `ruri-v3-310m` ＋ Reranker `ruri-v3-reranker-310m` ＋ LLM `Gemma 4 12B`）**: 商用 API ゼロで `AHS [Lean]` が **`v2 Acc = 76.0%`**（`Hybrid + Reranker` とタイ）, **`Clean Slot = 74.7%`**（`+42.7pt`）, **希少知識回復 `93.3%`**（MemoryBank は `0.0%`）, **`Gemma 4 12B` JSON 引用遵守率 `100.0%`** を達成。
 
 ### 3. TLA+ / TLC2 形式検証
 

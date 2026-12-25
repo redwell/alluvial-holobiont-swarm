@@ -125,7 +125,9 @@ Want to see the dynamics visually? Open [demo/simulator.html](demo/simulator.htm
 
 All benchmark numbers below were measured with **live LLM synthesis (`gpt-4o-mini` or open-weight `google/gemma-4-12B-it`)**, strict zero-leak train/eval splits, `read_only=True` frozen evaluation, and runtime TLA+ safety checks. Full details and raw JSONs live in [paper/main.pdf](paper/main.pdf), [docs/issue31_autoimmune_fix.md](docs/issue31_autoimmune_fix.md), and [docs/pub_step2_generalization.md](docs/pub_step2_generalization.md).
 
-### 1. Evolving Corpus Stress Test (`BEIR/SciFact`, 5,183 → 5,353 docs, `N=45` Independent Revisions)
+### 1. Evolving Corpus Stress Test (`BEIR/SciFact`, 5,183 → 5,353 docs, `N=45` Revisions; **Synthesis LLM: `gpt-4o-mini`**)
+
+*Compares two **embedding models** (commercial OpenAI `text-embedding-3-small` vs. open-weight `Qwen/Qwen3-Embedding-4B`) under the same live `gpt-4o-mini` synthesis LLM.*
 
 | Embedder | System | v2 R@3 | v2 Acc | Stale v1 | Noise | Clean Slot | Index Comp. | Eff. Latency | Ans / 10k Tok |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -139,13 +141,14 @@ All benchmark numbers below were measured with **live LLM synthesis (`gpt-4o-min
 | **`Qwen3-Emb-4B`** | **AHS [Lean]** | **80.0%** | **73.3%** | **26.7%** | **13.3%** | **86.7%** | **97.9%** | **2.49 ms** | **7.70** |
 | **`Qwen3-Emb-4B`** | **AHS [Full]** | **82.2%** | **75.6%** | **24.4%** | **28.9%** | **82.2%** | **97.9%** | **2.78 ms** | **8.16** |
 
-- **3-Seed Reproducibility (`Qwen3-Embedding-4B`, `N=15` × 3 seeds)**: `AHS [Lean]` reaches **`84.4% ± 3.8` `v2 R@3`** / **`75.6% ± 7.7` `v2 Acc`** / **`91.1%` Clean Slot** / **`9.09` Ans/10k Tok**; `AHS [Lean] + Reranker` reaches **`91.1% ± 7.7` `v2 R@3`** / **`9.62` Ans/10k Tok**.
-- **Severe Vocabulary Drift (Step 3a)**: `AHS Closed-Loop` reaches **`66.9%` Recall@5** vs. **`47.5%`** for `Hybrid + Reranker` (**`+19.4 pt`**) and **`19.4%`** for `BM25 + Dense`.
+- **Small Open-Weight LLM (`google/gemma-4-12B-it`, nf4, `N=15` English)**: On [Pub Step 1](docs/pub_step1_sota_baselines.md), `Gemma 4 12B` reaches **`99.0%` strict JSON citation compliance** (`300/303`), and `AHS [Lean]` achieves **`80.0%` `v2 Acc`** (vs. `66.7%` Static Top-K, `40.0%` MemoryBank), **`0.0%` noise**, and **`93.3%` Clean Slot** (full-corpus `Hybrid + Reranker` edges `86.7%` by `+1` question at `55.6%` Clean Slot).
+- **3-Seed Reproducibility (`Qwen3-Embedding-4B` + `gpt-4o-mini`, `N=15` × 3 seeds)**: `AHS [Lean]` reaches **`84.4% ± 3.8` `v2 R@3`** / **`75.6% ± 7.7` `v2 Acc`** / **`91.1%` Clean Slot** / **`9.09` Ans/10k Tok**; `AHS [Lean] + Reranker` reaches **`91.1% ± 7.7` `v2 R@3`** / **`9.62` Ans/10k Tok**.
+- **Severe Vocabulary Drift (Step 3a, `gpt-4o-mini`)**: `AHS Closed-Loop` reaches **`66.9%` Recall@5** vs. **`47.5%`** for `Hybrid + Reranker` (**`+19.4 pt`**) and **`19.4%`** for `BM25 + Dense`.
 
 ### 2. External Benchmarks (`LongMemEval-S` & 100% Open-Weight Japanese `JQaRA`)
 
-- **`LongMemEval-S` (60q, Cold-Start, 3,200-char session cap)**: `AHS [Cone-Tangent GS]` ties `Hybrid + Reranker` (`28.3%` QA Acc vs. `21.7%` Static Top-K) at **`0.75 ms/q`** (**1,044× faster**) and **`3,267` total tokens/q** (**12.6× cheaper** than `Mem0-Style`'s `41,118` tok/q with `47.3` write-LLM calls/user; `Mem0-Style` reaches `51.7%` single-shot QA Acc by paying that write-time cost).
-- **Japanese `JQaRA` (4,988 docs, 100% Open-Weight: `ruri-v3-310m` + `Gemma 4 12B`, zero commercial APIs)**: `AHS [Lean]` ties `Hybrid + Reranker` at **`76.0%` `v2 Acc`** (vs. `52.0%` Static Top-K, `12.0%` MemoryBank), leads Clean Slot (`74.7%` vs. `32.0%`), recovers **`93.3%`** of Black Swan facts (vs. **`0.0%`** for MemoryBank), compresses **`98.8%`**, and achieves **`100.0%` strict JSON citation compliance** on `Gemma 4 12B`.
+- **`LongMemEval-S` (60q, Cold-Start, `text-embedding-3-small` + `gpt-4o-mini`, 3,200-char session cap)**: `AHS [Cone-Tangent GS]` ties `Hybrid + Reranker` (`28.3%` QA Acc vs. `21.7%` Static Top-K) at **`0.75 ms/q`** (**1,044× faster**) and **`3,267` total tokens/q** (**12.6× cheaper** than `Mem0-Style`'s `41,118` tok/q with `47.3` write-LLM calls/user; `Mem0-Style` reaches `51.7%` single-shot QA Acc by paying that write-time cost).
+- **Japanese `JQaRA` (4,988 docs, 100% Open-Weight: Embedder `ruri-v3-310m` + LLM `Gemma 4 12B`, zero commercial APIs)**: `AHS [Lean]` ties `Hybrid + Reranker` at **`76.0%` `v2 Acc`** (vs. `52.0%` Static Top-K, `12.0%` MemoryBank), leads Clean Slot (`74.7%` vs. `32.0%`), recovers **`93.3%`** of Black Swan facts (vs. **`0.0%`** for MemoryBank), compresses **`98.8%`**, and achieves **`100.0%` strict JSON citation compliance** on `Gemma 4 12B`.
 
 ### 3. Formal Verification (`TLA+ / TLC2`)
 
