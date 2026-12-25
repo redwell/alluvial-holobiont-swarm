@@ -1,4 +1,4 @@
-"""Reproducible figure generation for the AHS arXiv preprint (`paper/figures/`).
+"""Reproducible figure generation for the AHS technical preprint (`paper/figures/`).
 
 Reads 100% of plotted values, significance stars, and callout annotations directly from
 committed benchmark JSON artifacts:
