@@ -40,19 +40,34 @@ class CachedEmbedder(Embedder):
 
     def __init__(
         self,
-        inner: Embedder,
+        inner: Embedder | None,
         cache_path: str | Path,
         *,
         batch_size: int = 64,
         max_retries: int = 3,
         checkpoint_every_batches: int = 10,
+        model_id: str | None = None,
+        dim: int | None = None,
+        query_prefix: str | None = None,
+        doc_prefix: str | None = None,
     ) -> None:
+        if inner is None and (not model_id or dim is None):
+            raise ValueError("CachedEmbedder requires inner or explicit (model_id, dim) for replay-only mode")
         self.inner = inner
         self.cache_path = Path(cache_path)
         self.batch_size = batch_size
         self.max_retries = max_retries
         self.checkpoint_every_batches = max(1, checkpoint_every_batches)
-        self.model_id = _embedder_model_id(inner)
+        self.model_id = model_id if model_id is not None else _embedder_model_id(inner)  # type: ignore[arg-type]
+        self._dim = int(dim) if dim is not None else inner.dim  # type: ignore[union-attr]
+        self._explicit_query_prefix = query_prefix
+        self._explicit_doc_prefix = doc_prefix
+        if inner is not None:
+            self._query_prefix = inner.format_query("") if query_prefix is None else query_prefix
+            self._doc_prefix = inner.format_document("") if doc_prefix is None else doc_prefix
+        else:
+            self._query_prefix = "" if query_prefix is None else query_prefix
+            self._doc_prefix = "" if doc_prefix is None else doc_prefix
 
         self._vectors: Dict[str, np.ndarray] = {}
         self.cache_hits: int = 0
@@ -63,7 +78,17 @@ class CachedEmbedder(Embedder):
 
     @property
     def dim(self) -> int:
-        return self.inner.dim
+        return self._dim
+
+    def format_query(self, text: str) -> str:
+        if self.inner is not None:
+            return self.inner.format_query(text)
+        return f"{self._query_prefix}{text}" if self._query_prefix else text
+
+    def format_document(self, text: str) -> str:
+        if self.inner is not None:
+            return self.inner.format_document(text)
+        return f"{self._doc_prefix}{text}" if self._doc_prefix else text
 
     def _load_cache(self) -> None:
         if not self.cache_path.exists():
@@ -75,6 +100,24 @@ class CachedEmbedder(Embedder):
                     raise ValueError(
                         f"Cache model mismatch at {self.cache_path}: "
                         f"expected '{self.model_id}', found '{saved_model_id}'"
+                    )
+            if "query_prefix" in npz.files:
+                saved_qp = str(npz["query_prefix"].item())
+                if self.inner is None and self._explicit_query_prefix is None:
+                    self._query_prefix = saved_qp
+                elif saved_qp != self._query_prefix:
+                    raise ValueError(
+                        f"Cache query_prefix mismatch at {self.cache_path}: "
+                        f"expected {self._query_prefix!r}, found {saved_qp!r}"
+                    )
+            if "doc_prefix" in npz.files:
+                saved_dp = str(npz["doc_prefix"].item())
+                if self.inner is None and self._explicit_doc_prefix is None:
+                    self._doc_prefix = saved_dp
+                elif saved_dp != self._doc_prefix:
+                    raise ValueError(
+                        f"Cache doc_prefix mismatch at {self.cache_path}: "
+                        f"expected {self._doc_prefix!r}, found {saved_dp!r}"
                     )
             keys = list(npz["keys"])
             mat = npz["vectors"]
@@ -104,6 +147,8 @@ class CachedEmbedder(Embedder):
             np.savez(
                 tmp_path,
                 model_id=np.asarray(self.model_id),
+                query_prefix=np.asarray(self._query_prefix),
+                doc_prefix=np.asarray(self._doc_prefix),
                 keys=np.asarray(ordered_keys, dtype="U32"),
                 vectors=mat,
             )
@@ -165,6 +210,11 @@ class CachedEmbedder(Embedder):
         return np.vstack(rows).astype(np.float32, copy=False)
 
     def _embed_batch_with_retry(self, batch: Sequence[str]) -> np.ndarray:
+        if self.inner is None:
+            raise RuntimeError(
+                f"Embedding cache miss ({len(batch)} texts) for '{self.model_id}' at {self.cache_path} "
+                "with inner=None (replay-only mode)."
+            )
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             try:
