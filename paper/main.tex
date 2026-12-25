@@ -1,0 +1,502 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\newtheorem{definition}{Definition}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\inner}[2]{\langle #1, #2 \rangle}
+\newcommand{\R}{\mathbb{R}}
+
+\title{\textbf{Alluvial Holobiont Swarm: Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees}}
+
+\author{
+  redwell \\
+  Independent Researcher \\
+  \texttt{https://github.com/redwell/alluvial-holobiont-swarm}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Long-running LLM agents and continuously updated enterprise knowledge bases face a three-way dilemma in external memory design. Static retrieval-augmented generation (RAG) and cross-encoder rerankers accumulate superseded policies and noisy stubs without forgetting, polluting context slots and incurring hundreds of milliseconds of rerank latency; write-time LLM memory extractors (e.g., Mem0-style pipelines) invoke an LLM on every ingested session ($\sim 40\text{k}+$ write tokens/user); and naive time-decay memories (e.g., Ebbinghaus curves) permanently lose rare ``Black Swan'' facts. We present \textbf{Alluvial Holobiont Swarm (AHS)}, a decentralized, pure-NumPy memory and retrieval engine that operates with \emph{zero write-time LLM calls}. Each knowledge cell couples an immutable source core $\vect{k}_i$ with a plastic surface receptor $\vect{r}_i$, metabolic energy $E_i$, mycelial shortcut tubes, and peripheral self-tolerance state. Queries route through cone-preserving tangent Gram--Schmidt residual hops and settle post-answer citation credit via four local rules: alluvial receptor drift bounded by an honesty spring, 3-strike active immune quarantine with peripheral self-tolerance (preventing cross-topic collateral eviction), canopy--spore tiering with on-demand superbloom resurrection, and sleep bypass consolidation. We formally model the entire state machine in \textbf{TLA+} and exhaustively model-check $2{,}925{,}599$ states ($164{,}199$ distinct) across three TLC2 configurations with zero safety or liveness violations, plus a mutation proof of non-vacuity. Across live-LLM evaluations (\texttt{gpt-4o-mini} and open-weight \texttt{Gemma~4~12B}) spanning \textsc{BEIR/SciFact} ($N{=}45$ revisions across OpenAI and \texttt{Qwen3-Embedding-4B}, plus 3-seed stability), \textsc{HotpotQA}, \textsc{LongMemEval-S} (60q), and 100\% open-weight Japanese \textsc{JQaRA} (\texttt{ruri-v3-310m} + \texttt{Gemma~4~12B}), AHS compresses the active search pool by \textbf{97.9--99.1\%}, runs \textbf{226$\times$ faster} than full-corpus Hybrid+Reranker ($1.30\text{ ms}$ vs.\ $293.96\text{ ms}$), improves revised-$v_2$ recall by \textbf{$+15.6$ to $+26.7\text{ pt}$} on statistically significant variants ($+13.4\text{ pt}$ on OpenAI Full; $p < 0.05$--$0.005$), maintains \textbf{86.7--95.6\%} clean context slots for \texttt{AHS [Lean]} on English $N{=}45$ and \textbf{74.7--80.0\%} on Japanese \textsc{JQaRA} (vs.\ 18.7--50.4\% for static/hybrid baselines), retains \textbf{83.9--103.7\%} of full-scan Static Top-$K$ recall on dormant Black Swan facts (up to \textbf{107.4\%} with selective reranking, vs.\ 0.0--64.1\% parity for Ebbinghaus decay), outperforms Hybrid+Reranker by \textbf{$+19.4\text{ pt}$} under severe vocabulary drift, and reduces total tokens on \textsc{LongMemEval-S} by \textbf{12.6$\times$} relative to write-LLM extraction. Code, TLA+ specs, and benchmark caches are open-sourced under the MIT license.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Retrieval-Augmented Generation (RAG)~\cite{lewis2020rag} and external agent memory architectures allow Large Language Models (LLMs) to operate over private, evolving corpora without expensive parametric fine-tuning. Yet in realistic long-horizon deployments---such as evolving software runbooks, corporate wikis, and persistent personal assistants---existing memory paradigms suffer from three structural failure modes:
+
+\begin{enumerate}
+  \item \textbf{Context Pollution \& Unbounded Index Growth in Static RAG.} Dense vector search, BM25+Dense hybrid fusion~\cite{cormack2009rrf}, and cross-encoder rerankers~\cite{chen2024bgem3} treat every ingested chunk as permanently active. As superseded versions ($v_1 \to v_2$) and low-value logs accumulate, obsolete statements and keyword-stuffed ``cuckoo'' stubs continually occupy top-$k$ prompt slots (leaving only $24$--$50\%$ clean slots in our $N{=}45$ dynamic tests) while cross-encoder inference scales linearly with candidate pools ($>200\text{ ms/q}$).
+  \item \textbf{Prohibitive Write-Time LLM Cost in Extraction Memories.} Agentic memory frameworks such as Mem0~\cite{chhikara2025mem0}, A-MEM~\cite{xu2025amem}, and graph-extraction RAG~\cite{gutierrez2024hipporag,gutierrez2025hipporag2} shift maintenance work to ingestion time by prompting an LLM to extract facts, entities, or relational links on every write. While effective for single-shot cold-start summarization, write-time extraction consumes tens of thousands of LLM tokens per user even for documents that may never be queried.
+  \item \textbf{Catastrophic Forgetting in Naive Time-Decay Memories.} Recency weighting and Ebbinghaus forgetting curves such as MemoryBank~\cite{zhong2024memorybank} decay infrequently accessed memories purely as a function of wall-clock age. Without feedback-grounded credit assignment or an on-demand resurrection path, newly injected noise is reinforced by spurious hits while rare but mission-critical ``Black Swan'' knowledge is permanently buried ($0$--$50\%$ recall across primary dynamic tracks, collapsing to $0\%$ in dense Japanese space).
+\end{enumerate}
+
+We propose \textbf{Alluvial Holobiont Swarm (AHS)}, a decentralized memory architecture that resolves all three failure modes with \textbf{zero write-time LLM calls} and a pure-\texttt{NumPy} runtime core. Rather than relying on a centralized re-indexer or write-time summarizer, AHS treats each memory cell as an autonomous homeostatic unit that splits identity from routing: an \emph{immutable source core} $\vect{k}_i$ preserves exact factual provenance, while a \emph{plastic surface receptor} $\vect{r}_i$, metabolic energy $E_i$, conductive mycelial tubes, and immune tolerance state adapt strictly from downstream answer citations that the agent already produces.
+
+Our main contributions are fivefold:
+\begin{itemize}
+  \item \textbf{Zero-Write-LLM Dual-Vector Homeostatic Architecture (\S\ref{sec:method}).} We formulate cone-preserving tangent Gram--Schmidt multi-hop routing for anisotropic neural embeddings~\cite{ethayarajh2019anisotropy}, adaptive canopy absorption saturation (Rule~1b), honesty-spring-bounded receptor plasticity with energy-conserving clonal speciation, and canopy--spore tiering with superbloom resurrection.
+  \item \textbf{Peripheral Immune Self-Tolerance (\S\ref{sec:tolerance}).} We diagnose \emph{Autoimmune Collateral Quarantine} in dense multi-topic workloads---where proven $v_2$ specialists are accidentally evicted by cross-topic multi-hop rejections---and introduce a zero-oracle, domain-agnostic tangent niche tolerance shield with home-epitope revocation and Hop-0 anti-hijack exclusion, lifting $N{=}45$ revised recall by $+15.6$ to $+26.7\text{ pt}$ on statistically significant variants ($+13.4\text{ pt}$ on OpenAI Full) across commercial and open-weight embeddings.
+  \item \textbf{Exhaustive TLA+ / TLC2 Formal Verification (\S\ref{sec:formal}).} We specify the concurrent two-phase retrieval, credit settlement, metabolism, speciation, and sleep-replay engine in TLA+~\cite{lamport2002tla} and model-check $2.93\text{M}$ states across three configurations with zero errors, paired with a pre-fix mutation counterexample proving non-vacuity.
+  \item \textbf{Comprehensive Live-LLM Empirical Evaluation (\S\ref{sec:experiments}).} We evaluate AHS against Static Top-$K$, Recency, Graph+MMR, BM25+Dense RRF, Hybrid+\texttt{bge-reranker-v2-m3}, MemoryBank, and Mem0-style extraction across \textsc{BEIR/SciFact}, \textsc{HotpotQA}, \textsc{LongMemEval-S}, and 100\% open-weight Japanese \textsc{JQaRA} (\texttt{ruri-v3-310m} + \texttt{Gemma~4~12B}), with paired bootstrap, exact McNemar, and Wilcoxon tests.
+  \item \textbf{Hybrid Tiered Deployment Guidelines \& Open-Source Release (\S\ref{sec:architecture}).} We derive concrete operational boundaries---including a 3-tier AHS + selective-reranker hybrid that cuts GPU reranking by $\sim 8\times$ while avoiding static-reranker interference under vocabulary drift---and release the MIT-licensed package with a 5-line \texttt{LivingMemory} API and automated CI.
+\end{itemize}
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+Table~\ref{tab:related} situates AHS among contemporary RAG and agent-memory paradigms.
+
+\begin{table*}[t]
+\centering
+\caption{Taxonomy comparing AHS with representative RAG and LLM agent-memory systems. ``Zero Write-LLM'' indicates ingestion requires no LLM calls; ``Formal Safety'' denotes machine-checked state-machine invariants.}
+\label{tab:related}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{System / Paradigm} & \textbf{Zero Write-LLM} & \textbf{Active Index Comp.} & \textbf{Vocab Drift} & \textbf{Stale/Noise Culling} & \textbf{Rare-Fact Recovery} & \textbf{Formal Safety} \\
+\midrule
+Static Top-$K$ / BM25+RRF~\cite{lewis2020rag,cormack2009rrf} & Yes & No (0\%) & Static & No & High (full scan) & No \\
+Hybrid + Cross-Encoder~\cite{chen2024bgem3} & Yes & No (0\%) & Static & Partial (rerank) & High (full scan) & No \\
+Graph + MMR~\cite{carbonell1998mmr} & Yes & No (0\%) & Static & Diversity only & High & No \\
+MemoryBank (Ebbinghaus)~\cite{zhong2024memorybank} & Partial & Decay only & No & Age-only & Poor (forgets) & No \\
+HippoRAG / HippoRAG~2~\cite{gutierrez2024hipporag,gutierrez2025hipporag2} & No (KG extract) & Graph index & Static KG & No & Graph PPR & No \\
+Mem0 / A-MEM~\cite{chhikara2025mem0,xu2025amem} & No (LLM write) & Fact merge & Re-write & LLM-driven & Merged facts & No \\
+SleepGate~\cite{sleepgate2026} & No (tagger/gate) & KV eviction & Conflict tag & Proactive interf. & Evicted & No \\
+\midrule
+\textbf{AHS (Ours)} & \textbf{Yes (0 calls)} & \textbf{Yes (98--99\%)} & \textbf{Plastic $\vect{r}_i$} & \textbf{3-Strike + Tol.} & \textbf{Superbloom} & \textbf{TLA+ / TLC2} \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\paragraph{Hybrid Search, Diversity, and Cross-Encoder Reranking.}
+Reciprocal Rank Fusion (RRF)~\cite{cormack2009rrf} combines sparse BM25 with dense embeddings, while Maximal Marginal Relevance (MMR)~\cite{carbonell1998mmr} penalizes redundancy. Multilingual cross-encoders such as \texttt{bge-reranker-v2-m3}~\cite{chen2024bgem3} and \texttt{ruri-v3}~\cite{tsukagoshi2024ruri} substantially boost single-shot recall, and strong open-weight embedders such as \texttt{Qwen3-Embedding-4B}~\cite{zhang2025qwen3embedding} improve dense representations. However, all static retrieval pipelines lack an online memory lifecycle: superseded $v_1$ records remain top-ranked whenever lexical overlap is high, and cross-encoder inference costs scale linearly with candidate pool size.
+
+\paragraph{Write-Time LLM Memory and Neuro-Inspired Consolidation.}
+HippoRAG~\cite{gutierrez2024hipporag} and HippoRAG~2~\cite{gutierrez2025hipporag2} combine LLM-extracted knowledge graphs with Personalized PageRank to emulate hippocampal indexing. Mem0~\cite{chhikara2025mem0} and A-MEM~\cite{xu2025amem} employ LLMs during ingestion to extract, deduplicate, and link atomic memory notes. SleepGate~\cite{sleepgate2026} resolves proactive interference in KV caches via conflict-aware temporal tagging and sleep micro-cycles. By contrast, AHS requires \emph{zero} LLM invocations on ingestion and operates exclusively on lightweight unit-vector geometry and energy homeostasis driven by post-answer citations.
+
+\paragraph{Time-Decay Memory and Agent Memory Benchmarks.}
+MemoryBank~\cite{zhong2024memorybank} models forgetting via Ebbinghaus retention curves, which we directly benchmark under matched half-life parameters (\S\ref{sec:experiments}). Recently, LongMemEval~\cite{wu2024longmemeval}, MemoryAgentBench~\cite{hu2025memoryagentbench}, and the billion-token EnterpriseSaga benchmark~\cite{enterprisesaga2026} have highlighted knowledge updates, multi-session synthesis, and selective forgetting as core agent challenges. We evaluate on LongMemEval-S directly in \S\ref{sec:longmemeval} and position EnterpriseSaga (18 months, 12 enterprise systems, 1.2B tokens) as a primary target for v2 distributed-scale evaluation (\S\ref{sec:limitations}).
+
+\paragraph{Biophysical and Formal Foundations.}
+AHS draws mathematical structure from embedding anisotropy~\cite{ethayarajh2019anisotropy}, adaptive Physarum transport networks~\cite{tero2010physarum}, competitive niche exclusion, and peripheral immune tolerance, while grounding all state transitions in TLA+ formal specification~\cite{lamport2002tla} to prevent concurrency and lifecycle invariant drift.
+
+% ============================================================================
+\section{Method: Alluvial Holobiont Swarm}
+\label{sec:method}
+
+Let $\mathcal{S}^{d-1} = \{\vect{v} \in \R^d : \norm{\vect{v}}_2 = 1\}$ denote the unit hypersphere of normalized text embeddings. An AHS memory contains a set of cells $\mathcal{C}$, partitioned into an \emph{active canopy} $\mathcal{C}_{\text{act}}$ (low-latency search pool) and a \emph{dormant spore bank} $\mathcal{C}_{\text{sp}}$ (zero maintenance cost). Each cell $i \in \mathcal{C}$ stores:
+\begin{equation}
+  c_i = \big(o_i,\; \vect{k}_i,\; \vect{r}_i,\; E_i,\; \Delta E_i,\; \{D_{ij}\},\; \sigma_i,\; \vect{d}_i,\; \rho_i,\; a_i,\; \vect{h}_i,\; \alpha_i\big),
+\end{equation}
+where $o_i$ is the immutable origin document identifier, $\vect{k}_i \in \mathcal{S}^{d-1}$ is the immutable source core vector (persisted in an append-only \emph{Vault}), $\vect{r}_i \in \mathcal{S}^{d-1}$ is the plastic surface receptor (persisted in a lightweight dynamic \emph{State} tier), $E_i \in [0, E_{\max}]$ is metabolic energy with vitality $\Delta E_i$, $D_{ij} \ge 0$ are directed mycelial tube conductances, $\sigma_i$ and $\vect{d}_i$ track shear strain and bipolar dipole for clonal speciation, $\rho_i \in \mathbb{N}_0$ is the immune rejection count, and $(a_i, \vect{h}_i, \alpha_i)$ are peripheral self-tolerance statistics (adoption count, home-query EMA centroid, and home-core affinity).
+
+\subsection{Cone-Preserving Tangent GS Multi-Hop Routing \& Canopy--Spore Tiering}
+
+Dense neural embeddings occupy a narrow anisotropic cone around a global mean direction $\vect{\mu} \in \mathcal{S}^{d-1}$~\cite{ethayarajh2019anisotropy}. Let $\operatorname{norm}(\vect{x}) \triangleq \vect{x} / \norm{\vect{x}}_2$ denote unit normalization. Naive Gram--Schmidt orthogonalization ($\vect{q}' \propto \vect{q} - \inner{\vect{q}}{\vect{k}_i}\vect{k}_i$) strips away $\vect{\mu}$ and ejects residual queries out of the semantic manifold. To preserve manifold geometry, we define the \emph{tangent unit projection} orthogonal to $\vect{\mu}$:
+\begin{equation}
+  \vect{\tau}(\vect{v}; \vect{\mu}) = \frac{\vect{v} - \inner{\vect{v}}{\vect{\mu}}\vect{\mu}}{\norm{\vect{v} - \inner{\vect{v}}{\vect{\mu}}\vect{\mu}}_2} \quad (\text{when denominator} > 10^{-6}, \text{ else } \vect{v}).
+\end{equation}
+Given an incoming query pulse $(\vect{q}^{(0)}, B^{(0)})$, let $c_0 = \inner{\vect{q}^{(0)}}{\vect{\mu}}$ and $\vect{q}_{\perp}^{(0)} = \vect{q}^{(0)} - c_0\vect{\mu}$. Hop~$t \in \{0,\dots,K{-}1\}$ scores active candidates $i \in \mathcal{C}_{\text{act}}$ (excluding previously visited origins $o_i$) using receptor alignment modulated by vitality ($\beta_E \ge 0$) and upstream mycelial tube conductance ($\beta_D \ge 0$, with $D_{p,i} \triangleq 0$ at $t{=}0$):
+\begin{equation}
+  s_t(i) = \max\!\big(0, \inner{\vect{q}^{(t)}}{\vect{r}_i}\big) \cdot \Big(1 + \beta_E \sqrt{\tfrac{E_i}{E_{\max}}}\Big) \cdot \big(1 + \beta_D D_{p,i}\big).
+\end{equation}
+After selecting winner $i_t$, we append the tangent projection of its immutable core $\vect{k}_{i_t}$ to a cumulative orthonormal tangent Gram--Schmidt basis $\{\vect{b}_s\}_{s=0}^{t}$ (each $\vect{b}_s \perp \vect{\mu}$), project $\vect{q}_{\perp}^{(0)}$ orthogonal to all visited cores, preserve tangent energy against cone dominance via norm rescaling when $\norm{\vect{\tau}_{\text{res}}}_2 > 0.08$, and blend with damping $\eta \in [0,1]$:
+\begin{equation}
+  \begin{aligned}
+    \vect{\tau}_{\text{res}} &= \vect{q}_{\perp}^{(0)} - \sum_{s=0}^{t} \inner{\vect{q}_{\perp}^{(0)}}{\vect{b}_s}\vect{b}_s, \qquad
+    \tilde{\vect{\tau}}_{\text{res}} = \begin{cases}
+      \vect{\tau}_{\text{res}} \cdot \frac{\norm{\vect{q}_{\perp}^{(0)}}_2}{\norm{\vect{\tau}_{\text{res}}}_2} & \text{if } \norm{\vect{\tau}_{\text{res}}}_2 > 0.08, \\
+      \vect{\tau}_{\text{res}} & \text{otherwise},
+    \end{cases} \\
+    \vect{q}^{(t+1)} &= \operatorname{norm}\!\Big( c_0\vect{\mu} + (1 - \eta)\vect{q}_{\perp}^{(0)} + \eta\tilde{\vect{\tau}}_{\text{res}} \Big).
+  \end{aligned}
+\end{equation}
+
+\paragraph{Canopy Permeability \& Superbloom Germination.}
+Let $\theta_{\text{opaque}} = \max(\theta_{\text{canopy}}, \min(0.85, \theta_{\text{germ}} + m_{\text{trans}}))$ be the opaque canopy threshold. A vital, trusted active cell ($\Delta E_i \ge \gamma_{\text{vit}} E_i$ and $\rho_i = 0$) with $\inner{\vect{q}^{(0)}}{\vect{r}_i} \ge \theta_{\text{opaque}}$ \emph{absorbs} the query, shielding the dormant spore bank so routine queries execute exclusively on the compressed active pool ($\sim 1$--$2\%$ of the corpus). Conversely, when a rare ``Black Swan'' query finds no opaque vital canopy match, sunlight \emph{transmits} to $\mathcal{C}_{\text{sp}}$: dormant spores with $\rho_j < \rho_{\text{quar}}$ (non-quarantined) and $\inner{\vect{q}^{(0)}}{\vect{k}_j} \ge \theta_{\text{germ}}$ germinate on demand (\emph{superbloom}) while respecting the per-origin active clone cap.
+
+\paragraph{Rule 1b: Adaptive Canopy Absorption Saturation.}
+When Hop~$0$ achieves a decisive, trusted match above $\theta_{\text{stop}}$ with a clear margin over Hop~$1$, routing terminates early to prevent redundant trailing hops from diluting LLM prompt precision and inflating token costs. All routing supports a strict \texttt{read\_only=True} evaluation mode that mutates zero swarm state.
+
+\subsection{Two-Phase Credit Settlement, Receptor Plasticity, and Immune Quarantine}
+\label{sec:tolerance}
+
+AHS separates retrieval (\texttt{propose\_chain}) from state mutation (\texttt{settle\_feedback}). After the downstream LLM synthesizes an answer using candidate trace $\mathcal{T} = (p_0,\dots,p_{m-1})$, it returns continuous citation weights $w_i \in [0, 1]$ (parsed from strict JSON citations).
+
+\paragraph{Adoption Path ($w_i > 0.05$).}
+Adopted cells receive an energy payout $\pi_i > 0$ (bounded by $E_{\max}$), decrement rejection history via \emph{gradual forgiveness} $\rho_i \leftarrow \max(0, \rho_i - 1)$, increment $a_i \leftarrow a_i + 1$, and update their home-query centroid $\vect{h}_i$:
+\begin{equation}
+  \vect{h}_i \leftarrow \begin{cases}
+    \vect{q}^{(0)} & \text{if } \vect{h}_i = \varnothing \text{ or } \inner{\vect{q}^{(0)}}{\vect{k}_i} > \alpha_i + 0.03, \\
+    \operatorname{norm}(0.7\,\vect{h}_i + 0.3\,\vect{q}^{(0)}) & \text{if } \alpha_i - 0.05 \le \inner{\vect{q}^{(0)}}{\vect{k}_i} \le \alpha_i + 0.03, \\
+    \vect{h}_i & \text{otherwise},
+  \end{cases}
+\end{equation}
+updating $\alpha_i \leftarrow \max(\alpha_i, \inner{\vect{q}^{(0)}}{\vect{k}_i})$. The surface receptor then updates under three forces---\emph{alluvial query attraction} toward cell $i$'s hop query $\vect{q}_{\text{hop}} = \vect{q}^{(\text{idx})}$ with learning rate $\eta_{\text{drift}}$, \emph{Gause competitive repulsion} $\lambda_{\text{gause}}\vect{u}_{\text{rep}}$ away from nearby active rivals, and an \emph{honesty spring} $\lambda_{\text{hon}}$ anchored to immutable $\vect{k}_i$:
+\begin{equation}
+  \vect{r}_i' = \operatorname{norm}\!\Big( \vect{r}_i + \eta_{\text{drift}} \pi_i (\vect{q}_{\text{hop}} - \vect{r}_i) - \lambda_{\text{gause}} \vect{u}_{\text{rep}} - \lambda_{\text{hon}} (\vect{r}_i - \vect{k}_i) \Big).
+\end{equation}
+Whenever an adopted cell exhibits high energy ($E_i \ge E_{\text{split}}$) and persistent bipolar shear strain ($\sigma_i \ge \sigma_{\text{split}}$ across conflicting query contexts), it undergoes \textbf{mitotic clonal speciation}: splitting into two daughter cells with receptors $\operatorname{norm}(\vect{r}_i \pm \delta_{\text{split}}\hat{\vect{d}}_i)$, exact energy conservation $E_p' = E_c' = E_i / 2$, disjoint mycelial tube partitioning, and inherited peripheral tolerance state $(a_i, \vect{h}_i, \alpha_i)$.
+
+\paragraph{Peripheral Immune Self-Tolerance \& 3-Strike Active Apoptosis ($w_i \le 0.05$).}
+A naive 3-strike rejection rule causes \emph{Autoimmune Collateral Quarantine} in dense multi-topic corpora ($N{=}45$): our failure trace analysis showed that $11/16$ OpenAI and $13/19$ Qwen3 misses on $N{=}45$ were legitimate, repeatedly adopted $v_2$ specialists ($2$--$10$ prior adoptions) killed solely by unrelated Hop-1/2 rejections where tangent niche overlap with the winner was low (median $0.21$--$0.27$), compared to true stale $v_1$ rivals (median $0.77$).
+
+To eliminate collateral eviction without any labels or oracle heuristics, a rejected cell ($w_i \le 0.05$) at hop index $\text{idx}$ is classified as a \emph{false claimant} iff $\text{FalseClaimant}(i) \equiv (\text{idx} = 0) \lor \text{GermSpore}_i \lor \max(\inner{\vect{q}^{(\text{idx})}}{\vect{r}_i}, \inner{\vect{q}^{(0)}}{\vect{r}_i}) \ge \theta_{\text{opaque}}$ (sparing weak non-germinated Hop-1+ bystanders). For each rejected false claimant, let $\mathcal{W} = \{j \in \mathcal{T} : w_j > 0.05\}$ be the trace winners and define:
+\begin{align}
+  \text{OnHome}(i) &\iff \vect{h}_i \neq \varnothing \;\land\; \inner{\vect{q}^{(0)}}{\vect{h}_i} \ge \tau_{\text{home}} \quad (\tau_{\text{home}} = 0.82), \\
+  \text{SameNiche}(i, \mathcal{W}) &\iff \exists j \in \mathcal{W} : \inner{\vect{\tau}(\vect{k}_i;\vect{\mu})}{\vect{\tau}(\vect{k}_j;\vect{\mu})} \ge \tau_{\text{niche}} \quad (\tau_{\text{niche}} = 0.68), \\
+  \text{VitalTol}(i) &\iff a_i \ge 1 \;\land\; E_i > 0 \;\land\; \Delta E_i \ge \gamma_{\text{vit}} E_i.
+\end{align}
+If $\text{OnHome}(i)$ holds, the cell failed on its own home topic (e.g., it is now a superseded $v_1$ policy), so tolerance is immediately revoked ($a_i \leftarrow 0$). Otherwise, cell $i$ receives \textbf{off-niche specialist protection} if and only if:
+\begin{equation}
+  \begin{aligned}
+    \text{OffNiche}(i) \iff\; & (\neg\text{GermSpore}_i) \land \text{VitalTol}(i) \land (\neg\text{OnHome}(i)) \\
+    &\land (\neg\text{SameNiche}(i,\mathcal{W})) \land \text{NoHijack}(i,\mathcal{W}),
+  \end{aligned}
+\end{equation}
+where $\text{NoHijack}(i,\mathcal{W}) \equiv (\text{idx} > 0 \land |\mathcal{W}| > 0) \lor (\text{idx} = 0 \land |\mathcal{W}| = 0 \land \inner{\vect{q}^{(0)}}{\vect{k}_i} < \theta_{\text{opaque}})$. Crucially, $\text{NoHijack}$ blocks a single-hallucination rogue cuckoo from sitting at Hop~0 ahead of a true downstream winner with impunity. Protected off-niche specialists recoil their receptor back toward $\vect{k}_i$ ($\vect{r}_i \leftarrow \operatorname{norm}(\vect{r}_i + \min(1, 2.5\lambda_{\text{hon}})(\vect{k}_i - \vect{r}_i))$) with \emph{zero} strike increment or energy loss. All non-protected false claimants increment $\rho_i \leftarrow \rho_i + 1$, incur escalating penalty $c_{\text{rej}}\cdot\rho_i$, and immediately sporulate (resetting $E_i{=}0, a_i{=}0, \vect{h}_i{=}\varnothing, D_{i\cdot}{=}0, D_{\cdot i}{=}0$) upon germination failure, $E_i \le 0$, or $\rho_i \ge 3$ (3-strike active apoptosis). Separately, active rivals occupying the identical semantic core niche as a winner ($\inner{\vect{k}_j}{\vect{k}_w} > \theta_{\text{disp}}$) lose energy via non-quarantining Gause competitive displacement.
+
+\subsection{Mycelial Reflux, Crowding Rent, and Sleep Bypass Replay}
+
+Consecutive adopted hops $(u, v)$ reinforce directed mycelial conductance $D_{uv}$ using a Hill-type superlinear update inspired by \emph{Physarum polycephalum}~\cite{tero2010physarum} subject to per-cell capacity and degree caps. During periodic \texttt{sleep()} cycles: (i) bounded Wood-Wide-Web reflux transfers a conserved fraction of energy upstream to foundational prerequisite cells; (ii) crowding rent decays idle cells and demotes $E_i \le 0$ cells to zero-rent dormant spores; and (iii) high-flux multi-hop chains $A \to B \to C$ consolidate direct shortcut bypass tubes $D_{AC}$ while weak noise tubes are pruned.
+
+\begin{figure}[t]
+\centering
+\fbox{%
+\begin{minipage}{0.96\textwidth}
+\small
+\textbf{Algorithm 1: Two-Phase AHS Memory Lifecycle (\texttt{recall} $\to$ \texttt{feedback} $\to$ \texttt{sleep})}\\[2pt]
+\hrule\vspace{4pt}
+\textbf{Require:} Active canopy $\mathcal{C}_{\text{act}}$, dormant spores $\mathcal{C}_{\text{sp}}$, query $\vect{q}^{(0)}$, cone axis $\vect{\mu}$.
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+  \item \textbf{Phase 1 (Routing):} Compute active canopy coverage; if $\max_{i \in \mathcal{C}_{\text{act}}^{\text{vital}}} \inner{\vect{q}^{(0)}}{\vect{r}_i} < \theta_{\text{opaque}}$, germinate matching non-quarantined spores ($\rho_j < \rho_{\text{quar}}$, $\inner{\vect{q}^{(0)}}{\vect{k}_j} \ge \theta_{\text{germ}}$).
+  \item Execute up to $K$ cone-preserving tangent-GS hops (stopping early under Rule~1b saturation) to emit trace $\mathcal{T} = (p_0,\dots,p_{m-1})$.
+  \item Synthesize downstream LLM answer from $\mathcal{T}$ and parse citation weights $\{w_i\}_{i \in \mathcal{T}}$.
+  \item \textbf{Phase 2 (Credit Settlement):} Let $\mathcal{W} = \{j \in \mathcal{T} : w_j > 0.05\}$. For each proposal $p_{\text{idx}}$ with cell $i \in \mathcal{T}$:
+  \begin{itemize}\setlength{\itemsep}{1pt}
+    \item \emph{If $w_i > 0.05$ (Adopted):} Reward $E_i$, apply gradual forgiveness $\rho_i \leftarrow \max(0, \rho_i{-}1)$, increment $a_i$, update home centroid $\vect{h}_i$, drift $\vect{r}_i$ under honesty spring $\lambda_{\text{hon}}$, and check mitotic clonal speciation.
+    \item \emph{Else if cell $i$ is a false claimant:} If $\text{OnHome}(i)$, revoke tolerance ($a_i \leftarrow 0$). If $\text{OffNiche}(i)$ holds, recoil $\vect{r}_i$ toward $\vect{k}_i$ with zero strike and zero energy penalty; otherwise increment $\rho_i \leftarrow \rho_i{+}1$, deduct penalty $c_{\text{rej}}\rho_i$, and sporulate if germinated spore, $E_i \le 0$, or $\rho_i \ge 3$.
+  \end{itemize}
+  \item Apply Gause competitive displacement to core-overlapping rivals; reinforce mycelial tubes along $\mathcal{W}$.
+  \item \textbf{Phase 3 (Periodic Sleep):} Reflux energy upstream, apply crowding rent / sporulation, mint direct $A{\to}C$ bypasses, and prune weak tubes.
+\end{enumerate}
+\end{minipage}}
+\end{figure}
+
+% ============================================================================
+\section{Formal Verification with TLA+ / TLC2}
+\label{sec:formal}
+
+Because AHS interleaves two-phase credit settlement, on-demand spore germination, mitotic speciation, competitive displacement, and sleep metabolism, subtle state-corrupting races can violate memory safety (for example, settling a delayed trace onto a cell that already sporulated during an interleaved metabolism cycle, or leaving dangling mycelial tubes pointing to dormant spores). We formally model the complete AHS core engine in \texttt{specs/AHS\_Core.tla}~\cite{lamport2002tla}, including the Issue~\#31 peripheral self-tolerance state \texttt{trusted $\in [\text{CELLS} \to \text{BOOLEAN}]$} and the Hop-0 anti-hijack guard (\texttt{neutral1 $\Rightarrow \neg$adopt2}).
+
+\paragraph{Checked Properties.}
+We verify seven safety invariants: \texttt{TypeOK}, \texttt{SporePurityInv} (requiring every \texttt{SPORE} to have $E{=}0$, $\neg\texttt{trusted}$, and zero incoming or outgoing tubes), \texttt{NoSelfOrSiblingLoopsInv}, \texttt{TubeCapacityAnd\-DegreeInv}, \texttt{ActiveCloneCapInv}, \texttt{NoPhantomBypassInv}, and \texttt{ActiveChronic\-OffenderInv} (proving no active cell persists with $\rho \ge 3$). We also verify two action properties (\texttt{ImmuneQuarantineAction} and \texttt{EnergyConservationAction}) and two temporal liveness properties: \texttt{LivenessQuarantine}, $\Box(\text{quarantined} \Rightarrow \Box\text{SPORE})$, and \texttt{LivenessSettlement}, guaranteeing that pending traces eventually settle under weak fairness.
+
+\paragraph{Non-Vacuity Mutation Proof \& Exhaustive Results.}
+To prove our invariants are non-vacuous, \texttt{AHS\_Core\_PreFix.cfg} (\texttt{FIX\_BUGS = FALSE}) reproduces pre-audit interleaving semantics; TLC2 deterministically synthesizes a concrete invariant counterexample at depth~6 (exit code~12). With \texttt{FIX\_BUGS = TRUE}, all three exhaustive configurations complete with \textbf{0 errors} across $2{,}925{,}599$ total states ($164{,}199$ distinct; Table~\ref{tab:tlc}), and every pull request runs all four TLC2 configurations automatically in GitHub Actions CI alongside Python runtime invariant checks (\texttt{verify\_tla\_safety\_invariants}, 100\% pass across all benchmark checkpoints: $22/22$ on \textsc{BEIR/SciFact} tracks and $16/16$ on \textsc{JQaRA} tracks).
+
+\begin{table}[t]
+\centering
+\caption{Exhaustive TLA+ / TLC2 verification results on \texttt{specs/AHS\_Core.tla} (verified on every CI run).}
+\label{tab:tlc}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+\textbf{TLC2 Configuration} & \textbf{Verified Scope} & \textbf{States Gen.} & \textbf{Distinct} & \textbf{Outcome} \\
+\midrule
+\texttt{AHS\_Core\_PreFix.cfg} & Non-vacuity mutation proof (\texttt{FIX\_BUGS=FALSE}) & 511 & 339 & Counterexample (depth 6, exit 12) \\
+\texttt{AHS\_Core\_Liveness.cfg} & Safety + Action + Temporal Liveness (3 origins) & 756,209 & 35,364 & \textbf{0 errors} (depth 19) \\
+\texttt{AHS\_Core\_Speciation.cfg} & Clonal energy conservation \& tube partition ($2{\times}2$) & 1,551,583 & 71,943 & \textbf{0 errors} (depth 20) \\
+\texttt{AHS\_Core\_Apoptosis.cfg} & 3-Strike apoptosis + peripheral tolerance + Liveness & 617,807 & 56,892 & \textbf{0 errors} (depth 40) \\
+\midrule
+\textbf{Total (\texttt{FIX\_BUGS=TRUE})} & \textbf{All 11 Safety, Action, \& Liveness Properties} & \textbf{2,925,599} & \textbf{164,199} & \textbf{0 errors} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+% ============================================================================
+\section{Experiments and Results}
+\label{sec:experiments}
+
+\paragraph{Experimental Rigor and Statistical Protocol.}
+Every benchmark enforces: (i) \textbf{Zero-Leak disjointness} between calibration/training queries and held-out evaluation queries ($0$ overlaps verified programmatically); (ii) \textbf{Out-of-Sample calibration} on separate dev/train splits; (iii) \textbf{Frozen \texttt{read\_only=True} evaluation} verified by pre/post state snapshot hashing; (iv) \textbf{Runtime TLA+ invariant checks} (100\% pass: $22/22$ on \textsc{BEIR/SciFact} tracks; $16/16$ on \textsc{JQaRA} tracks); and (v) \textbf{Live LLM synthesis} (\texttt{gpt-4o-mini} or 4-bit \texttt{google/gemma-4-12B-it}) with paired bootstrap 95\% confidence intervals ($5{,}000$ resamples), exact two-sided McNemar tests for binary metrics, and Wilcoxon signed-rank tests for continuous context cleanliness. Cross-encoder latency uses real GPU timing on \texttt{BAAI/bge-reranker-v2-m3} and \texttt{cl-nagoya/ruri-v3-reranker-310m}. All tables and Figures~\ref{fig:n45}--\ref{fig:ja3seed} are generated directly from committed JSON artifacts in \texttt{docs/}.
+
+\subsection{Dynamic Lifecycle Stress Test ($N{=}45$) and Peripheral Self-Tolerance Ablation}
+\label{sec:n45}
+
+We evaluate a 5,183$\to$5,353-document dynamic corpus derived from \textsc{BEIR/SciFact}~\cite{thakur2021beir,wadden2020scifact} containing three interleaved cohorts: Routine ($R{=}20$), Independent Policy Revisions ($N{=}45$, each introducing a revised $v_2$ superseding $v_1$ plus keyword-stuffed cuckoo noise stubs), and dormant Black Swan topics ($\text{BS}{=}25$). Table~\ref{tab:n45} and Figure~\ref{fig:n45} compare all baselines and AHS before and after Issue~\#31 Peripheral Self-Tolerance across both commercial OpenAI \texttt{text-embedding-3-small} and open-weight \texttt{Qwen/Qwen3-Embedding-4B}~\cite{zhang2025qwen3embedding}.
+
+\begin{table*}[t]
+\centering
+\caption{Dynamic lifecycle benchmark on \textsc{BEIR/SciFact} ($N{=}45$ independent revisions, live \texttt{gpt-4o-mini}). \emph{Before \#31} denotes 3-strike immunity without peripheral self-tolerance; \emph{After \#31} adds tangent niche tolerance. Stars denote paired bootstrap significance vs.\ each variant's own Before-\#31 baseline ($^{*}p<0.05$, $^{**}p<0.01$); bold denotes column-best per panel. On \texttt{AHS [Lean]+Reranker} only, $1.2\%$ ($113/9{,}283$) of newly surfaced pairs were absent from the offline BGE cache and used fallback $0.0$; \texttt{AHS [Lean]} and \texttt{AHS [Full]} invoke no reranker (0 fallbacks).}
+\label{tab:n45}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+\textbf{System} & \textbf{v2 R@3} & \textbf{v2 Acc} & \textbf{Stale v1} & \textbf{Noise} & \textbf{Clean} & \textbf{BS R@3} & \textbf{Comp.} & \textbf{Lat (ms)} & \textbf{Ans/10k} \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel A: OpenAI \texttt{text-embedding-3-small} ($d=1536$, $N=45$)}}} \\
+Static Top-$K$ Vector RAG & 64.4\% & 60.0\% & 31.1\% & 97.8\% & 25.9\% & 62.0\% & 0.0\% & 1.06 & 8.38 \\
+Recency-Weighted RAG & 64.4\% & 60.0\% & 15.6\% & 100.0\% & 25.9\% & 62.0\% & 0.0\% & \textbf{1.02} & \textbf{9.56} \\
+Static Graph + MMR ($\lambda{=}0.7$) & 66.7\% & 62.2\% & \textbf{2.2\%} & 100.0\% & 32.6\% & 60.0\% & 0.0\% & 3.46 & 9.51 \\
+BM25 + Dense Hybrid (RRF) & 64.4\% & 60.0\% & 24.4\% & 100.0\% & 24.4\% & \textbf{64.0\%} & 0.0\% & 6.99 & 8.87 \\
+Hybrid + Reranker (\texttt{bge-v2-m3}) & \textbf{88.9\%} & \textbf{84.4\%} & 33.3\% & 66.7\% & 50.4\% & 58.0\% & 0.0\% & 293.96 & 9.06 \\
+MemoryBank (Ebbinghaus) & 26.7\% & 22.2\% & \textbf{2.2\%} & 100.0\% & 10.4\% & 36.0\% & 0.0\% & 1.04 & 5.14 \\
+\cmidrule{1-10}
+AHS [Lean] \emph{(Before \#31)} & 64.4\% & 62.2\% & 17.8\% & 4.4\% & 92.6\% & 52.0\% & \textbf{98.4\%} & 1.07 & 6.10 \\
+AHS [Full] \emph{(Before \#31)} & 64.4\% & 60.0\% & 17.8\% & 4.4\% & 92.6\% & 52.0\% & \textbf{98.4\%} & 1.11 & 6.40 \\
+AHS [Lean] + Reranker \emph{(Before \#31)} & 64.4\% & 62.2\% & 20.0\% & 2.2\% & 92.6\% & 58.0\% & \textbf{98.4\%} & 44.57 & 6.49 \\
+AHS [Lean] \emph{(After \#31)} & 80.0\%$^{*}$ & 75.6\% & 13.3\% & 4.4\% & 94.1\% & 52.0\% & 98.3\% & 1.30 & 9.15 \\
+AHS [Full] \emph{(After \#31)} & 77.8\% & 73.3\% & 11.1\% & 8.9\% & 93.3\% & 52.0\% & 98.3\% & 1.43 & 8.76 \\
+AHS [Lean] + Reranker \emph{(After \#31)} & 82.2\%$^{**}$ & 77.8\%$^{*}$ & 13.3\% & \textbf{0.0\%} & \textbf{95.6\%} & 58.0\% & 98.3\% & 41.44 & 9.48 \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel B: Open-Weight \texttt{Qwen/Qwen3-Embedding-4B} (Apache 2.0, $N=45$)}}} \\
+Static Top-$K$ Vector RAG & 73.3\% & 68.9\% & 33.3\% & 93.3\% & 31.1\% & \textbf{78.0\%} & 0.0\% & 1.57 & 9.44 \\
+BM25 + Dense Hybrid (RRF) & 64.4\% & 60.0\% & 28.9\% & 97.8\% & 25.2\% & 68.0\% & 0.0\% & 9.07 & 8.65 \\
+Hybrid + Reranker (\texttt{bge-v2-m3}) & \textbf{91.1\%} & \textbf{86.7\%} & 35.6\% & 73.3\% & 49.6\% & 58.0\% & 0.0\% & 294.22 & \textbf{9.53} \\
+MemoryBank (Ebbinghaus) & 35.6\% & 33.3\% & \textbf{11.1\%} & 100.0\% & 14.8\% & 50.0\% & 0.0\% & \textbf{1.51} & 6.87 \\
+\cmidrule{1-10}
+AHS [Lean] \emph{(Before \#31)} & 57.8\% & 53.3\% & 37.8\% & \textbf{0.0\%} & 87.4\% & 70.0\% & \textbf{98.2\%} & 2.36 & 4.89 \\
+AHS [Full] \emph{(Before \#31)} & 55.6\% & 51.1\% & 35.6\% & \textbf{0.0\%} & 88.1\% & 70.0\% & \textbf{98.2\%} & 2.06 & 4.77 \\
+AHS [Lean] + Reranker \emph{(Before \#31)} & 57.8\% & 53.3\% & 28.9\% & \textbf{0.0\%} & \textbf{90.4\%} & 72.0\% & \textbf{98.2\%} & 54.91 & 4.91 \\
+AHS [Lean] \emph{(After \#31)} & 80.0\%$^{**}$ & 73.3\%$^{*}$ & 26.7\% & 13.3\% & 86.7\% & 70.0\% & 97.9\% & 2.49 & 7.70 \\
+AHS [Full] \emph{(After \#31)} & 82.2\%$^{**}$ & 75.6\%$^{**}$ & 24.4\% & 28.9\% & 82.2\% & 70.0\% & 97.9\% & 2.78 & 8.16 \\
+AHS [Lean] + Reranker \emph{(After \#31)} & 80.0\%$^{**}$ & 75.6\%$^{**}$ & 20.0\% & 8.9\% & \textbf{90.4\%} & 72.0\% & 97.9\% & 53.26 & 7.83 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_n45_pareto.pdf}
+  \caption{(a) Peripheral Self-Tolerance (Issue~\#31) eliminates autoimmune collateral eviction on $N{=}45$ revisions across both OpenAI and \texttt{Qwen3-Embedding-4B} ($+15.6$ to $+26.7\text{ pt}$ on statistically significant variants; paired bootstrap $^{*}p{<}0.05$, $^{**}p{<}0.01$). (b) Accuracy vs.\ context cleanliness Pareto frontier on OpenAI $N{=}45$: AHS achieves $93.3$--$95.6\%$ clean slots at $98.3\%$ index compression and $1.3\text{ ms}$ latency.}
+  \label{fig:n45}
+\end{figure*}
+
+\paragraph{Key Findings ($N{=}45$ \& 3-Seed Reproducibility).}
+First, adding peripheral self-tolerance yields large, statistically significant improvements over 3-strike-only AHS: on OpenAI $N{=}45$, \texttt{AHS [Lean]} rises from $64.4\% \to 80.0\%$ \texttt{v2 R@3} ($+15.6\text{ pt}$, bootstrap $p{=}0.046$, exact McNemar $p{=}0.0654$), \texttt{AHS [Full]} rises $+13.4\text{ pt}$ ($64.4\% \to 77.8\%$), and \texttt{AHS [Lean]+Reranker} reaches $82.2\%$ ($+17.8\text{ pt}$, bootstrap $p{=}0.0078$, McNemar $p{=}0.0215$) with $0.0\%$ noise and $9.48$ correct answers per 10k tokens (exceeding Static Top-$K$'s $8.38$ and Hybrid+Reranker's $9.06$). On \texttt{Qwen3-Embedding-4B} $N{=}45$, \texttt{AHS [Lean]} rises $+22.2\text{ pt}$ ($57.8\% \to 80.0\%$, bootstrap $p{=}0.0094$, McNemar $p{=}0.0213$) and \texttt{AHS [Full]} rises $+26.7\text{ pt}$ ($55.6\% \to 82.2\%$, bootstrap $p{=}0.0016$, McNemar $p{=}0.0042$), overtaking Static Top-$K$ ($73.3\%$). Second, the \texttt{v2 Acc} gap against full-corpus \texttt{Hybrid+Reranker} shrinks to statistical non-significance (\texttt{AHS [Lean]} OpenAI: $-8.9\text{ pt}$, McNemar $p{=}0.289$; \texttt{AHS [Full]} Qwen3: $-11.1\text{ pt}$, McNemar $p{=}0.125$) while running \textbf{226$\times$ faster} ($1.30\text{ ms}$ vs.\ $293.96\text{ ms}$), compressing the active index by \textbf{98.3\%}, and leading Clean Slot by $+43.7\text{ pt}$ (Wilcoxon $p < 0.0001$). Third, across 3 independent seeds on \texttt{Qwen3-Embedding-4B} ($N{=}15 \times \{2026, 2027, 2028\}$, Figure~\ref{fig:ja3seed}b), \texttt{AHS [Lean]} improves from $71.1\%{\pm}13.9 \to 84.4\%{\pm}3.8$ \texttt{v2 R@3} (slashing cross-seed standard deviation by $3.7\times$) and $57.8\% \to 75.6\%$ \texttt{v2 Acc} ($9.09$ Ans/10k Tok vs.\ $8.57$ for Hybrid+Reranker), while \texttt{AHS [Lean]+Reranker} reaches $91.1\%{\pm}7.7$ \texttt{v2 R@3} and $9.62$ Ans/10k Tok. On the original OpenAI $N{=}15$ regression track, AHS preserves zero regression ($93.3\%$ \texttt{v2 R@3}, $80.0\%$ \texttt{v2 Acc}, $0.0\%$ noise, $95.6\%$ clean slot, $70.0\%$ Black Swan). As an honest trade-off, higher cross-topic baseline cosine density in Qwen3 raises noise from $0.0\% \to 13.3\%$ (Lean) / $28.9\%$ (Full), though still far below Static Top-$K$ ($93.3\%$) and Hybrid+Reranker ($73.3\%$).
+
+\subsection{Small Open-Weight LLM (\texttt{Gemma~4~12B}) and \texttt{Lean} vs.\ \texttt{Full} Ablation}
+\label{sec:gemma}
+
+Table~\ref{tab:pub1} compares commercial \texttt{gpt-4o-mini} (Track~A) and open-weight 4-bit \texttt{google/gemma-4-12B-it} (Track~B) end-to-end on \textsc{BEIR/SciFact} ($N{=}15$, $5{,}183 \to 5{,}293$ docs). \texttt{Gemma~4~12B} achieves \textbf{99.0\%} strict JSON citation compliance ($300/303$ calls), allowing completely autonomous open-weight credit settlement with $0.0\%$ noise and $93.3\%$ clean slots. Comparing \texttt{AHS [Lean]} (plasticity + immune + spores) against \texttt{AHS [Full]} (+ mycelial tubes, reflux, sleep bypass, clonal speciation) confirms that \texttt{Lean} delivers virtually all single-hop lifecycle benefits at minimal complexity, whereas \texttt{Full} further lifts clean-slot purity ($95.6\% \to 97.8\%$) and token efficiency ($9.64 \to 11.37$ Ans/10k Tok) while enabling multi-hop bypasses and polysemous cloning (\S\ref{sec:step23}). As an honest trade-off, \texttt{Gemma~4~12B}'s high prompt-noise tolerance allows full-corpus \texttt{Hybrid+Reranker} ($100\%$ \texttt{v2 R@3}) to edge out \texttt{AHS [Lean]/[Full]} by $+1/15$ question ($86.7\%$ vs.\ $80.0\%$ \texttt{v2 Acc}; $73.3\%$ for \texttt{AHS+Reranker}), and lexical \texttt{BM25+Dense} leads on static single-shot Routine queries ($76.7\%$ vs.\ $66.7\%$ on Track~A). Latency in Table~\ref{tab:pub1} is reported from the single-host Track~A run (Apple Silicon CPU + NVIDIA L4 reranker timing) to avoid cross-host CPU comparison against Colab x86\_64 vCPUs.
+
+\begin{table}[t]
+\centering
+\caption{Pub Step 1 ($N{=}15$): Commercial \texttt{gpt-4o-mini} vs.\ open-weight \texttt{Gemma~4~12B} (nf4, 99.0\% JSON compliance) and \texttt{Lean} vs.\ \texttt{Full} ablation (bold denotes column-best). \texttt{AHS [Lean]+Reranker} reranks only $2.6$ pairs/q vs.\ $20.0$ for Hybrid+Reranker ($7.7\times$ GPU reduction).}
+\label{tab:pub1}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{System} & \multicolumn{2}{c}{\textbf{v2 Acc}} & \multicolumn{2}{c}{\textbf{Clean Slot}} & \textbf{BS R@3} & \textbf{Comp.} & \textbf{Eff. Lat} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & \texttt{4o-mini} & \texttt{Gemma4} & \texttt{4o-mini} & \texttt{Gemma4} & \texttt{4o-mini} & \texttt{4o-mini} & \texttt{4o-mini} \\
+\midrule
+Static Top-$K$ Vector RAG & 60.0\% & 66.7\% & 26.7\% & 26.7\% & 67.5\% & 0.0\% & 1.04 ms \\
+BM25 + Dense Hybrid (RRF) & 60.0\% & 66.7\% & 24.4\% & 24.4\% & 70.0\% & 0.0\% & 6.18 ms \\
+Hybrid + Reranker (\texttt{bge-v2-m3}) & \textbf{80.0\%} & \textbf{86.7\%} & 55.6\% & 55.6\% & 67.5\% & 0.0\% & 208.73 ms \\
+MemoryBank (Ebbinghaus) & 33.3\% & 40.0\% & 15.6\% & 15.6\% & 25.0\% & 0.0\% & \textbf{0.95 ms} \\
+\midrule
+\textbf{AHS [Lean]} & \textbf{80.0\%} & 80.0\% & 95.6\% & \textbf{93.3\%} & 70.0\% & \textbf{99.1\%} & 1.12 ms \\
+\textbf{AHS [Full]} & \textbf{80.0\%} & 80.0\% & \textbf{97.8\%} & \textbf{93.3\%} & 70.0\% & \textbf{99.1\%} & 1.01 ms \\
+\textbf{AHS [Lean] + Reranker} & \textbf{80.0\%} & 73.3\% & 95.6\% & \textbf{93.3\%} & \textbf{72.5\%} & \textbf{99.1\%} & 27.70 ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Severe 4-Stage Vocabulary Drift (Step 3a)}
+\label{sec:drift}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_vocab_drift.pdf}
+  \caption{Step 3a 4-stage vocabulary drift on \textsc{BEIR/SciFact} (40 topics, disjoint train/eval). (a) As technical jargon shifts to colloquial paraphrases, BM25+Dense collapses ($19.4\%$) and Hybrid+Reranker falls to $47.5\%$, whereas \texttt{AHS Closed-Loop} adapts receptors to reach $66.9\%$ ($+19.4\text{ pt}$). Blindly applying a static cross-encoder atop adapted AHS cells degrades performance ($66.9\% \to 55.0\%$). (b) Stage~3 MRR@5.}
+  \label{fig:drift}
+\end{figure*}
+
+Figure~\ref{fig:drift} evaluates progressive 4-stage terminology drift on \textsc{BEIR/SciFact} ($40$ topics, strictly disjoint train/eval paraphrases). By Stage~3 (severe colloquial drift), \texttt{BM25+Dense} collapses to $19.4\%$ Recall@5 ($14.4\%$ MRR@5) and \texttt{Hybrid+Reranker} drops to $47.5\%$ Recall@5 ($23.8\%$ MRR@5 at $212.2\text{ ms/q}$). Through receptor plasticity bounded by the honesty spring, \texttt{AHS Closed-Loop} achieves \textbf{66.9\% Recall@5} ($+15.0\text{ pt}$ over Static Top-$K$, $+19.4\text{ pt}$ over Hybrid+Reranker) and \textbf{63.0\% MRR@5} ($10.9\text{ ms/q}$) while preserving $76.9\%$ Stage-0 anchor recall without catastrophic forgetting. Critically, bolting a static cross-encoder onto already-adapted AHS cells (\texttt{AHS+Static Reranker}) \emph{reduces} Stage~3 Recall@5 from $66.9\% \to 55.0\%$ and MRR@5 from $63.0\% \to 30.6\%$, because static text matching overrides the learned receptor vocabulary mapping---a crucial empirical finding informing our selective-gating architecture in \S\ref{sec:architecture}.
+
+\subsection{External Public Benchmark: \textsc{LongMemEval-S}}
+\label{sec:longmemeval}
+
+We evaluate on 60 questions ($30$ Knowledge-Update + $30$ Multi-Session) from \textsc{LongMemEval-S}~\cite{wu2024longmemeval} using \texttt{text-embedding-3-small}, \texttt{bge-reranker-v2-m3} ($\text{max\_length}{=}1024$), and \texttt{gpt-4o-mini} synthesis/judging. \textbf{Methodological Disclosure:} Because \textsc{LongMemEval-S} poses exactly one question per user (zero prior feedback turns), this track isolates AHS's cold-start \emph{Cone-Preserving Tangent GS} routing (\texttt{Active Pool = 100\%}) without online immune pruning; additionally, to equalize prompt budgets across all seven systems, raw session transcripts are capped at $3{,}200$ leading characters (truncating $\ge 1$ gold turn in $33/60$ questions and all gold turns in $8/60$ questions uniformly across all raw-session methods).
+
+\begin{table}[t]
+\centering
+\caption{\textsc{LongMemEval-S} (60q: 30 Knowledge-Update + 30 Multi-Session, cold-start, $3{,}200$-char session cap).}
+\label{tab:lme}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{System} & \textbf{Sess. R@5} & \textbf{QA Acc} & \textbf{Write LLM} & \textbf{Write Tok} & \textbf{Total Tok/q} & \textbf{Lat (ms)} \\
+\midrule
+Static Top-$K$ Vector RAG & \textbf{94.0\%} & 21.7\% & \textbf{0.0} & \textbf{0} & 4,108 & \textbf{0.08} \\
+Recency-Weighted RAG & 89.7\% & 28.3\% & \textbf{0.0} & \textbf{0} & 4,085 & \textbf{0.08} \\
+BM25 + Dense Hybrid (RRF) & 80.5\% & 21.7\% & \textbf{0.0} & \textbf{0} & 4,132 & 0.22 \\
+Hybrid + Reranker (\texttt{bge-v2-m3}) & 76.4\% & 28.3\% & \textbf{0.0} & \textbf{0} & 4,171 & 783.27 \\
+Mem0-Style (Write-LLM Extract) & 93.3\% & \textbf{51.7\%} & 47.3/user & 40,499 & 41,118 & 0.29 \\
+\midrule
+\textbf{AHS [Cone-Tangent GS]} & 85.4\% & 28.3\% & \textbf{0.0} & \textbf{0} & \textbf{3,267} & 0.75 \\
+\textbf{AHS [Cone-Tangent GS] + Reranker} & 83.2\% & 25.0\% & \textbf{0.0} & \textbf{0} & 3,322 & 187.81 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.88\textwidth]{figures/fig3_longmemeval_cost.pdf}
+  \caption{\textsc{LongMemEval-S} (60q, cold-start): total token budget (write extraction + read context, log scale) vs.\ QA accuracy. \texttt{AHS [Cone-Tangent GS]} matches \texttt{Hybrid+Reranker} ($28.3\%$) at $1{,}044\times$ lower latency and $12.6\times$ fewer tokens than \texttt{Mem0-Style}.}
+  \label{fig:lme}
+\end{figure}
+
+Table~\ref{tab:lme} and Figure~\ref{fig:lme} expose a sharp accuracy--cost frontier. \texttt{AHS [Cone-Tangent GS]} improves over Static Top-$K$ by $+6.7\text{ pt}$ QA accuracy ($28.3\%$ vs.\ $21.7\%$, bootstrap $p{=}0.0362$, exact McNemar $p{=}0.1250$ n.s.) and matches both \texttt{Recency-Weighted RAG} and \texttt{Hybrid+Reranker} ($28.3\%$) while beating \texttt{Hybrid+Reranker} by $+8.9\text{ pt}$ on Session~R@5 (Wilcoxon $p{=}0.0230$), running \textbf{1,044$\times$ faster} ($0.75\text{ ms}$ vs.\ $783.27\text{ ms}$), and cutting read tokens by $20.5\%$ vs.\ Static Top-$K$ ($3{,}267$ vs.\ $4{,}108$ tok/q, at a $-8.7\text{ pt}$ Session~R@5 trade-off from early stopping, Wilcoxon $p{=}0.0002$). Conversely, \texttt{Mem0-Style} achieves higher single-shot cold-start QA accuracy ($51.7\%$, McNemar $p{=}0.0005$) by spending $47.3$ write-LLM calls and $40{,}499$ write tokens per user up front ($12.6\times$ higher total token cost at $1\text{q/user}$, breaking even on static history only after $\sim 15.3$ queries/user).
+
+\subsection{100\% Open-Weight Multilingual Generalization: Japanese \textsc{JQaRA}}
+\label{sec:japanese}
+
+To eliminate commercial API and English-only bias, we run a 100\% open-weight Japanese lifecycle benchmark on \textsc{JQaRA}~\cite{tateno2024jqara} ($4{,}988 \to 5{,}093$ passages; $R{=}10$, $N{=}25$ revisions, $\text{BS}{=}15$) using \texttt{cl-nagoya/ruri-v3-310m}~\cite{tsukagoshi2024ruri}, \texttt{cl-nagoya/ruri-v3-reranker-310m}, and \texttt{google/gemma-4-12B-it} (nf4 on a single T4 GPU, \textbf{zero commercial API calls}). \texttt{Gemma~4~12B} achieved \textbf{100.0\% strict JSON citation compliance} ($370/370$ calls on Track~3A \texttt{ruri-v3}; $684/684$ cumulative including Track~3B \texttt{Qwen3-Embedding-4B} + \texttt{Gemma~4~12B}, where AHS reached $72.0\%$ \texttt{v2 Acc} vs.\ $68.0\%$ for \texttt{Hybrid+Reranker} at $98.1\%$ compression and $27.56$ Ans/10k Tok). As shown in Table~\ref{tab:ja} and Figure~\ref{fig:ja3seed}(a), \texttt{AHS [Lean]} reaches $84.0\%$ \texttt{v2 R@3}, \textbf{ties \texttt{Hybrid+Reranker} at 76.0\% \texttt{v2 Acc}} (vs.\ $52.0\%$ Static Top-$K$, $12.0\%$ MemoryBank, McNemar $p{=}0.0001$), leads Clean Slot by $+42.7\text{ pt}$ ($74.7\%$ vs.\ $32.0\%$, Wilcoxon $p < 0.0001$), recovers \textbf{93.3\%} of Black Swan topics (vs.\ \textbf{0.0\%} for MemoryBank, McNemar $p{=}0.0001$), compresses the active pool by \textbf{98.8\%}, and runs \textbf{76$\times$ faster} ($2.90\text{ ms}$ vs.\ $220.97\text{ ms}$).
+
+\begin{table}[t]
+\centering
+\caption{Japanese \textsc{JQaRA} ($4{,}988 \to 5{,}093$ passages, $N{=}25$ revisions) using 100\% open-weight models (\texttt{ruri-v3-310m} + \texttt{ruri-v3-reranker-310m} + \texttt{Gemma~4~12B}, 0 commercial API calls, $100.0\%$ strict JSON compliance; bold denotes column-best).}
+\label{tab:ja}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+\textbf{System} & \textbf{v2 R@3} & \textbf{v2 Acc} & \textbf{Stale v1} & \textbf{Noise} & \textbf{Clean} & \textbf{BS Hit@3} & \textbf{Comp.} & \textbf{Lat (ms)} \\
+\midrule
+Static Top-$K$ Vector RAG & 64.0\% & 52.0\% & 12.0\% & 100.0\% & 24.0\% & 93.3\% & 0.0\% & \textbf{1.85} \\
+BM25 + Dense Hybrid (RRF) & 56.0\% & 44.0\% & 8.0\% & 100.0\% & 18.7\% & 93.3\% & 0.0\% & 20.76 \\
+Hybrid + Reranker (\texttt{ruri-v3}) & \textbf{92.0\%} & \textbf{76.0\%} & 8.0\% & 92.0\% & 32.0\% & \textbf{100.0\%} & 0.0\% & 220.97 \\
+MemoryBank (Ebbinghaus) & 12.0\% & 12.0\% & \textbf{0.0\%} & 100.0\% & 4.0\% & 0.0\% & 0.0\% & 2.62 \\
+\midrule
+\textbf{AHS [Lean]} & 84.0\% & \textbf{76.0\%} & 24.0\% & 48.0\% & 74.7\% & 93.3\% & \textbf{98.8\%} & 2.90 \\
+\textbf{AHS [Full]} & 84.0\% & \textbf{76.0\%} & 24.0\% & 48.0\% & 69.3\% & 93.3\% & \textbf{98.8\%} & 2.15 \\
+\textbf{AHS [Lean] + Reranker} & 84.0\% & 72.0\% & 20.0\% & \textbf{24.0\%} & \textbf{80.0\%} & 93.3\% & \textbf{98.8\%} & 59.46 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_ja_openweight_and_3seed.pdf}
+  \caption{(a) 100\% open-weight Japanese \textsc{JQaRA} (\texttt{ruri-v3-310m} + \texttt{Gemma~4~12B}): AHS ties Hybrid+Reranker on \texttt{v2 Acc} ($76\%$) while doubling Clean Slot ($75$--$80\%$ vs.\ $32\%$) and avoiding MemoryBank's $0\%$ Black-Swan collapse. (b) \texttt{Qwen3-Embedding-4B} 3-seed reproducibility ($N{=}15 \times 3$): Issue~\#31 raises \texttt{AHS [Lean]} to $84.4\%{\pm}3.8$ ($3.6\times$ tighter SD) and \texttt{AHS+Reranker} to $91.1\%{\pm}7.7$.}
+  \label{fig:ja3seed}
+\end{figure*}
+
+\subsection{Multi-Hop Reasoning, Sleep Bypass, and Clonal Speciation (Steps 1--3b)}
+\label{sec:step23}
+
+Additional controlled component evaluations (full details in \texttt{docs/real\_data\_benchmark\_results.md}) verify each auxiliary rule in isolation:
+\begin{itemize}
+  \item \textbf{Cold-Start Calibration (Step~1):} On \textsc{JQaRA} ($50\text{q}$), cone-preserving tangent GS achieves $82.0\%$ Hit@5 (vs.\ $80.0\%$ Top-$K$) and $58.5\%$ MRR@5 (vs.\ $57.8\%$); on \textsc{BEIR/SciFact} ($300\text{q}$), initial recall trades a minor $-2.6\text{ pt}$ ($77.4\%$ vs.\ $80.0\%$) for $100\%$ multi-hop complementarity.
+  \item \textbf{Multi-Hop Credit Assignment \& Sleep Bypass (Step~2, \textsc{HotpotQA}~\cite{yang2018hotpotqa} $100\text{q}/991\text{d}$):} LLM credit settlement achieves \textbf{100.0\% cuckoo expulsion}, \textbf{0.0\% unseen contamination}, and restores unseen Exact-Pair@2 from $0.0\% \to 53.3\%$ (matching the clean oracle ceiling). Daytime mycelial tubes reach $60.0\%$ EP@3 ($+10.0\text{ pt}$ vs.\ Top-$K$), and sleep replay mints $10$ direct bypasses lifting EP@2 from $15.0\% \to 25.0\%$ ($+10.0\text{ pt}$ vs.\ pre-sleep).
+  \item \textbf{Polysemous Clonal Speciation (Step~3b, \textsc{BEIR/SciFact}):} Under conflicting dual-sense query streams, bipolar shear triggers \textbf{40.0\%} true polysemous splits with \textbf{0.0\%} false splits on monosemous documents and \textbf{0.0\%} duplicate-origin retrieval pollution.
+\end{itemize}
+
+% ============================================================================
+\section{System Architecture Guidelines: Hybrid Tiered Deployment}
+\label{sec:architecture}
+
+Synthesis of Pub Step~1 (\S\ref{sec:gemma}--\ref{sec:drift}), Pub Step~2 (\S\ref{sec:longmemeval}--\ref{sec:japanese}), and Issue~\#31 (\S\ref{sec:n45}) reveals that AHS and static hybrid/reranker systems are \emph{complementary} rather than mutually exclusive. We recommend a clear operational boundary:
+
+\begin{enumerate}
+  \item \textbf{Small-to-Medium High-Churn Corpora (AI Agent Long-Term Memory, Internal Wikis, SOP Runbooks):} Deploy \textbf{standalone \texttt{AHS [Lean]}} (or \texttt{AHS [Full]} when multi-hop bypasses and polysemous cloning are needed). It requires zero GPUs, zero write-time LLM calls, compresses the active index by $98$--$99\%$, executes in $1$--$3\text{ ms}$, and sustains $87$--$96\%$ clean context slots on English $N{=}45$ ($75$--$80\%$ on Japanese \textsc{JQaRA}).
+  \item \textbf{Large-Scale High-Recall Enterprise Corpora (3-Tier Hybrid Architecture):} Combine AHS with hybrid search and selective reranking in three tiers:
+  \begin{itemize}
+    \item \emph{Tier~1 — AHS Active Canopy ($\sim 1\text{ ms}$, CPU):} Serves routine, adapted, and recently revised queries directly from the $1$--$2\%$ vital canopy without touching the cold bank or GPU.
+    \item \emph{Tier~2 — Canopy-Transmitting Hybrid Spore Bank:} Only when canopy absorption transmits ($\max \inner{\vect{q}}{\vect{r}_i} < \theta_{\text{opaque}}$), query the dormant spore bank using BM25+Dense Hybrid search to maximize cold-start lexical and Black-Swan recall.
+    \item \emph{Tier~3 — Selective Cross-Encoder Reranking ($\sim 8\times$ lower GPU cost):} Invoke cross-encoder reranking \emph{only} on immature or freshly germinated spore candidates ($2.6$ pairs/q vs.\ $20.0$ pairs/q in full-corpus Hybrid+Reranker, cutting rerank latency from $208.7\text{ ms} \to 27.7\text{ ms}$ while raising Black-Swan R@3 to $72.5\%$, $107.4\%$ of Oracle Top-$K$).
+  \end{itemize}
+  \item \textbf{Critical Design Rule — Never Blindly Rerank Mature Drift-Adapted Cells:} As proved in Step~3a (\S\ref{sec:drift}, Figure~\ref{fig:drift}), applying a static text cross-encoder on top of mature AHS cells that have adapted to colloquial vocabulary drift drops Stage~3 Recall@5 from \textbf{66.9\% $\to$ 55.0\%} (and MRR@5 from $63.0\% \to 30.6\%$). Selective gating---reranking only unadapted or germinated candidates while trusting high-adoption adapted cells---preserves both drift plasticity and cold-start precision.
+\end{enumerate}
+
+% ============================================================================
+\section{Honest Limitations and Future Work}
+\label{sec:limitations}
+
+We explicitly catalog current technical boundaries (tracked as open roadmap issues in the repository):
+\begin{itemize}
+  \item \textbf{Cold-Start Single-Shot Long-Dialogue QA (\textsc{LongMemEval-S}):} Without repeated query feedback, AHS cannot exercise online immune pruning; when write-LLM budgets are unconstrained, Mem0-style extraction achieves higher one-shot QA accuracy ($51.7\%$ vs.\ $28.3\%$) at $12.6\times$ higher token cost. Combining lightweight asynchronous write summarization with AHS homeostasis is a promising hybrid direction.
+  \item \textbf{Dense Embedding Cross-Topic Noise Trade-Off:} On \texttt{Qwen3-Embedding-4B} $N{=}45$, higher isotropic/cross-topic cosine density causes peripheral self-tolerance to retain more residual noise ($13.3\%$ Lean / $28.9\%$ Full vs.\ $4.4\%$ on OpenAI), suggesting adaptive per-corpus calibration of $(\tau_{\text{niche}}, \tau_{\text{home}})$.
+  \item \textbf{Active Contradiction Detection at Ingestion (Issue~\#4):} AHS currently relies on online citation feedback and Gause core-niche displacement to cull stale $v_1$ cells; proactive contradiction spotting at ingestion or sleep time remains future work.
+  \item \textbf{Dormant Spore Vocabulary Drift---``Urashima-Taro Problem'' (Issue~\#5):} Frozen cores $\vect{k}_j$ in the dormant spore bank do not experience daytime receptor drift; bridging long-dormant spores across severe multi-year terminology shifts requires lightweight semantic bridges.
+  \item \textbf{Billion-Token / 10M-Cell Spore Scaling \& \textsc{EnterpriseSaga} (Issue~\#6):} While the $1$--$2\%$ active canopy scales easily, exact linear scans over $10^7+$ dormant spores on canopy transmission require hierarchical ANN/LSH indexing and asynchronous sleep workers. Evaluating this distributed v2 engine on the 18-month, 12-system, $1.2\text{B}$-token \textsc{EnterpriseSaga} benchmark~\cite{enterprisesaga2026} is our primary v2 milestone.
+  \item \textbf{Multi-Hop Bridge Preservation, Bypass Normalization, \& Short-Chunk Jitter (Issues~\#18, \#19, \#20):} Protecting intermediate bridge cells in deep multi-hop chains from collateral eviction, normalizing sleep-minted bypasses against daytime tubes by marginal utility, and adding jitter deadbands for very short chunks under $10{:}1$ asymmetric traffic remain open refinements.
+\end{itemize}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \textbf{Alluvial Holobiont Swarm (AHS)}, demonstrating that decentralized biological and physical local rules---dual-vector honesty-spring plasticity, cone-preserving tangent Gram--Schmidt routing, 3-strike immune quarantine with peripheral self-tolerance, dormant spore superbloom, and sleep bypass consolidation---can maintain a self-cleaning, $98$--$99\%$ compressed agent memory with \textbf{zero write-time LLM calls}. Formal verification in TLA+/TLC2 ($2.93\text{M}$ states, $0$ errors) ensures strict lifecycle safety across arbitrary interleavings, while live-LLM evaluations across commercial and 100\% open-weight English and Japanese stacks establish AHS as a fast, low-cost, formally verified foundation for dynamic agent memory and selective-rerank enterprise RAG.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+
+\section{Formal TLA+ Safety and Liveness Invariants}
+\label{app:tla}
+
+The formal specification \texttt{specs/AHS\_Core.tla} models cell existence \texttt{exists}, lifecycle \texttt{state} $\in \{\texttt{"ACTIVE"}, \texttt{"SPORE"}\}$, bounded energy \texttt{energy} $\in 0..\texttt{MAX\_ENERGY}$, immune strike counter \texttt{rejects} $\in 0..\texttt{MAX\_REJECTS}$, peripheral self-tolerance \texttt{trusted} $\in \texttt{BOOLEAN}$, directed mycelial tubes \texttt{tubes}, and FIFO pending routing traces \texttt{pending}. Key invariants verified exhaustively across all reachable states:
+\begin{align}
+  \texttt{SporePurityInv} &\triangleq \forall c \in \text{CELLS} : (\texttt{exists}[c] \land \texttt{state}[c]{=}\texttt{"SPORE"}) \nonumber \\
+  &\quad \Rightarrow \big(\texttt{energy}[c]{=}0 \land \neg\texttt{trusted}[c] \land \forall v : \texttt{tubes}[c][v]{=}0 \land \texttt{tubes}[v][c]{=}0\big), \\
+  \texttt{ActiveChronicOffenderInv} &\triangleq \forall c \in \text{CELLS} : (\texttt{exists}[c] \land \texttt{state}[c]{=}\texttt{"ACTIVE"}) \nonumber \\
+  &\quad \Rightarrow \texttt{rejects}[c] < \texttt{MAX\_REJECTS}, \\
+  \texttt{EnergyConservationAction} &\triangleq \text{Speciate}(p, c) \Rightarrow \texttt{energy}'[p] + \texttt{energy}'[c] = \texttt{energy}[p], \\
+  \texttt{LivenessQuarantine} &\triangleq \forall c \in \text{CELLS} : \Box\big((\texttt{exists}[c] \land \texttt{state}[c]{=}\texttt{"SPORE"} \nonumber \\
+  &\quad \land \texttt{rejects}[c] \ge Q_{\lim}) \Rightarrow \Box\,\texttt{state}[c]{=}\texttt{"SPORE"}\big),
+\end{align}
+where $Q_{\lim} = \texttt{QUARANTINE\_LIMIT} = 2$ locks quarantined spores permanently dormant in \texttt{AHS\_Core\_Apoptosis.cfg} while $\texttt{MAX\_REJECTS} = 3$ governs 3-strike active apoptosis.
+
+\section{Hyperparameter Presets and Reproducibility}
+\label{app:repro}
+
+Table~\ref{tab:hyper} lists both the base constructor defaults in \texttt{AlluvialHolobiontSwarm.\_\_init\_\_} (\path{src/ahs/swarm.py}) and the out-of-sample calibrated dense-neural preset used across our dynamic lifecycle benchmarks (with uniform initial energy $E_0{=}0.65$ in Step~4 / Pub Steps~1--2 and $E_0{=}1.00$ in Step~3a; zero per-dataset tuning on held-out test sets). Full 1-command reproduction instructions for unit tests, all four TLC2 configurations, figure regeneration (\path{paper/scripts/generate_figures.py}), and every benchmark runner are documented in \path{REPRODUCIBILITY.md}.
+
+\begin{table}[ht]
+\centering
+\caption{Base constructor defaults (\texttt{src/ahs/swarm.py}) and calibrated dense-neural preset parameters.}
+\label{tab:hyper}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccl@{}}
+\toprule
+\textbf{Parameter} & \textbf{Base Default} & \textbf{Dense Preset} & \textbf{Role} \\
+\midrule
+\texttt{cone\_preserving} & \texttt{True} & \texttt{True} & Tangent Gram--Schmidt preserving anisotropic cone axis $\vect{\mu}$ \\
+\texttt{canopy\_absorption\_threshold} & \texttt{0.18} & \texttt{0.28} & Minimum core claim for active canopy / false-claimant attribution \\
+\texttt{germination\_threshold} & \texttt{0.35} & \texttt{0.44} & Dormant spore superbloom activation threshold \\
+\texttt{canopy\_vitality\_ratio} & \texttt{0.85} & \texttt{0.85} & Minimum $\Delta E_i / E_i$ for opaque canopy shielding and active tolerance \\
+\texttt{honesty\_spring} ($\lambda_{\text{hon}}$) & \texttt{0.08} & \texttt{0.18} & Elastic restoring force pulling $\vect{r}_i$ toward immutable core $\vect{k}_i$ \\
+\texttt{immune\_niche\_overlap} ($\tau_{\text{niche}}$) & \texttt{0.68} & \texttt{0.68} & Tangent cosine threshold identifying same-niche rivals vs.\ off-niche specialists \\
+\texttt{home\_epitope\_threshold} ($\tau_{\text{home}}$) & \texttt{0.82} & \texttt{0.82} & Home-query similarity triggering tolerance revocation ($a_i \leftarrow 0$) \\
+\texttt{max\_energy} ($E_{\max}$) & \texttt{3.00} & \texttt{2.20} & Energy cap bounding chronic-offender time-to-apoptosis \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\end{document}

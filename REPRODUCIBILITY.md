@@ -173,7 +173,21 @@ uv run python -m ahs.benchmarks.pub_step2_runner \
 
 ---
 
-## 7. Pinned Datasets & Model Versions
+## 7. Reproducing Preprint Figures & PDF (`paper/`)
+
+All four figures in `paper/figures/` are generated deterministically from the committed JSON artifacts (`docs/pub_step1_sota_baselines.json`, `docs/pub_step2_generalization.json`, `docs/issue31_autoimmune_fix.json`) with zero API calls:
+
+```bash
+# Regenerate all PDF/PNG figures from committed JSONs
+uv run --with matplotlib python paper/scripts/generate_figures.py
+
+# Compile paper/main.pdf (requires pdflatex + bibtex; compatible with minimal BasicTeX / arXiv TeXLive)
+make -C paper pdf
+```
+
+---
+
+## 8. Pinned Datasets & Model Versions
 
 | Track | Dataset | Embedder(s) | Reranker | Synthesis / Judge LLM |
 | :--- | :--- | :--- | :--- | :--- |

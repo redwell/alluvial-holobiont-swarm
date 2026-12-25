@@ -7,7 +7,7 @@
 
 **Self-evolving, zero-write-LLM agent memory and dynamic RAG engine powered by alluvial swarm intelligence and immune homeostasis.**
 
-[日本語版 README はこちら (README.ja.md)](README.ja.md) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Interactive Browser Simulator](demo/simulator.html)
+[日本語版 README はこちら (README.ja.md)](README.ja.md) · [arXiv Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Interactive Browser Simulator](demo/simulator.html)
 
 ---
 
@@ -193,7 +193,13 @@ The core state machine is formally specified in [specs/AHS_Core.tla](specs/AHS_C
 ├── specs/
 │   ├── AHS_Core.tla               # TLA+ formal specification of core engine
 │   └── AHS_Core_*.cfg             # 4 TLC2 model-checking configurations
-├── docs/                          # Architecture doc & Step 1–4 / Pub Step 1–2 / #31 reports
+├── paper/
+│   ├── main.tex                   # arXiv preprint LaTeX source (Reviewer #2 audited)
+│   ├── main.pdf                   # Compiled preprint PDF (17 pages)
+│   ├── references.bib             # Verified bibliography (22 entries)
+│   ├── figures/                   # Reproducible PDF/PNG figures from committed JSONs
+│   └── scripts/generate_figures.py
+├── docs/                          # Architecture doc & Step 1–4 / Pub Step 1–2 / #31 reports & JSONs
 ├── src/ahs/
 │   ├── memory.py                  # LivingMemory / AgentMemory 5-line facade
 │   ├── swarm.py                   # Core 4-rule swarm engine + peripheral self-tolerance
@@ -208,6 +214,19 @@ The core state machine is formally specified in [specs/AHS_Core.tla](specs/AHS_C
 ```
 
 ---
+
+## Citation
+
+If you use AHS in research or production, please cite the preprint ([paper/main.pdf](paper/main.pdf)):
+
+```bibtex
+@misc{redwell2026ahs,
+  title={Alluvial Holobiont Swarm: Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees},
+  author={redwell},
+  year={2026},
+  howpublished={\url{https://github.com/redwell/alluvial-holobiont-swarm}}
+}
+```
 
 ## License
 
