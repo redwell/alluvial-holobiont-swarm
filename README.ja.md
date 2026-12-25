@@ -7,7 +7,7 @@
 
 **沖積ホロビオント群知能 — 書き込み時 LLM コストゼロで自己進化するエージェント長期記憶 ＆ 動的 RAG エンジン**
 
-[English README](README.md) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様 (specs/README.md)](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
+[English README](README.md) · [arXiv プレプリント PDF](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様 (specs/README.md)](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
 
 ---
 
@@ -123,8 +123,9 @@ open demo/simulator.html
 
 ---
 
-## 再現手順とドキュメント
+## 再現手順・プレプリント・ライセンス
 
+- arXiv プレプリント原稿（LaTeX ソース / 17 ページ PDF / 図表自動生成）: **[paper/main.pdf](paper/main.pdf)** · **[paper/main.tex](paper/main.tex)**
 - 全ベンチマーク（Step 1〜4・Pub Step 1〜2・Issue #31）および TLA+/TLC2 の 1 コマンド再現手順: **[REPRODUCIBILITY.md](REPRODUCIBILITY.md)**
 - TLA+ 形式仕様の詳細: **[specs/README.md](specs/README.md)**
 - ライセンス: **[MIT License](LICENSE)**
