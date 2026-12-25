@@ -5,42 +5,32 @@
 [![CI](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml)
 [![Formal Verification: TLA+ / TLC2](https://img.shields.io/badge/TLA%2B%20%2F%20TLC2-Verified-brightgreen.svg)](specs/README.md)
 
-**沖積ホロビオント群知能 — 書き込み時 LLM コストゼロで自己進化するエージェント長期記憶 ＆ 動的 RAG エンジン**
+**書き込み時 LLM コストゼロ・`NumPy` だけで動く、AI エージェント向けの「勝手に掃除される」長期記憶エンジン。**
 
-[English README](README.md) · [arXiv プレプリント PDF](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様 (specs/README.md)](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
-
----
-
-## コンセプト：3 領域のクロスオーバー
-
-従来の静的ベクトル DB（古い情報やノイズが永久に残り続ける）、書き込み時 LLM 要約型メモリ（投入ごとに大量の LLM トークンを消費）、単純時間減衰型メモリ（希少な重要知識を永久忘却する）のトレードオフを打破するため、3 つの複雑系原理を **NumPy のみ（外部 SDK ゼロ）** の局所ルールへ統合しています。
-
-| 導入領域 | 局所メカニズム | 解決する課題 |
-| :--- | :--- | :--- |
-| **河川地形学 × アクティブマター** | 特徴量を固定座標ではなく推進スピンとみなし、クエリ水流のせん断応力で受容体を適応させる | 語彙・クエリドリフトへの追従と死蔵ルートの自然分離 |
-| **ハイエク的市場 × 共生生態系** | 自身が満たせない**残差需要**だけを下請け発注し、類似ライバルとガウゼ反発・混雑地代で競合。採算割れは維持費ゼロの**休眠胞子**へ | 冗長な類似検索の排除、約 98% のインデックス圧縮、希少クエリでのスーパーブルーム発芽 |
-| **獲得免疫 × 菌根網 × 睡眠神経** | 原文コアは不変のまま表皮受容体のみ更新。3-Strike 免疫淘汰＋**末梢性自己免疫寛容**で偽物・旧版だけを駆除しつつ正規専門家を保護。睡眠リプレイで直結バイパスを創発 | ハルシネーションなき適応、ノイズ・旧版排除（Clean Slot 87〜96%）、暗黙知ショートカット発見 |
-
-詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
+[English README](README.md) · [テクニカル・プレプリント PDF (GitHub 公開)](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
 
 ---
 
-## インストール
+## 開発者向け 30 秒まとめ：何が嬉しいのか？
 
-コアエンジン（OpenAI / Gemini REST アダプタを含む）は **`numpy>=2.0` のみ** で動作します。
+AI エージェントの長期記憶や、日々更新される社内 Wiki の RAG を作ると、だいたい次の 3 つの壁にぶつかります。
 
-```bash
-# uv を推奨
-uv sync
+1. **普通のベクトル DB は「古い情報」や「ノイズ」を永遠に忘れない**
+   ルールを `v1` から `v2` に書き換えても、古い `v1` や中身のないログが検索上位に居座り続け、LLM のプロンプトを汚して誤答やトークン浪費を招きます。
+2. **書き込み時に LLM で要約するメモリ（Mem0 型）はコストが重い**
+   会話や文書を登録するたびに LLM を呼ぶため、誰も二度と聞かない情報にも大量の API トークンを消費します。
+3. **時間経過だけで忘れるキャッシュは「めったに使わない重要知識」まで消してしまう**
+   「半年に 1 回しか聞かれない障害対応手順」が、必要な瞬間に消えて見つかりません。
 
-# または pip
-pip install -e .
+**AHS は、書き込み時の LLM 呼び出しゼロ・依存パッケージ `numpy>=2.0` のみで、この 3 つを同時に解決します。**
 
-# オプション extras
-pip install -e ".[dev]"      # pytest / build
-pip install -e ".[rerank]"   # HuggingFace / SentenceTransformers リランカー
-pip install -e ".[bench]"    # オープンウェイト GPU ベンチマーク一式 (Qwen3, ruri-v3, Gemma 4)
-```
+| 開発者にとってのメリット | 実務でどう効くか |
+| :--- | :--- |
+| **書き込み時 LLM コスト 0 円** | `mem.remember(text)` はベクトル化して置くだけ。書き込み LLM 要約型と比べて総トークンを最大 **12.6 倍削減**（LongMemEval 単発評価）。 |
+| **古い仕様やゴミが自動で消える（清浄度 87〜96%）** | 検索に出ても LLM に引用されなかった古い情報やスパムは、3 回で自動的に一軍から外れます。手動の再インデックスや削除バッチは不要です。 |
+| **検索対象を約 98% 圧縮（CPU で 1〜3 ms）** | 使われない記憶は維持費ゼロの書庫へ眠るため、日常の検索は全体の 1〜2% を引くだけ。GPU なしで全件 Hybrid+Reranker より **226 倍高速** です。 |
+| **めったに聞かれない記憶も完全に忘れない** | 一軍に答えがないレアな質問が来ると、眠っていた記憶が自動で目を覚まして回答に出てきます。 |
+| **ユーザーの言い回し変化に自動で慣れる** | 実際に聞かれる言葉遣いへ検索ベクトルが少しずつ適応します（原文への復元バネ付きなのでハルシネーションしません）。 |
 
 ---
 
@@ -55,46 +45,94 @@ mem = LivingMemory()  # OpenAI を使う場合は LivingMemory(embedder="openai"
 mem.remember("API レート制限 v1: 毎分 60 リクエスト。", memory_id="rate_v1")
 mem.remember("API レート制限 v2（v1 を置換）: 毎分 300 リクエスト。", memory_id="rate_v2")
 hits = mem.recall("現在の API レート制限は？")
-mem.feedback(hits, adopted=["rate_v2"])  # v2 を強化し、古い v1 へ免疫ストライクを付与
-mem.sleep()                              # 混雑地代・胞子化・睡眠バイパス創発
+mem.feedback(hits, adopted=["rate_v2"])  # v2 を強化し、古い v1 を自動淘汰へ
+mem.sleep()                              # 棚卸し＆よく一緒に使う記憶のショートカット作成
 ```
 
-2 層スナップショット（不変 Vault ＋ 軽量動的 State）で簡単に永続化・復元できます：
+保存と復元も 1 行です（不変の原文 Vault と、軽量な動的 State の 2 層で保存されます）：
 
 ```python
 mem.save("./my_agent_memory")
 reloaded = LivingMemory.load("./my_agent_memory")  # OpenAI 等で保存した場合は embedder="openai" を指定
 ```
 
-### 同梱デモと CLI の実行
+### インストール ＆ 10 秒デモ
 
 ```bash
-# 1. API キー不要のフルライフサイクル・デモ
+# インストール（コア依存は numpy>=2.0 のみ。OpenAI / Gemini も標準ライブラリで動作）
+uv sync                    # または: pip install -e .
+
+# API キー不要のフルデモ（4 ターンでスパムと古い v1 が消え、最新版 v2 だけが残る様子を確認）
 uv run python examples/quickstart_local.py
 
-# 2. 実 OpenAI（text-embedding-3-small + gpt-4o-mini）エージェント記憶デモ
+# 実 OpenAI（text-embedding-3-small + gpt-4o-mini）連携デモ
 export OPENAI_API_KEY="sk-..."
 uv run python examples/agent_memory_openai.py
+```
 
-# 3. CLI (`ahs`) で Markdown ドキュメント投入・検索・睡眠・状態確認
+オプション extras: `pip install -e ".[dev]"`（テスト・ビルド）、`".[rerank]"`（Cross-Encoder リランカー）、`".[bench]"`（オープンウェイト GPU ベンチマーク）。
+
+### CLI（`ahs` コマンド）
+
+```bash
 uv run ahs --store .ahs_store ingest docs/
-uv run ahs --store .ahs_store ask "休眠胞子のスーパーブルーム発芽とは？"
+uv run ahs --store .ahs_store ask "古い文書はどうやって自動で掃除される？"
 uv run ahs --store .ahs_store sleep
 uv run ahs --store .ahs_store status
-
-# 4. ブラウザ単体インタラクティブ・シミュレーター
-open demo/simulator.html
 ```
 
 ---
 
-## 主要ベンチマーク実測サマリー
+## ざっくりどういう仕組み？（専門用語なしで 4 ステップ）
 
-全評価で **実 LLM（`gpt-4o-mini` またはオープンウェイト `google/gemma-4-12B-it`）** を使用し、Zero-Leak = 0・`read_only` 不変性・TLA+ ランタイム不変条件（22/22）を全件検証済みです。
+AHS は **「よく使う本だけ並んだ手元の本棚（一軍）」と「奥の書庫（休眠アーカイブ）」** のように動きます。
 
-### 1. 動的ライフサイクル耐久テスト（`BEIR/SciFact` 5,183→5,353 文書, `N=45` 独立改訂・Issue #31 反映後）
+1. **一軍（1〜2%）だけを超高速検索（`recall`）**
+   普段の質問は手元の小さな本棚だけを見るので 1〜3 ms で終わります。しかも似た文書を 3 件並べるのではなく、「1 件目で足りなかった情報」を補うように 2 件目・3 件目を選びます。
+2. **LLM が実際に引用したかどうかで学習（`feedback`）**
+   回答生成に使われた記憶の ID を `mem.feedback(hits, adopted=[...])` で渡すだけ。
+   - **役に立った記憶**：エネルギーが増えて一軍に残り、ユーザーの言い回しへ少しずつ近づきます（原文から離れすぎないよう復元バネで固定）。
+   - **古い情報やノイズ**：何度も候補に出たのに引用されなかった記憶は、**3 ストライク** で一軍から奥の書庫へ片付けられます。
+   - **巻き添え防止**：別分野で実績がある優秀な記憶がたまたま 2〜3 番手に紛れ込んだ場合は、ペナルティなしでそっと持ち場へ帰します（末梢性自己免疫寛容）。
+3. **レアな質問が来たら書庫から自動復活**
+   一軍にぴったりの答えがない質問が来たときだけ奥の書庫を覗き、眠っていた重要記憶を即座に起こします。
+4. **定期的なお掃除とショートカット作成（`sleep`）**
+   アイドル時に `mem.sleep()` を呼ぶと、使われなくなった記憶を書庫へ移しつつ、よく一緒に使われる記憶どうしをショートカットで直結します。
 
-詳細は [docs/issue31_autoimmune_fix.md](docs/issue31_autoimmune_fix.md) を参照。
+```mermaid
+flowchart LR
+    Q["ユーザーの質問"] --> R["1. recall()<br/>一軍 1〜2% を高速検索<br/>（答えが無ければ書庫から復活）"]
+    R --> LLM["あなたの LLM / Agent<br/>回答生成 ＋ 引用 ID を取得"]
+    LLM --> F["2. feedback()<br/>書き込み時 LLM コストゼロ"]
+    F -->|引用された| UP["強化 ＆ 言い回し適応<br/>（原文への復元バネ付き）"]
+    F -->|別分野の実績あり| SAFE["無傷で退避<br/>（巻き添えクビ防止）"]
+    F -->|古い v1 / スパム| CULL["3 ストライクで自動隔離<br/>（維持費ゼロの書庫へ）"]
+    UP --> SL["3. sleep()<br/>棚卸し ＆ ショートカット創発"]
+    SAFE --> SL
+    CULL --> SL
+    SL -.-> DISK["2 層スナップショット<br/>不変の原文 Vault ＋ 動的 State"]
+```
+
+動きを視覚的に触ってみたい場合は、[demo/simulator.html](demo/simulator.html) をそのままブラウザで開いてみてください。
+
+---
+
+## いつ AHS を使うべき？（正直な使い分けガイド）
+
+| ユースケース | おすすめ構成 |
+| :--- | :--- |
+| **AI エージェント長期記憶・更新の多い社内 Wiki / 運用手順書**（改訂やノイズが多く、低遅延・低コスト重視） | **AHS [Lean] 単体**（98% 圧縮・CPU 1〜3 ms・清浄度 87〜96%・書き込み LLM ゼロ） |
+| **大規模で精度も清浄度も両方ほしい企業検索** | **AHS [Lean] ＋ 選択的 Cross-Encoder リランク**（一軍で解決できない少数候補だけ GPU リランクするため GPU コストを約 1/8 に圧縮） |
+| **まったく更新されない静的アーカイブの単発検索** | **BM25+Dense ハイブリッド検索 ＋ リランカー**（オンライン学習ループが不要） |
+| **書き込み時 LLM 予算に余裕がある単発コールドスタート長文会話 QA** | **書き込み LLM 要約型メモリ（Mem0 等）**（事前要約コストと引き換えに単発精度が高い） |
+
+---
+
+## 技術詳細：ベンチマーク実測 ＆ 形式検証サマリー
+
+全評価で **実 LLM（`gpt-4o-mini` またはオープンウェイト `google/gemma-4-12B-it`）** を使用し、Zero-Leak = 0・`read_only` 不変性・TLA+ ランタイム不変条件を全件検証しています。詳細な数式・統計検定・生 JSON は [paper/main.pdf](paper/main.pdf)・[docs/issue31_autoimmune_fix.md](docs/issue31_autoimmune_fix.md)・[docs/pub_step2_generalization.md](docs/pub_step2_generalization.md) を参照してください。
+
+### 1. 動的ライフサイクル耐久テスト（`BEIR/SciFact` 5,183→5,353 文書, `N=45` 独立改訂）
 
 | Embedding | システム | 最新版発見 (`v2 R@3`) | 最新版正答 (`v2 Acc`) | 旧版混入 (`v1`) | ノイズ (`Noise`) | 清浄度 (`Clean Slot`) | インデックス圧縮 | 実効遅延 | 効率 (`Ans/10k Tok`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -108,24 +146,34 @@ open demo/simulator.html
 | **`Qwen3-Emb-4B`** | **AHS [Lean]** | **80.0%** | **73.3%** | **26.7%** | **13.3%** | **86.7%** | **97.9%** | **2.49 ms** | **7.70** |
 | **`Qwen3-Emb-4B`** | **AHS [Full]** | **82.2%** | **75.6%** | **24.4%** | **28.9%** | **82.2%** | **97.9%** | **2.78 ms** | **8.16** |
 
-- **3 シード再現性 (`Qwen3-Embedding-4B`, `N=15` × 3 シード)**: `AHS [Lean]` が **`84.4% ± 3.8` (`v2 R@3`) / `75.6% ± 7.7` (`v2 Acc`) / `91.1%` Clean Slot / `9.09` Ans/10k Tok**、`AHS [Lean] + Reranker` が **`91.1% ± 7.7` (`v2 R@3`) / `82.2% ± 7.7` (`v2 Acc`) / `93.3%` Clean Slot / `9.62` Ans/10k Tok** を達成。
+- **3 シード再現性 (`Qwen3-Embedding-4B`, `N=15` × 3 シード)**: `AHS [Lean]` が **`84.4% ± 3.8` (`v2 R@3`) / `75.6% ± 7.7` (`v2 Acc`) / `91.1%` Clean Slot / `9.09` Ans/10k Tok**、`AHS [Lean] + Reranker` が **`91.1% ± 7.7` (`v2 R@3`) / `9.62` Ans/10k Tok** を達成。
+- **重度語彙ドリフト（Step 3a）**: 言い回しが大きく変わる環境で `AHS Closed-Loop` が **`66.9%` Recall@5** を記録し、`Hybrid + Reranker`（`47.5%`）を **`+19.4pt`**、`BM25 + Dense`（`19.4%`）を大幅に上回りました。
 
 ### 2. 外部公認ベンチマーク（`LongMemEval-S` & 日本語完全オープンウェイト `JQaRA`）
 
-詳細は [docs/pub_step2_generalization.md](docs/pub_step2_generalization.md) を参照。
-
 - **`LongMemEval-S`（60問・単発コールドスタート）**: `AHS [Cone-Tangent GS]` は `Hybrid + Reranker` と同等の正答率（`28.3%` vs Static Top-K `21.7%`）を **1,044 倍高速（0.75 ms）** かつ **`Mem0-Style` 比 12.6 倍の低トークン（3,267 vs 41,118 tok/q、書き込み LLM 0 回）** で達成（なお書き込み時 LLM 要約コストを払う `Mem0-Style` の単発コールドスタート QA 正答率は `51.7%`）。
-- **日本語 `JQaRA`（4,988文書・完全オープンウェイト `ruri-v3-310m` + `ruri-v3-reranker-310m` + `Gemma 4 12B`）**: 商用 API ゼロで `AHS [Lean]` が **`v2 R@3 = 84.0%`**, **`v2 Acc = 76.0%`**（`Hybrid + Reranker` とタイ）, **`Clean Slot = 74.7%`**（`+42.7pt`）, **希少知識回復 `93.3%`**（MemoryBank は `0.0%`）, **`Gemma 4 12B` JSON 引用遵守率 `100.0%`** を達成。
+- **日本語 `JQaRA`（4,988文書・完全オープンウェイト `ruri-v3-310m` + `ruri-v3-reranker-310m` + `Gemma 4 12B`）**: 商用 API ゼロで `AHS [Lean]` が **`v2 Acc = 76.0%`**（`Hybrid + Reranker` とタイ）, **`Clean Slot = 74.7%`**（`+42.7pt`）, **希少知識回復 `93.3%`**（MemoryBank は `0.0%`）, **`Gemma 4 12B` JSON 引用遵守率 `100.0%`** を達成。
 
 ### 3. TLA+ / TLC2 形式検証
 
-[specs/AHS_Core.tla](specs/AHS_Core.tla) にてコア状態遷移を形式仕様化し、全 4 構成（修正前反例再現＋Liveness `756,209` 状態 / Speciation `1,551,583` 状態 / Apoptosis `617,807` 状態、いずれも **0 エラー**）を GitHub Actions CI で自動検証しています。
+[specs/AHS_Core.tla](specs/AHS_Core.tla) にてコア状態遷移を形式仕様化し、全 4 構成（修正前反例再現＋Liveness `756,209` 状態 / Speciation `1,551,583` 状態 / Apoptosis `617,807` 状態、合計 **`2,925,599` 状態・0 エラー**）を GitHub Actions CI で自動検証しています。
 
 ---
 
-## 再現手順・プレプリント・ライセンス
+## AI 共同研究の明記（Research Collaboration）
 
-- arXiv プレプリント原稿（LaTeX ソース / 17 ページ PDF / 図表自動生成）: **[paper/main.pdf](paper/main.pdf)** · **[paper/main.tex](paper/main.tex)**
-- 全ベンチマーク（Step 1〜4・Pub Step 1〜2・Issue #31）および TLA+/TLC2 の 1 コマンド再現手順: **[REPRODUCIBILITY.md](REPRODUCIBILITY.md)**
+本プロジェクトおよび GitHub 上で公開しているテクニカル・プレプリント（[paper/main.pdf](paper/main.pdf)）は、個人による独立研究として制作されたものです。
+
+- **発案・方針決定（人間: `redwell`）**：異分野のアイデア統合・仮説設定・検証方針・プロダクト方向性の立案。
+- **研究・実装・執筆の共同遂行（AI: `Gemini Neon` & `Gemini Carbon`）**：数理定式化、コア実装、TLA+/TLC2 形式検証、ベンチマーク設計・評価、独立模擬査読、プレプリント執筆を Google Gemini モデル（**Gemini Neon** および **Gemini Carbon**）との協働によって進めました。
+
+すべてのコード・TLA+ 仕様・実測 JSON・図表生成スクリプトを公開しており、誰でも独立に再検証できます。
+
+---
+
+## プレプリント・再現手順・ライセンス
+
+- テクニカル・プレプリント（GitHub 公開 LaTeX / PDF / 図表自動生成）: **[paper/main.pdf](paper/main.pdf)** · **[paper/main.tex](paper/main.tex)**
+- 全ベンチマークおよび TLA+/TLC2 の 1 コマンド再現手順: **[REPRODUCIBILITY.md](REPRODUCIBILITY.md)**
 - TLA+ 形式仕様の詳細: **[specs/README.md](specs/README.md)**
 - ライセンス: **[MIT License](LICENSE)**

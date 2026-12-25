@@ -181,7 +181,7 @@ All four figures in `paper/figures/` are generated deterministically from the co
 # Regenerate all PDF/PNG figures from committed JSONs
 uv run --with matplotlib python paper/scripts/generate_figures.py
 
-# Compile paper/main.pdf (requires pdflatex + bibtex; compatible with minimal BasicTeX / arXiv TeXLive)
+# Compile paper/main.pdf (requires pdflatex + bibtex; compatible with minimal BasicTeX / TeXLive)
 make -C paper pdf
 ```
 
