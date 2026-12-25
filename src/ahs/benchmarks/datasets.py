@@ -11,7 +11,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
-from typing import Dict, List
+from typing import Dict, List, Sequence
 
 import numpy as np
 
@@ -19,6 +19,9 @@ import numpy as np
 _BEIR_SCIFACT_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip"
 _HF_JQARA_ROWS_URL = "https://datasets-server.huggingface.co/rows"
 _HF_HOTPOTQA_DATASET = "hotpotqa/hotpot_qa"
+_HF_LONGMEMEVAL_S_URL = (
+    "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json"
+)
 
 
 @dataclass
@@ -428,4 +431,154 @@ def load_hotpotqa(
                 tmp_path.unlink(missing_ok=True)
 
     return _parse_hotpotqa_rows(rows, split=split, max_queries=max_queries)
+
+
+@dataclass
+class LongMemEvalSession:
+    """Single chronological dialogue session in a LongMemEval user history."""
+
+    session_id: str
+    date: str
+    day_offset: int
+    text: str
+
+
+@dataclass
+class LongMemEvalInstance:
+    """Standardized LongMemEval evaluation instance (xiaowu0162/longmemeval-cleaned)."""
+
+    question_id: str
+    question_type: str
+    question: str
+    answer: str
+    question_date: str
+    sessions: List[LongMemEvalSession]
+    answer_session_ids: List[str]
+
+
+def _parse_lme_date_days(date_str: str) -> int:
+    """Parse YYYY/MM/DD or YYYY-MM-DD (with optional weekday/time suffix) to ordinal day."""
+    import datetime as _dt
+    import re as _re
+
+    m = _re.search(r"(\d{4})[/-](\d{2})[/-](\d{2})", date_str or "")
+    if not m:
+        return 0
+    try:
+        return _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).toordinal()
+    except ValueError:
+        return 0
+
+
+def parse_longmemeval_records(
+    raw_records: List[Dict[str, object]],
+    *,
+    question_types: Sequence[str] | None = None,
+    max_per_type: int | None = None,
+    exclude_abstention: bool = True,
+    max_session_chars: int = 3200,
+) -> List[LongMemEvalInstance]:
+    """Parse LongMemEval JSON array into structured chronological instances."""
+    allowed = set(question_types) if question_types is not None else None
+    counts_by_type: Dict[str, int] = {}
+    instances: List[LongMemEvalInstance] = []
+
+    for rec in raw_records:
+        qid = str(rec.get("question_id", "")).strip()
+        if not qid:
+            continue
+        if exclude_abstention and qid.endswith("_abs"):
+            continue
+        qtype = str(rec.get("question_type", "unknown")).strip()
+        if allowed is not None and qtype not in allowed:
+            continue
+        if max_per_type is not None and counts_by_type.get(qtype, 0) >= max_per_type:
+            continue
+
+        question = str(rec.get("question", "")).strip()
+        answer = str(rec.get("answer", "")).strip()
+        q_date = str(rec.get("question_date", "")).strip()
+        ans_sids = [str(s).strip() for s in (rec.get("answer_session_ids") or []) if str(s).strip()]  # type: ignore[union-attr]
+        raw_sids = list(rec.get("haystack_session_ids") or [])  # type: ignore[arg-type]
+        raw_dates = list(rec.get("haystack_dates") or [])  # type: ignore[arg-type]
+        raw_sessions = list(rec.get("haystack_sessions") or [])  # type: ignore[arg-type]
+
+        if not (question and answer and ans_sids and raw_sessions):
+            continue
+
+        ordinals = [_parse_lme_date_days(str(d)) for d in raw_dates]
+        valid_ords = [o for o in ordinals if o > 0]
+        min_ord = min(valid_ords) if valid_ords else 0
+
+        sessions: List[LongMemEvalSession] = []
+        seen_sids: Dict[str, int] = {}
+        ans_sid_set = set(ans_sids)
+        resolved_ans_sids: List[str] = list(ans_sids)
+        for idx, turns in enumerate(raw_sessions):
+            raw_sid = str(raw_sids[idx]).strip() if idx < len(raw_sids) else f"sess_{idx}"
+            occ = seen_sids.get(raw_sid, 0)
+            seen_sids[raw_sid] = occ + 1
+            sid = raw_sid if occ == 0 else f"{raw_sid}__dup{occ}"
+            if occ > 0 and raw_sid in ans_sid_set and isinstance(turns, list):
+                if any(isinstance(t, dict) and bool(t.get("has_answer")) for t in turns):
+                    resolved_ans_sids.append(sid)
+            d_str = str(raw_dates[idx]).strip() if idx < len(raw_dates) else ""
+            ord_d = ordinals[idx] if idx < len(ordinals) else 0
+            day_off = (ord_d - min_ord) if (ord_d > 0 and min_ord > 0) else idx
+            lines: List[str] = [f"[Session {sid} | Date: {d_str}]"]
+            if isinstance(turns, list):
+                for t in turns:
+                    if isinstance(t, dict):
+                        role = str(t.get("role", "user")).strip()
+                        content = str(t.get("content", "")).strip()
+                        if content:
+                            lines.append(f"{role}: {content}")
+            joined = "\n".join(lines)
+            if len(joined) > max_session_chars:
+                joined = joined[: max_session_chars - 3] + "..."
+            sessions.append(
+                LongMemEvalSession(session_id=sid, date=d_str, day_offset=max(0, day_off), text=joined)
+            )
+
+        # Ensure chronological order (stable sort by day_offset)
+        sessions.sort(key=lambda s: s.day_offset)
+        counts_by_type[qtype] = counts_by_type.get(qtype, 0) + 1
+        instances.append(
+            LongMemEvalInstance(
+                question_id=qid,
+                question_type=qtype,
+                question=question,
+                answer=answer,
+                question_date=q_date,
+                sessions=sessions,
+                answer_session_ids=resolved_ans_sids,
+            )
+        )
+    return instances
+
+
+def load_longmemeval(
+    cache_dir: str | Path = ".ahs_cache/datasets",
+    *,
+    question_types: Sequence[str] | None = ("knowledge-update", "multi-session"),
+    max_per_type: int | None = None,
+    exclude_abstention: bool = True,
+    max_session_chars: int = 3200,
+) -> List[LongMemEvalInstance]:
+    """Download (once) and load official `longmemeval_s_cleaned.json` from HuggingFace."""
+    base = Path(cache_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    cache_file = base / "longmemeval_s_cleaned.json"
+    if not cache_file.exists():
+        _download_file_atomic(_HF_LONGMEMEVAL_S_URL, cache_file, timeout=180.0)
+    raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"Expected JSON array in {cache_file}, got {type(raw).__name__}")
+    return parse_longmemeval_records(
+        raw,
+        question_types=question_types,
+        max_per_type=max_per_type,
+        exclude_abstention=exclude_abstention,
+        max_session_chars=max_session_chars,
+    )
 

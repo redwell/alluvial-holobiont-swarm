@@ -44,10 +44,26 @@ class Embedder(ABC):
     def embed_texts(self, texts: Sequence[str]) -> np.ndarray:
         """Return an (N, dim) float32 array of unit vectors."""
 
+    def format_query(self, text: str) -> str:
+        """Optional query-side instruction/prefix formatting (identity for symmetric embedders)."""
+        return text
+
+    def format_document(self, text: str) -> str:
+        """Optional document-side prefix formatting (identity for symmetric embedders)."""
+        return text
+
+    def embed_queries(self, texts: Sequence[str]) -> np.ndarray:
+        """Embed a batch of queries using query-side formatting if configured."""
+        return self.embed_texts([self.format_query(t) for t in texts])
+
+    def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
+        """Embed a batch of documents using document-side formatting if configured."""
+        return self.embed_texts([self.format_document(t) for t in texts])
+
     def embed_query(self, text: str) -> Vector:
         if not text.strip():
             raise ValueError("Query text must not be empty")
-        mat = self.embed_texts([text])
+        mat = self.embed_queries([text])
         return mat[0]
 
 

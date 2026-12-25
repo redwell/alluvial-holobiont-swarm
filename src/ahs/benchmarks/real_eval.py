@@ -478,15 +478,15 @@ def evaluate_cold_start_dataset(
 ) -> Step1DatasetReport:
     """Evaluate Cold-Start parity with strict Out-of-Sample calibration (zero test-qrel leakage)."""
     doc_ids = list(dataset.corpus.keys())
-    doc_mat = embedder.embed_texts([dataset.corpus[did] for did in doc_ids])
+    doc_mat = embedder.embed_documents([dataset.corpus[did] for did in doc_ids])
     qids = list(dataset.queries.keys())
-    query_mat = embedder.embed_texts([dataset.queries[qid] for qid in qids])
+    query_mat = embedder.embed_queries([dataset.queries[qid] for qid in qids])
 
     if calibration_dataset is not None:
         cal_doc_ids = list(calibration_dataset.corpus.keys())
-        cal_doc_mat = embedder.embed_texts([calibration_dataset.corpus[did] for did in cal_doc_ids])
+        cal_doc_mat = embedder.embed_documents([calibration_dataset.corpus[did] for did in cal_doc_ids])
         cal_qids = list(calibration_dataset.queries.keys())
-        cal_q_mat = embedder.embed_texts([calibration_dataset.queries[qid] for qid in cal_qids])
+        cal_q_mat = embedder.embed_queries([calibration_dataset.queries[qid] for qid in cal_qids])
         sim_profile = profile_similarity_distribution(
             cal_doc_ids,
             cal_doc_mat,

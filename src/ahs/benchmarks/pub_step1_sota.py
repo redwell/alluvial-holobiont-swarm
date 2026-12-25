@@ -357,8 +357,8 @@ def evaluate_pub_step1_lifecycle(
     # 1. Out-of-Sample calibration (strictly cal_ds only)
     cal_dids = list(cal_ds.corpus.keys())
     cal_qids = list(cal_ds.queries.keys())
-    cal_doc_mat = embedder.embed_texts([cal_ds.corpus[d] for d in cal_dids])
-    cal_q_mat = embedder.embed_texts([cal_ds.queries[q] for q in cal_qids])
+    cal_doc_mat = embedder.embed_documents([cal_ds.corpus[d] for d in cal_dids])
+    cal_q_mat = embedder.embed_queries([cal_ds.queries[q] for q in cal_qids])
     sim_profile = profile_similarity_distribution(
         cal_dids,
         cal_doc_mat,
@@ -389,7 +389,7 @@ def evaluate_pub_step1_lifecycle(
 
     # 3. Embed initial corpus + dynamic texts + queries
     base_dids = list(eval_ds.corpus.keys())
-    base_doc_mat = embedder.embed_texts([eval_ds.corpus[d] for d in base_dids])
+    base_doc_mat = embedder.embed_documents([eval_ds.corpus[d] for d in base_dids])
     doc_texts: Dict[str, str] = dict(eval_ds.corpus)
     doc_vecs: Dict[str, np.ndarray] = {
         did: normalize(base_doc_mat[i]) for i, did in enumerate(base_dids)
@@ -404,7 +404,7 @@ def evaluate_pub_step1_lifecycle(
         dyn_texts.append((item.doc_id, item.content))
 
     if dyn_texts:
-        dyn_mat = embedder.embed_texts([txt for _, txt in dyn_texts])
+        dyn_mat = embedder.embed_documents([txt for _, txt in dyn_texts])
         for i, (did, txt) in enumerate(dyn_texts):
             doc_texts[did] = txt
             doc_vecs[did] = normalize(dyn_mat[i])
@@ -420,7 +420,7 @@ def evaluate_pub_step1_lifecycle(
         all_queries.append(bs.eval_q)
 
     unique_queries = _dedup_preserve_order(all_queries)
-    q_mat_all = embedder.embed_texts(unique_queries)
+    q_mat_all = embedder.embed_queries(unique_queries)
     q_vecs: Dict[str, np.ndarray] = {q: normalize(q_mat_all[i]) for i, q in enumerate(unique_queries)}
 
     # 4. Initialize all baseline + AHS systems at t=0
@@ -897,9 +897,9 @@ def evaluate_pub_step1_step3_drift(
 ) -> PubStep1DriftReport:
     """Compare Static Top-K, BM25 Hybrid, Hybrid+Cross-Encoder, AHS, and AHS+Cross-Encoder on Step 3a drift."""
     cal_doc_ids = list(calibration_dataset.corpus.keys())
-    cal_doc_mat = embedder.embed_texts([calibration_dataset.corpus[d] for d in cal_doc_ids])
+    cal_doc_mat = embedder.embed_documents([calibration_dataset.corpus[d] for d in cal_doc_ids])
     cal_qids = list(calibration_dataset.queries.keys())
-    cal_q_mat = embedder.embed_texts([calibration_dataset.queries[q] for q in cal_qids])
+    cal_q_mat = embedder.embed_queries([calibration_dataset.queries[q] for q in cal_qids])
     sim_profile = profile_similarity_distribution(
         cal_doc_ids,
         cal_doc_mat,
@@ -919,7 +919,7 @@ def evaluate_pub_step1_step3_drift(
         selected_qids = all_qids
 
     corpus_ids = list(eval_dataset.corpus.keys())
-    corpus_mat = embedder.embed_texts([eval_dataset.corpus[d] for d in corpus_ids])
+    corpus_mat = embedder.embed_documents([eval_dataset.corpus[d] for d in corpus_ids])
     batch_items = [(did, eval_dataset.corpus[did], corpus_mat[idx]) for idx, did in enumerate(corpus_ids)]
 
     train_by_stage: Dict[int, List[str]] = {s: [] for s in range(4)}
@@ -956,8 +956,8 @@ def evaluate_pub_step1_step3_drift(
     if not disjoint_ok:
         raise AssertionError("Step 3a train/eval query overlap detected!")
 
-    train_mats = {s: embedder.embed_texts(train_by_stage[s]) for s in range(4)}
-    eval_mats = {s: embedder.embed_texts(eval_by_stage[s]) for s in range(4)}
+    train_mats = {s: embedder.embed_queries(train_by_stage[s]) for s in range(4)}
+    eval_mats = {s: embedder.embed_queries(eval_by_stage[s]) for s in range(4)}
 
     static_topk = StaticTopKRAG()
     static_topk.ingest_batch(batch_items, timestamp=0)
@@ -1182,30 +1182,35 @@ def _format_track_section(track: PubStep1LifecycleTrackReport, heading: str) -> 
     return lines
 
 
-def load_lifecycle_track_report(path: str | Path) -> PubStep1LifecycleTrackReport:
-    """Deserialize a saved PubStep1LifecycleTrackReport JSON (e.g., from a Colab GPU run)."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    rows = [PubStep1SystemRow(**r) for r in raw.get("results", [])]
+def lifecycle_track_report_from_dict(raw: Dict[str, object]) -> PubStep1LifecycleTrackReport:
+    """Deserialize an in-memory dict into PubStep1LifecycleTrackReport."""
+    rows = [PubStep1SystemRow(**r) for r in raw.get("results", [])]  # type: ignore[union-attr]
     return PubStep1LifecycleTrackReport(
         track_label=str(raw["track_label"]),
         llm_model=str(raw["llm_model"]),
         reranker_model=str(raw["reranker_model"]),
         reranker_device=str(raw.get("reranker_device", "")),
-        reranker_ms_per_pair=raw.get("reranker_ms_per_pair"),
+        reranker_ms_per_pair=raw.get("reranker_ms_per_pair"),  # type: ignore[arg-type]
         dataset_name=str(raw["dataset_name"]),
-        initial_docs=int(raw["initial_docs"]),
-        final_docs=int(raw["final_docs"]),
-        num_routine=int(raw["num_routine"]),
-        num_revised=int(raw["num_revised"]),
-        num_black_swan=int(raw["num_black_swan"]),
-        zero_leak_overlaps=int(raw["zero_leak_overlaps"]),
+        initial_docs=int(raw["initial_docs"]),  # type: ignore[arg-type]
+        final_docs=int(raw["final_docs"]),  # type: ignore[arg-type]
+        num_routine=int(raw["num_routine"]),  # type: ignore[arg-type]
+        num_revised=int(raw["num_revised"]),  # type: ignore[arg-type]
+        num_black_swan=int(raw["num_black_swan"]),  # type: ignore[arg-type]
+        zero_leak_overlaps=int(raw["zero_leak_overlaps"]),  # type: ignore[arg-type]
         read_only_immutability_verified=bool(raw["read_only_immutability_verified"]),
-        tla_invariant_checks_passed=int(raw["tla_invariant_checks_passed"]),
-        tla_invariant_checks_total=int(raw["tla_invariant_checks_total"]),
-        llm_telemetry=dict(raw.get("llm_telemetry", {})),
+        tla_invariant_checks_passed=int(raw["tla_invariant_checks_passed"]),  # type: ignore[arg-type]
+        tla_invariant_checks_total=int(raw["tla_invariant_checks_total"]),  # type: ignore[arg-type]
+        llm_telemetry=dict(raw.get("llm_telemetry", {})),  # type: ignore[arg-type]
         results=rows,
-        per_query_metrics=dict(raw.get("per_query_metrics", {})),
+        per_query_metrics=dict(raw.get("per_query_metrics", {})),  # type: ignore[arg-type]
     )
+
+
+def load_lifecycle_track_report(path: str | Path) -> PubStep1LifecycleTrackReport:
+    """Deserialize a saved PubStep1LifecycleTrackReport JSON (e.g., from a Colab GPU run)."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return lifecycle_track_report_from_dict(raw)
 
 
 def format_pub_step1_markdown(report: PubStep1FullReport) -> str:
