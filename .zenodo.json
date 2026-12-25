@@ -1,0 +1,22 @@
+{
+  "title": "Alluvial Holobiont Swarm (AHS): Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees",
+  "description": "Self-cleaning, zero-write-LLM long-term memory engine for AI agents (pure NumPy, ~1ms CPU search, 98% active index compression, formally verified across 2.93M TLA+/TLC2 states). Includes MIT-licensed Python package (LivingMemory / AgentMemory API), TLA+ specifications, reproducible benchmark JSON artifacts, figure generation pipeline, and compiled technical preprint PDF. Conceived by redwell and developed collaboratively with Google Gemini models (Gemini Neon and Gemini Carbon).",
+  "upload_type": "software",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "redwell"
+    }
+  ],
+  "keywords": [
+    "agent memory",
+    "retrieval-augmented generation",
+    "RAG",
+    "swarm intelligence",
+    "self-organizing memory",
+    "TLA+",
+    "formal verification",
+    "large language models"
+  ],
+  "access_right": "open"
+}
