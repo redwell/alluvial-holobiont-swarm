@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: Pytest & Wheel (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run test suite
+        run: pytest -v
+
+      - name: Run zero-API-key quickstart example
+        run: python examples/quickstart_local.py
+
+      - name: Build sdist & wheel and verify isolated wheel import & CLI
+        run: |
+          python -m build
+          python -m venv /tmp/wheel-check
+          /tmp/wheel-check/bin/pip install --upgrade pip
+          /tmp/wheel-check/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-check/bin/python -c "from pathlib import Path; import ahs; assert (Path(ahs.__file__).parent / 'py.typed').is_file(); m = ahs.LivingMemory(); m.remember('hello world', memory_id='h1'); assert m.recall('hello').ids == ['h1']; print('Wheel smoke OK:', ahs.__version__)"
+          /tmp/wheel-check/bin/ahs --help > /dev/null
+
+  tla-formal-verification:
+    name: TLA+ / TLC2 Formal Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache tla2tools.jar
+        id: cache-tla
+        uses: actions/cache@v4
+        with:
+          path: .ahs_cache/tools/tla2tools.jar
+          key: tla2tools-v1.8.0-9b36e67c
+
+      - name: Download and verify pinned tla2tools.jar (SHA-256)
+        if: steps.cache-tla.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .ahs_cache/tools
+          curl -fL --retry 3 \
+            -o .ahs_cache/tools/tla2tools.jar.tmp \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  .ahs_cache/tools/tla2tools.jar.tmp" | sha256sum -c -
+          mv .ahs_cache/tools/tla2tools.jar.tmp .ahs_cache/tools/tla2tools.jar
+
+      - name: Verify PreFix reproduces invariant counterexample (expected TLC2 exit code 12)
+        working-directory: specs
+        run: |
+          set +e
+          java -XX:+UseParallelGC -cp ../.ahs_cache/tools/tla2tools.jar tlc2.TLC \
+            -workers auto -cleanup -deadlock -noGenerateSpecTE \
+            -config AHS_Core_PreFix.cfg AHS_Core.tla
+          rc=$?
+          set -e
+          if [ "$rc" -ne 12 ]; then
+            echo "ERROR: AHS_Core_PreFix.cfg exited with $rc (expected 12: TLC_INVARIANT_VIOLATED_BEHAVIOR)!"
+            exit 1
+          fi
+          echo "PreFix invariant counterexample reproduced cleanly (exit=12)."
+
+      - name: Exhaustive TLC2 verification (Liveness, Speciation, Apoptosis)
+        working-directory: specs
+        run: |
+          for cfg in AHS_Core_Liveness.cfg AHS_Core_Speciation.cfg AHS_Core_Apoptosis.cfg; do
+            echo "=== Running TLC2 on $cfg ==="
+            java -XX:+UseParallelGC -cp ../.ahs_cache/tools/tla2tools.jar tlc2.TLC \
+              -workers auto -metadir "/tmp/tlc_${cfg%.cfg}" -cleanup -deadlock -noGenerateSpecTE \
+              -config "$cfg" AHS_Core.tla
+          done
