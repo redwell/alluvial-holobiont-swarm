@@ -1,99 +1,214 @@
 # Alluvial Holobiont Swarm (AHS)
-**沖積ホロビオント群知能 — 動的に増えるドキュメントとドリフトするクエリに適応する群知能ナレッジマネジメント**
 
-従来のベクトルDBやGraphRAGが抱える**「死んだ固定座標へのピン留め」**と**「中央集権的な再インデックスの限界」**を打破するため、3つの異分野の複雑系原理を交差・統合した実験的ナレッジマネジメント・アーキテクチャです。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![CI](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml)
+[![Formal Verification: TLA+ / TLC2](https://img.shields.io/badge/TLA%2B%20%2F%20TLC2-Verified-brightgreen.svg)](specs/README.md)
 
-## コンセプト：3領域のクロスオーバー
+**Self-evolving, zero-write-LLM agent memory and dynamic RAG engine powered by alluvial swarm intelligence and immune homeostasis.**
 
-| 導入領域 | 抽出した局所メカニズム | 解決する課題 |
-| :--- | :--- | :--- |
-| **河川地形学 × アクティブマター** | 特徴量を固定座標ではなく推進スピンとみなし、クエリ水流の**せん断応力**で岸を削り再堆積させる（河川の蛇行・三日月湖化） | クエリ・ドリフトへの空間的追従と死蔵ルートの自然分離 |
-| **ハイエク的市場 × 共生生態系** | 自身が満たせなかった**残差需要（食べ残し）**だけを下請け発注し、類似ライバルと**ガウゼ反発・混雑地代**で競合。採算割れは**休眠胞子**へ | 冗長な類似検索の排除、異種補完チームの自生、無索引での新着代謝とスーパーブルーム |
-| **獲得免疫 × 菌根網 × 睡眠神経** | 原文（核）は不変のまま**表皮レセプターのみ脱皮**。**菌根（Wood Wide Web）**で基礎知識へ栄養を逆流分配し、**睡眠リプレイ**で直結バイパスを創発 | ハルシネーションなき語彙適応、公共財（基礎知識）の保護、暗黙知ショートカットの発見 |
+[日本語版 README はこちら (README.ja.md)](README.ja.md) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Interactive Browser Simulator](demo/simulator.html)
 
-## 単体が持つ「4つの局所ルール」
+---
 
-中央インデックスは存在せず、各知識セル $i$ は不変の原文コア $\mathbf{k}_i$、可変の表皮レセプター $\mathbf{r}_i$、活力エネルギー $E_i$、局所菌糸チューブ $\{D_{ij}\}$ のみを持ちます。
+## Why AHS?
 
-1. **残差屈折と下請け連鎖**：クエリ水流 $(\mathbf{q}, B)$ から自身の核 $\mathbf{k}_i$ で満たせる成分を吸収し、未解決の残差水流 $\mathbf{q}_{\text{res}}$ へ屈折させて近傍へ下請けパスする。
-2. **せん断侵食と表皮の3力脱皮**：水流との角度ズレ（せん断応力）で再流動化し、表皮 $\mathbf{r}_i$ を「①クエリ引力 − ②類似ライバルとのガウゼ斥力 − ③原文コアへの誠実性バネ」で更新する。
-3. **粘菌チューブ還流と混雑地代・ギャップ発芽**：連続発火チューブを太くして上流の基礎セルへ栄養を還流。混雑地代で $E_i \le 0$ となったセルは維持費ゼロの**休眠胞子（Spore）**へ沈降し、表層を貫通した未充足クエリでのみ一斉発芽（スーパーブルーム）する。
-4. **睡眠圧縮リプレイ**：アイドル時に高変動セルが高速スパイクを発火し、多段経路 $A \to B \to C$ に直結バイパス $D_{AC}$ を創発しつつ微弱ノイズ管を剪定する。
+Static vector databases and heavy write-time LLM memory extractors hit two opposite failure modes in long-running AI agents and evolving knowledge bases:
 
-詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
+- **Static RAG / Hybrid+Reranker** never forgets outdated facts (`v1`) or noisy stubs—top-`k` slots stay polluted (`Clean Slot = 26–50%`), latency climbs to hundreds of milliseconds with cross-encoders, and the active index grows unbounded.
+- **Write-LLM Memory Systems (e.g., Mem0-style extraction)** call an LLM on every ingested session (`~40k+` write tokens per user), making continuous ingestion expensive.
+- **Naive Time-Decay Memory (e.g., Ebbinghaus MemoryBank)** forgets rare but vital "Black Swan" facts permanently (`0–36%` recovery).
 
-## ディレクトリ構成
+**Alluvial Holobiont Swarm (AHS)** takes a third path: **zero write-time LLM calls**, **pure NumPy (`numpy>=2.0` only) core**, and **four decentralized biological/physical local rules** that continuously self-organize, quarantine stale/noisy cells, protect proven specialists, compress the active search pool by **~98%**, and resurrect dormant spores on demand during rare queries.
 
-```text
-.
-├── README.md
-├── pyproject.toml
-├── docs/
-│   ├── architecture.md            # 数理モデル・創発現象・3領域統合の詳細設計書
-│   ├── benchmark_report.md        # 合成クエリ・ドリフト＆動的文書流入ベンチマーク結果
-│   ├── real_data_benchmark_plan.md # 実データ検証（Step 1〜4）ロードマップ計画書
-│   ├── bench_step1_report.md      # Step 1/4: JQaRA & BEIR/SciFact 実測レポート (OpenAI Embedding)
-│   ├── bench_step2_report.md      # Step 2/4: HotpotQA マルチホップ・LLM信用割り当て・睡眠バイパス実測レポート
-│   ├── bench_step3_report.md      # Step 3/4: BEIR/SciFact 語彙ドリフト・多義クローン種分化・誠実性バネ検証レポート
-│   ├── bench_step4_report.md      # Step 4/4: BEIR/SciFact 動的ライフサイクル総合耐久テストレポート
-│   └── real_data_benchmark_results.md # Step 1〜4 実データベンチマーク総合結果 ＆ プロダクト Go/No-Go レポート
-├── demo/
-│   └── simulator.html       # ブラウザ単体で動作するインタラクティブ群知能シミュレーター
-├── src/
-│   └── ahs/                 # NumPyベクトル演算コアエンジン & RAGパイプライン
-│       ├── __init__.py
-│       ├── models.py        # KnowledgeCell / QueryPulse / QueryTrace (2フェーズ決済)
-│       ├── swarm.py         # 4つの局所ルール・事後信用割り当て・クローン種分化エンジン
-│       ├── chunker.py       # 見出し階層パンくず付き Markdown チャンカー
-│       ├── embeddings.py    # Embeddingアダプタ (Local N-gram Hashing / OpenAI / Gemini)
-│       ├── llm.py           # 根拠引用・フリーライダー棄却評価アダプタ (Local / OpenAI / Gemini)
-│       ├── storage.py       # 不変原典 Vault と軽量セル状態層の2層分離スナップショット永続化
-│       ├── pipeline.py      # AHSRAGPipeline エンドツーエンド統合クラス
-│       ├── cli.py           # `ahs` コマンドラインインターフェース
-│       └── benchmarks/      # Static Top-K / Recency / Graph+MMR との比較評価スイート
-└── tests/
-    ├── test_swarm_smoke.py          # 基本創発挙動のスモークテスト
-    ├── test_issue1_core_engine.py   # クローン種分化・パラメータ感度・大規模バッチ検証
-    ├── test_issue2_benchmarks.py    # 4大指標ベンチマーク再現性・優位性テスト
-    └── test_issue3_rag_pipeline.py  # 信用割り当て・フリーライダー排除・2層永続化・CLIテスト
+---
+
+## Architecture Overview
+
+Each knowledge cell $i$ carries an **immutable source core** $\mathbf{k}_i$ (stored in an append-only Vault), a **plastic surface receptor** $\mathbf{r}_i$ (in a lightweight dynamic State tier), metabolic **energy** $E_i$, **mycelial tubes** $\{D_{ij}\}$, and **peripheral self-tolerance** memory (`adoption_count`, `home_query_vec`).
+
+```mermaid
+flowchart LR
+    Q["Query Pulse (q, B)"] --> P1["1. Cone-Preserving Tangent GS<br/>Multi-Hop Residual Routing"]
+    P1 -->|Canopy transmits| SP["Dormant Spore Vault<br/>(Superbloom Germination)"]
+    SP --> P1
+    P1 --> LLM["Downstream Agent / LLM<br/>(Answer + Citation Weights)"]
+    LLM --> P2["2. Two-Phase Credit Settlement<br/>(Zero Write-LLM Cost)"]
+    P2 -->|Adopted| R1["Receptor Drift + Honesty Spring<br/>+ Clonal Speciation + Home Epitope"]
+    P2 -->|Off-Niche Proven Cell| R2["Peripheral Self-Tolerance<br/>(Zero-Strike Recoil to Core)"]
+    P2 -->|Stale v1 / Cuckoo / Hijacker| R3["3-Strike Immune Quarantine<br/>(Demote to Zero-Rent Spore)"]
+    R1 --> SL["3. Sleep Cycle<br/>(Crowding Rent + Wood-Wide-Web Reflux<br/>+ Multi-Hop Bypass Replay)"]
+    R2 --> SL
+    R3 --> SL
+    SL -.->|Two-Tier Snapshot| ST["Vault (Immutable Cores)<br/>+ State (Dynamic Receptors)"]
 ```
 
-## クイックスタート
+### The Four Local Rules
+1. **Residual Refraction & Adaptive Multi-Hop Subcontracting**: Absorbs the query component matched by cell $i$ and passes the orthogonal tangent residual to complementary neighbors (no redundant top-`k` clones).
+2. **Alluvial Shear Drift, Honesty Spring & Clonal Speciation**: Shifts receptors $\mathbf{r}_i$ toward real query phrasing while an elastic restoring force toward immutable $\mathbf{k}_i$ prevents hallucination drift; polysemous high-strain cells split into specialized daughter clones with exact energy conservation.
+3. **Immune Quarantine + Peripheral Self-Tolerance & Superbloom Spores**: Unproven noise stubs and superseded `v1` documents lose energy and are quarantined into zero-rent dormant `SPORE`s after 3 strikes, while proven off-niche specialists recoil safely without collateral strikes ([Issue #31](docs/issue31_autoimmune_fix.md)). Dormant spores remain permanently recoverable when an under-covered "Black Swan" query pierces the active canopy.
+4. **Mycelial Reflux & Sleep Bypass Replay**: Active multi-hop chains reinforce conductive tubes and reflux energy to foundational upstream knowledge; periodic `sleep()` cycles mint direct shortcut bypasses (`A -> C`) and prune weak noise links.
 
-### 1. インタラクティブ・シミュレーターを開く
-`demo/simulator.html` をそのままブラウザで開くと、クエリ水流のドラッグ移動（ドリフト）、新着文書の無索引放流、休眠胞子のスーパーブルーム発芽、睡眠リプレイによるバイパス創発を体験できます。
+---
+
+## Installation
+
+AHS's core engine—including its OpenAI and Gemini REST adapters—depends **only on `numpy>=2.0`** (zero external SDK dependencies).
 
 ```bash
-open demo/simulator.html
+# Using uv (recommended)
+uv sync
+
+# Or standard pip (editable install)
+pip install -e .
+
+# Optional extras
+pip install -e ".[dev]"      # pytest & build tools
+pip install -e ".[rerank]"   # HuggingFace / SentenceTransformers cross-encoder rerankers
+pip install -e ".[bench]"    # Full open-weight GPU benchmark suite (Qwen3, ruri-v3, Gemma 4)
 ```
 
-### 2. セットアップとテストの実行
+---
 
-```bash
-uv sync --python 3.13.5
-uv run pytest -v
+## 5-Line Quickstart (`LivingMemory` / `AgentMemory`)
+
+Runs completely offline out of the box (no API keys required):
+
+```python
+from ahs import LivingMemory  # alias: AgentMemory
+
+mem = LivingMemory()  # or LivingMemory(embedder="openai")
+mem.remember("API rate limit v1: 60 req/min.", memory_id="rate_v1")
+mem.remember("API rate limit v2 (supersedes v1): 300 req/min.", memory_id="rate_v2")
+hits = mem.recall("What is the current API rate limit?")
+mem.feedback(hits, adopted=["rate_v2"])  # rewards v2, applies immune strike to stale v1
+mem.sleep()                              # metabolic rent + sleep bypass consolidation
 ```
 
-### 3. CLIで実ドキュメントを投入・検索・睡眠リプレイする
-APIキー不要のローカル決定論モード（`--provider local`）のほか、`OPENAI_API_KEY` / `GEMINI_API_KEY` 環境変数を設定して `--provider openai` / `--provider gemini` も利用できます。
+Persist and reload anytime using the two-tier Vault + State store:
+
+```python
+mem.save("./my_agent_memory")
+reloaded = LivingMemory.load("./my_agent_memory")  # pass embedder="openai" if saved with OpenAI
+```
+
+Run the included examples:
 
 ```bash
-# Markdownディレクトリやファイルを無索引放流（不変Vault + 軽量状態層へ保存）
+# Zero-API-key full lifecycle demo (revision culling, specialist protection, sleep, persistence)
+uv run python examples/quickstart_local.py
+
+# Real OpenAI (text-embedding-3-small + gpt-4o-mini) agent memory demo
+export OPENAI_API_KEY="sk-..."
+uv run python examples/agent_memory_openai.py
+```
+
+### CLI Usage (`ahs`)
+
+```bash
+# Ingest Markdown/text files without building a centralized index
 uv run ahs --store .ahs_store ingest docs/
 
-# 質問を投げてホロビオント検索＆事後信用割り当てフィードバックを実行
-uv run ahs --store .ahs_store ask "クエリ・ドリフトと休眠胞子の発芽はどう動く？"
+# Query with citation-based credit assignment (use --provider openai or gemini for cloud models)
+uv run ahs --store .ahs_store ask "How do dormant spores trigger superbloom?"
 
-# 代謝（混雑地代・胞子化）と睡眠圧縮リプレイ（直結バイパス創発）を実行
+# Run metabolism + sleep bypass replay, and inspect swarm health
 uv run ahs --store .ahs_store sleep
-
-# 群れの健康状態（原典数・現役セル・休眠胞子・クローン株・菌糸数）を確認
 uv run ahs --store .ahs_store status
 ```
 
-### 4. クエリ・ドリフト＆動的流入ベンチマークの実行
+---
 
-```bash
-uv run python -m ahs.benchmarks --markdown-out docs/benchmark_report.md
+## Verified Benchmark Highlights
+
+All results below were measured with **live LLM synthesis (`gpt-4o-mini` or open-weight `google/gemma-4-12B-it`)**, strict zero-leak checks, `read_only` immutability checks, and runtime TLA+ invariant checks (`22/22 PASS`).
+
+### 1. Dynamic Lifecycle Stress Test (`BEIR/SciFact`, 5,183 → 5,353 docs, `N=45` Independent Revisions)
+
+*With Issue #31 Peripheral Self-Tolerance ([full report](docs/issue31_autoimmune_fix.md)).*
+
+| Embedder | System | v2 R@3 | v2 Acc | Stale v1 | Noise | Clean Slot | Index Comp. | Eff. Latency | Ans / 10k Tok |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **OpenAI `3-small`** | Static Top-K Vector RAG | 64.4% | 60.0% | 31.1% | 97.8% | 25.9% | 0.0% | 1.06 ms | 8.38 |
+| **OpenAI `3-small`** | Hybrid + Reranker (`bge-v2-m3`) | 88.9% | 84.4% | 33.3% | 66.7% | 50.4% | 0.0% | 293.96 ms | 9.06 |
+| **OpenAI `3-small`** | MemoryBank (Ebbinghaus) | 26.7% | 22.2% | 2.2% | 100.0% | 10.4% | 0.0% | 1.04 ms | 5.14 |
+| **OpenAI `3-small`** | **AHS [Lean]** | **80.0%** | **75.6%** | **13.3%** | **4.4%** | **94.1%** | **98.3%** | **1.30 ms** | **9.15** |
+| **OpenAI `3-small`** | **AHS [Lean] + Reranker** | **82.2%** | **77.8%** | **13.3%** | **0.0%** | **95.6%** | **98.3%** | **41.44 ms** | **9.48** |
+| **`Qwen3-Emb-4B`** | Static Top-K Vector RAG | 73.3% | 68.9% | 33.3% | 93.3% | 31.1% | 0.0% | 1.57 ms | 9.44 |
+| **`Qwen3-Emb-4B`** | Hybrid + Reranker (`bge-v2-m3`) | 91.1% | 86.7% | 35.6% | 73.3% | 49.6% | 0.0% | 294.22 ms | 9.53 |
+| **`Qwen3-Emb-4B`** | **AHS [Lean]** | **80.0%** | **73.3%** | **26.7%** | **13.3%** | **86.7%** | **97.9%** | **2.49 ms** | **7.70** |
+| **`Qwen3-Emb-4B`** | **AHS [Full]** | **82.2%** | **75.6%** | **24.4%** | **28.9%** | **82.2%** | **97.9%** | **2.78 ms** | **8.16** |
+
+- **3-Seed Reproducibility (`Qwen3-Embedding-4B`, `N=15` × 3 seeds)**: `AHS [Lean]` reaches **`84.4% ± 3.8` `v2 R@3`** / **`75.6% ± 7.7` `v2 Acc`** / **`91.1%` Clean Slot** / **`9.09` Ans/10k Tok**; `AHS [Lean] + Reranker` reaches **`91.1% ± 7.7` `v2 R@3`** / **`82.2% ± 7.7` `v2 Acc`** / **`93.3%` Clean Slot** / **`9.62` Ans/10k Tok**.
+- **226× lower latency than full-corpus Hybrid+Reranker** (`1.30 ms` vs `293.96 ms`) while closing the `v2 Acc` gap to statistical non-significance (`p = 0.289` on OpenAI `N=45`, `p = 0.125` on Qwen3 `N=45`) and leading `Clean Slot` by **`+33` to `+45 pt`** (`p < 0.0001`).
+
+### 2. External Public Benchmarks (`LongMemEval-S` & Japanese 100% Open-Weight `JQaRA`)
+
+*Full tables and statistical tests in [docs/pub_step2_generalization.md](docs/pub_step2_generalization.md).*
+
+- **`LongMemEval-S` (60q, Cold-Start, 3,200-char session cap)**:
+  - `AHS [Cone-Tangent GS]` matches `Hybrid + Reranker` (`28.3%` QA Acc vs `21.7%` Static Top-K, Bootstrap `p = 0.036*`) at **`0.75 ms/q`** (**1,044× faster** than `783.27 ms/q`) and **`3,267` total tokens/q** (**12.6× cheaper** than `Mem0-Style`'s `41,118` tokens/q with `47.3` write-LLM calls/user, though `Mem0-Style` achieves higher `51.7%` single-shot cold-start QA accuracy by paying that write-time LLM summarization cost).
+- **Japanese `JQaRA` (4,988 docs, 100% Open-Weight: `ruri-v3-310m` + `ruri-v3-reranker-310m` + `Gemma 4 12B`, zero commercial APIs)**:
+  - `AHS [Lean]` achieves **`84.0%` `v2 R@3`**, ties `Hybrid + Reranker` on **`76.0%` `v2 Acc`** (vs `52.0%` Static Top-K, `12.0%` MemoryBank), reaches **`74.7%` Clean Slot** (vs `32.0%` Hybrid+Reranker, `p < 0.0001`), **`93.3%` Black Swan recovery** (vs `0.0%` MemoryBank), **`98.8%` index compression**, and **`100.0%` strict JSON citation compliance** on `Gemma 4 12B`.
+
+### 3. Formal Verification (`TLA+ / TLC2`)
+
+The core state machine is formally specified in [specs/AHS_Core.tla](specs/AHS_Core.tla) and exhaustively model-checked on every CI run across 4 configurations:
+
+| TLC2 Config | Scope | States Generated | Distinct States | Result |
+| :--- | :--- | :---: | :---: | :---: |
+| `AHS_Core_PreFix.cfg` | Regression proof (pre-fix semantics) | — | — | Counterexample found (expected) |
+| `AHS_Core_Liveness.cfg` | Safety + Action + Temporal Liveness | 756,209 | 35,364 | **0 errors** |
+| `AHS_Core_Speciation.cfg` | Clonal energy conservation & tube partition | 1,551,583 | 71,943 | **0 errors** |
+| `AHS_Core_Apoptosis.cfg` | 3-Strike apoptosis + peripheral self-tolerance | 617,807 | 56,892 | **0 errors** |
+
+---
+
+## When to Use AHS (Honest Positioning)
+
+| Workload | Recommended Choice |
+| :--- | :--- |
+| **Long-running AI agent memory / evolving SOPs & wikis** (frequent revisions, noisy logs, tight latency/token budgets, zero write-LLM budget) | **AHS [Lean]** (98% index compression, ~1–3 ms latency, 87–95% clean context slots, zero write-LLM cost) |
+| **Large-scale evolving corpora needing both high recall and clean slots** | **AHS [Lean] + Reranker** (combines AHS immune pruning with cross-encoder precision at ~6× lower rerank latency than full-corpus Hybrid+Reranker) |
+| **Static, never-updated document archive with one-shot queries** | **Hybrid Search + Reranker** (no online feedback loop needed) |
+| **Cold-start single-question long-dialogue QA with generous write-time LLM budget** | **Write-LLM Memory Extraction (e.g., Mem0)** (pays ~40k write tokens/user up front for compressed semantic facts) |
+
+---
+
+## Project Layout
+
+```text
+.
+├── LICENSE                        # MIT License
+├── pyproject.toml                 # PEP 621 package metadata & optional extras
+├── README.md                      # English documentation (this file)
+├── README.ja.md                   # Japanese documentation
+├── REPRODUCIBILITY.md             # 1-command reproduction guide (benchmarks & TLA+)
+├── .github/workflows/ci.yml       # Automated Pytest, Wheel build, & TLC2 CI
+├── examples/
+│   ├── quickstart_local.py        # Zero-API-key 5-line LivingMemory demo
+│   └── agent_memory_openai.py     # Real OpenAI agent memory demo
+├── demo/
+│   └── simulator.html             # Standalone interactive browser swarm simulator
+├── specs/
+│   ├── AHS_Core.tla               # TLA+ formal specification of core engine
+│   └── AHS_Core_*.cfg             # 4 TLC2 model-checking configurations
+├── docs/                          # Architecture doc & Step 1–4 / Pub Step 1–2 / #31 reports
+├── src/ahs/
+│   ├── memory.py                  # LivingMemory / AgentMemory 5-line facade
+│   ├── swarm.py                   # Core 4-rule swarm engine + peripheral self-tolerance
+│   ├── models.py                  # KnowledgeCell / QueryPulse / QueryTrace
+│   ├── storage.py                 # Two-tier Vault (immutable) + State (dynamic) store
+│   ├── embeddings.py              # Local hashing + OpenAI + Gemini REST adapters
+│   ├── llm.py                     # Extractive + OpenAI + Gemini citation generators
+│   ├── pipeline.py                # AHSRAGPipeline end-to-end RAG integration
+│   ├── cli.py                     # `ahs` command-line interface
+│   └── benchmarks/                # Reproducible benchmark & statistical test suite
+└── tests/                         # Unit, API, benchmark, and TLA+ invariant fuzz tests
 ```
-最新の実測比較結果は [docs/benchmark_report.md](docs/benchmark_report.md) を参照してください。
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
