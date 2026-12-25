@@ -65,6 +65,8 @@ def verify_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
             )
         if cell.rejection_count < 0:
             raise AssertionError(f"TypeOK violated: negative rejection_count on {cid}")
+        if cell.adoption_count < 0:
+            raise AssertionError(f"TypeOK violated: negative adoption_count on {cid}")
 
         if cell.state == CellState.SPORE:
             if cell.energy != 0.0:
@@ -73,6 +75,11 @@ def verify_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
                 raise AssertionError(f"SporePurityInv violated: SPORE {cid} has delta_energy={cell.delta_energy}")
             if cell.tubes:
                 raise AssertionError(f"SporePurityInv violated: SPORE {cid} has outgoing tubes={cell.tubes}")
+            if cell.adoption_count != 0 or cell.home_query_vec is not None or cell.home_core_affinity != -1.0:
+                raise AssertionError(
+                    f"SporePurityInv violated: SPORE {cid} retains peripheral tolerance state "
+                    f"(adoption_count={cell.adoption_count}, home_core_affinity={cell.home_core_affinity})"
+                )
         else:
             if cell.rejection_count >= 3:
                 raise AssertionError(
@@ -111,17 +118,20 @@ def verify_tla_safety_invariants(swarm: AlluvialHolobiontSwarm) -> None:
 
 def _snapshot_swarm_state(
     swarm: AlluvialHolobiontSwarm,
-) -> Dict[str, Tuple[str, float, float, int, Tuple[Tuple[str, float], ...], bytes]]:
+) -> Dict[str, Tuple[str, float, float, int, int, float, Tuple[Tuple[str, float], ...], bytes, bytes]]:
     """Take a bit-exact state fingerprint to prove read_only=True immutability."""
-    snap: Dict[str, Tuple[str, float, float, int, Tuple[Tuple[str, float], ...], bytes]] = {}
+    snap: Dict[str, Tuple[str, float, float, int, int, float, Tuple[Tuple[str, float], ...], bytes, bytes]] = {}
     for cid, c in swarm.cells.items():
         snap[cid] = (
             c.state.value,
             round(float(c.energy), 8),
             round(float(c.delta_energy), 8),
             int(c.rejection_count),
+            int(c.adoption_count),
+            round(float(c.home_core_affinity), 8),
             tuple(sorted((k, round(float(v), 8)) for k, v in c.tubes.items())),
             np.asarray(c.receptor_vec, dtype=np.float32).tobytes(),
+            np.asarray(c.home_query_vec, dtype=np.float32).tobytes() if c.home_query_vec is not None else b"",
         )
     return snap
 
