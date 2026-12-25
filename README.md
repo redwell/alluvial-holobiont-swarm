@@ -4,6 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml)
 [![Formal Verification: TLA+ / TLC2](https://img.shields.io/badge/TLA%2B%20%2F%20TLC2-Verified-brightgreen.svg)](specs/README.md)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25640413.svg)](https://doi.org/10.5281/zenodo.25640413)
 
 **A self-cleaning, zero-write-LLM long-term memory engine for AI agents — pure `NumPy`, ~1 ms CPU search, no vector DB bloat.**
 
@@ -199,12 +200,15 @@ All code, TLA+ proofs, benchmark JSONs, and figures are open-sourced for full in
 If you reference this project or its GitHub technical preprint ([paper/main.pdf](paper/main.pdf)):
 
 ```bibtex
-@misc{redwell2026ahs,
-  title={Alluvial Holobiont Swarm: Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees},
+@software{redwell2026ahs,
+  title={Alluvial Holobiont Swarm (AHS): Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees},
   author={redwell},
   year={2026},
-  note={Independent technical preprint published on GitHub (developed in collaboration with Google Gemini Neon and Gemini Carbon)},
-  howpublished={\url{https://github.com/redwell/alluvial-holobiont-swarm}}
+  version={v0.4.0},
+  publisher={Zenodo},
+  doi={10.5281/zenodo.25640413},
+  url={https://doi.org/10.5281/zenodo.25640413},
+  note={Independent open-source software and technical preprint (developed in collaboration with Google Gemini Neon and Gemini Carbon)}
 }
 ```
 

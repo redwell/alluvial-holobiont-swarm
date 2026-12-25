@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "Alluvial Holobiont Swarm (AHS): Zero-Write-LLM Self-Organizing Agent Memory with Immune Homeostasis and Formal TLA+ Safety Guarantees"
+message: "If you use this software or technical preprint, please cite it using the Zenodo DOI below."
+type: software
+authors:
+  - alias: redwell
+repository-code: "https://github.com/redwell/alluvial-holobiont-swarm"
+url: "https://github.com/redwell/alluvial-holobiont-swarm"
+doi: "10.5281/zenodo.25640413"
+version: "0.4.0"
+date-released: "2026-12-26"
+license: MIT
+keywords:
+  - agent-memory
+  - rag
+  - retrieval
+  - swarm-intelligence
+  - tla-plus
+  - formal-verification
+  - llm
+abstract: "Self-cleaning, zero-write-LLM long-term memory engine for AI agents built on pure NumPy, formally verified in TLA+/TLC2. Developed by redwell in collaboration with Google Gemini Neon and Gemini Carbon."

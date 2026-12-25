@@ -4,6 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/redwell/alluvial-holobiont-swarm/actions/workflows/ci.yml)
 [![Formal Verification: TLA+ / TLC2](https://img.shields.io/badge/TLA%2B%20%2F%20TLC2-Verified-brightgreen.svg)](specs/README.md)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25640413.svg)](https://doi.org/10.5281/zenodo.25640413)
 
 **書き込み時 LLM コストゼロ・`NumPy` だけで動く、AI エージェント向けの「勝手に掃除される」長期記憶エンジン。**
 
@@ -176,6 +177,7 @@ flowchart LR
 
 ## プレプリント・再現手順・ライセンス
 
+- Zenodo 永続アーカイブ DOI: **[10.5281/zenodo.25640413](https://doi.org/10.5281/zenodo.25640413)**
 - テクニカル・プレプリント（GitHub 公開 LaTeX / PDF / 図表自動生成）: **[paper/main.pdf](paper/main.pdf)** · **[paper/main.tex](paper/main.tex)**
 - 全ベンチマークおよび TLA+/TLC2 の 1 コマンド再現手順: **[REPRODUCIBILITY.md](REPRODUCIBILITY.md)**
 - TLA+ 形式仕様の詳細: **[specs/README.md](specs/README.md)**
