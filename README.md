@@ -117,12 +117,31 @@ Want to see the dynamics visually? Open [demo/simulator.html](demo/simulator.htm
 
 ## When Should You Use AHS? (Honest Guide)
 
+### 1. By Architecture & Budget
+
 | Use Case | Best Choice |
 | :--- | :--- |
 | **AI agent long-term memory, evolving wikis, SOP runbooks** (frequent updates, noisy logs, tight latency/token budget, no write-LLM budget) | **AHS [Lean]** (`98%` index compression, `~1–3 ms` CPU latency, `87–96%` clean slots, `$0` write-LLM cost) |
 | **Large-scale evolving enterprise corpora needing both high recall and clean prompts** | **AHS [Lean] + Selective Cross-Encoder Reranker** (only reranks unadapted/woken candidates: `~8×` lower GPU cost than full-corpus Hybrid+Reranker) |
 | **Static document archive that never changes** (one-shot keyword/semantic search) | **Hybrid Search (BM25 + Dense) + Reranker** (no feedback loop needed) |
 | **One-shot cold-start long-dialogue QA with generous write-time LLM budget** | **Write-LLM Memory Extraction (e.g., Mem0)** (pays `~40k` write tokens/user up front for compressed semantic facts) |
+
+### 2. By Workload & Scale (`v0.4.0` Sweet Spot vs. Boundaries)
+
+Because AHS bounds all internal state (energy, tube degrees/weights, clone count `<= 4`, unit-sphere receptors anchored to immutable cores), it **does not bloat or diverge over tens of thousands of queries**—provided your workload matches its current single-process design:
+
+| Dimension | Sweet Spot (`v0.4.0` Out of the Box) | Where Extra Architecture Is Needed |
+| :--- | :--- | :--- |
+| **Corpus size (per instance)** | **~100 to ~50,000 atomic chunks** (per-user agent, per-team wiki, per-project memory) | `100k+` to multi-million docs in a single shared store |
+| **Query distribution** | **Skewed / Zipf-like** (repeated everyday topics + occasional rare questions; stays fast across 10k+ queries) | Uniformly random, never-repeated one-off queries (triggers frequent cold-archive scans) |
+| **Updates & noise** | Ongoing revisions (`v1 -> v2`), noisy logs, shifting user phrasing | Completely static archive that is never updated |
+| **Feedback loop** | Can return post-answer adoption signals (e.g., LLM citation IDs or user thumbs-up/clicks) + periodic `sleep()` | Pure fire-and-forget search with zero feedback signal |
+| **Concurrency** | Per-user/per-agent instance, or low-to-moderate write concurrency | High-QPS concurrent multi-writer traffic hitting one in-memory instance simultaneously |
+
+### 3. Planned Roadmap
+
+- **Workload Preset Modes ([#38](https://github.com/redwell/alluvial-holobiont-swarm/issues/38))**: One-argument profiles via `LivingMemory(mode=...)` — `"agent"` (default lean self-cleaning), `"wiki"` (higher source-fidelity + time-decayed rejection amnesty for long-lived FAQs), `"strict"` (recall-first for audit/incident runbooks), and `"hybrid_scale"` (AHS hot-tier + external ANN archive).
+- **10k+ Query & Long-Tail Scale Hardening ([#39](https://github.com/redwell/alluvial-holobiont-swarm/issues/39), [#6](https://github.com/redwell/alluvial-holobiont-swarm/issues/6))**: Time-decayed amnesty for unseen rare docs, O(1) incremental SoA matrix updates (no full `vstack` rebuild on germination), pluggable ANN backend (FAISS/HNSW/Qdrant) for the cold archive, and concurrent/WAL persistence support.
 
 ---
 
