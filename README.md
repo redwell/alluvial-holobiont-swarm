@@ -10,6 +10,10 @@
 
 [日本語版 README (README.ja.md)](README.ja.md) · [Technical Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Browser Simulator](demo/simulator.html)
 
+<p align="center">
+  <img src="docs/assets/ahs_demo_en.gif" alt="Alluvial Holobiont Swarm (AHS) — 20-second visual overview showing automatic archiving of stale rules, protection of unrelated topics, and automatic restore on rare queries" width="840">
+</p>
+
 ---
 
 ## What Is AHS? (The 30-Second Developer Pitch)

@@ -10,6 +10,10 @@
 
 [English README](README.md) · [テクニカル・プレプリント PDF (GitHub 公開)](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
 
+<p align="center">
+  <img src="docs/assets/ahs_demo_ja.gif" alt="Alluvial Holobiont Swarm (AHS) — 古いルールやノイズを自動で書庫へ片付け、別テーマの重要情報は保護し、レアな質問が来たら自動で復活させる20秒デモ" width="840">
+</p>
+
 ---
 
 ## 開発者向け 30 秒まとめ：何が嬉しいのか？
