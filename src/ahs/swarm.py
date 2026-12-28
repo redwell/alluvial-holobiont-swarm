@@ -7,6 +7,7 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .index import SporeIndex
 from .models import (
     CellState,
     KnowledgeCell,
@@ -80,6 +81,10 @@ class AlluvialHolobiontSwarm:
         hop_stop_adapt_margin: float = 0.04,
         hop_stop_maturity_ratio: float = 0.65,
         hop_stop_max_active_ratio: float = 0.50,
+        # Rule 3c: Time-decayed immune amnesty for long-lived corpora (0 = disabled)
+        amnesty_sleep_cycles: int = 0,
+        # Optional pluggable cold-archive (SPORE) ANN index backend
+        spore_index: SporeIndex | None = None,
     ) -> None:
         self.cells: Dict[str, KnowledgeCell] = {}
         self._dim: int | None = None
@@ -182,23 +187,44 @@ class AlluvialHolobiontSwarm:
                 f"got {hop_stop_max_active_ratio}"
             )
         self.hop_stop_max_active_ratio = float(hop_stop_max_active_ratio)
+        if isinstance(amnesty_sleep_cycles, bool) or not isinstance(amnesty_sleep_cycles, int) or amnesty_sleep_cycles < 0:
+            raise ValueError(
+                f"amnesty_sleep_cycles must be a non-negative integer, got {amnesty_sleep_cycles!r}"
+            )
+        self.amnesty_sleep_cycles = int(amnesty_sleep_cycles)
+        if spore_index is not None and not isinstance(spore_index, SporeIndex):
+            raise TypeError(
+                f"spore_index must implement the SporeIndex protocol or be None, got {type(spore_index).__name__}"
+            )
+        self._spore_index_backend: SporeIndex | None = spore_index
         self._explicit_cone_axis: Vector | None = (
             normalize(global_cone_axis) if global_cone_axis is not None else None
         )
         if self._explicit_cone_axis is not None:
             self._validate_dim(int(self._explicit_cone_axis.shape[0]))
         self.last_sleep_pruned: int = 0
+        self.last_sleep_amnestied: int = 0
+        self.mode: str = "agent"
 
-        # Vectorized Structure-of-Arrays (SoA) cache invalidated only on structural changes
+        # Vectorized Structure-of-Arrays (SoA) cache with O(1) incremental swap-remove buffers
         self._cache_dirty: bool = True
+        self._cone_dirty: bool = True
+        self._cache_rebuilds: int = 0
         self._active_cells: List[KnowledgeCell] = []
         self._active_index: Dict[str, int] = {}
         self._active_origin_to_indices: Dict[str, List[int]] = {}
+        self._active_cores_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._active_receptors_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._active_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._active_receptors: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._active_core_sum: np.ndarray = np.empty((0,), dtype=np.float64)
         self._active_cone_axis: Vector | None = None
+        self._cone_verified_n: int = 0
+        self._cone_verified_axis: Vector | None = None
 
         self._spore_cells: List[KnowledgeCell] = []
+        self._spore_index: Dict[str, int] = {}
+        self._spore_cores_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._spore_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
 
     # ------------------------------------------------------------------
@@ -226,8 +252,12 @@ class AlluvialHolobiontSwarm:
             delta_energy=initial_energy,
         )
         self._validate_dim(cell.dim)
+        overwriting = cell_id in self.cells
         self.cells[cell_id] = cell
-        self._cache_dirty = True
+        if overwriting or self._cache_dirty:
+            self._cache_dirty = True
+        else:
+            self._soa_add_active(cell)
         return cell
 
     def release_documents_batch(
@@ -235,9 +265,10 @@ class AlluvialHolobiontSwarm:
         items: Iterable[Tuple[str, str, VectorLike]],
         initial_energy: float = 0.9,
     ) -> List[KnowledgeCell]:
-        """Batch-release multiple documents without intermediate matrix rebuilds."""
+        """Batch-release multiple documents atomically without intermediate matrix rebuilds."""
         created: List[KnowledgeCell] = []
         initial_energy = max(0.0, min(initial_energy, self.max_energy))
+        expected_dim = self._dim
         for cell_id, content, core_vec in items:
             cell = KnowledgeCell(
                 cell_id=cell_id,
@@ -250,10 +281,15 @@ class AlluvialHolobiontSwarm:
                 state=CellState.ACTIVE,
                 delta_energy=initial_energy,
             )
-            self._validate_dim(cell.dim)
-            self.cells[cell_id] = cell
+            if expected_dim is None:
+                expected_dim = cell.dim
+            elif expected_dim != cell.dim:
+                raise ValueError(f"Vector dimension mismatch: swarm dim={expected_dim}, got {cell.dim}")
             created.append(cell)
         if created:
+            self._dim = expected_dim
+            for cell in created:
+                self.cells[cell.cell_id] = cell
             self._cache_dirty = True
         return created
 
@@ -263,9 +299,174 @@ class AlluvialHolobiontSwarm:
         elif self._dim != dim:
             raise ValueError(f"Vector dimension mismatch: swarm dim={self._dim}, got {dim}")
 
+    def _refresh_cone_axis(self, *, force_verify: bool = False) -> None:
+        if not self._cone_dirty and not force_verify:
+            return
+        n_act = len(self._active_cells)
+        if n_act == 0:
+            self._active_cone_axis = None
+            self._cone_verified_n = 0
+            self._cone_verified_axis = None
+        elif self._explicit_cone_axis is not None:
+            self._active_cone_axis = self._explicit_cone_axis
+            self._cone_verified_n = n_act
+            self._cone_verified_axis = self._explicit_cone_axis
+        elif n_act >= 24:
+            mean_vec = (self._active_core_sum / float(n_act)).astype(np.float32, copy=False)
+            cone_norm = float(np.linalg.norm(mean_vec))
+            excess_anisotropy = (cone_norm * cone_norm) - (1.0 / n_act)
+            if excess_anisotropy > 0.04 and cone_norm > 0.28:
+                cand_axis = (mean_vec / cone_norm).astype(np.float32, copy=False)
+                # Fast-path O(d) reuse when cone was already verified on a nearly identical active pool
+                # and the mean axis shifted by < 0.001 cosine, avoiding O(N_active * dim) percentile scans
+                # on every single germination/sporulation in anisotropic corpora.
+                can_reuse = (
+                    (not force_verify)
+                    and self._active_cone_axis is not None
+                    and self._cone_verified_axis is not None
+                    and self._cone_verified_n >= 24
+                    and abs(n_act - self._cone_verified_n) <= max(2, int(0.05 * self._cone_verified_n))
+                    and float(np.dot(cand_axis, self._cone_verified_axis)) >= 0.999
+                )
+                if can_reuse:
+                    self._active_cone_axis = cand_axis
+                else:
+                    # Verify it is a true global cone (even bottom-10% docs share strong positive projection)
+                    p10_proj = float(np.percentile(self._active_cores @ cand_axis, 10))
+                    self._active_cone_axis = cand_axis if p10_proj > 0.20 else None
+                    self._cone_verified_n = n_act
+                    self._cone_verified_axis = cand_axis if self._active_cone_axis is not None else None
+            else:
+                self._active_cone_axis = None
+                self._cone_verified_n = n_act
+                self._cone_verified_axis = None
+        else:
+            self._active_cone_axis = None
+            self._cone_verified_n = n_act
+            self._cone_verified_axis = None
+        self._cone_dirty = False
+
+    def _grow_active_buffers(self, needed: int, dim: int) -> None:
+        cur_cap = self._active_cores_buf.shape[0]
+        if self._active_cores_buf.ndim == 2 and self._active_cores_buf.shape[1] == dim and cur_cap >= needed:
+            return
+        new_cap = max(16, cur_cap * 2, needed)
+        new_cores = np.empty((new_cap, dim), dtype=np.float32)
+        new_receptors = np.empty((new_cap, dim), dtype=np.float32)
+        n = len(self._active_cells)
+        if n > 0 and self._active_cores_buf.shape[1] == dim:
+            new_cores[:n] = self._active_cores_buf[:n]
+            new_receptors[:n] = self._active_receptors_buf[:n]
+        self._active_cores_buf = new_cores
+        self._active_receptors_buf = new_receptors
+
+    def _grow_spore_buffers(self, needed: int, dim: int) -> None:
+        cur_cap = self._spore_cores_buf.shape[0]
+        if self._spore_cores_buf.ndim == 2 and self._spore_cores_buf.shape[1] == dim and cur_cap >= needed:
+            return
+        new_cap = max(16, cur_cap * 2, needed)
+        new_cores = np.empty((new_cap, dim), dtype=np.float32)
+        n = len(self._spore_cells)
+        if n > 0 and self._spore_cores_buf.shape[1] == dim:
+            new_cores[:n] = self._spore_cores_buf[:n]
+        self._spore_cores_buf = new_cores
+
+    def _soa_add_active(self, cell: KnowledgeCell) -> None:
+        if self._cache_dirty:
+            return
+        dim = self._dim or cell.dim
+        if cell.cell_id in self._active_index:
+            idx = self._active_index[cell.cell_id]
+            self._active_receptors_buf[idx] = cell.receptor_vec
+            return
+        idx = len(self._active_cells)
+        self._grow_active_buffers(idx + 1, dim)
+        if self._active_core_sum.shape != (dim,):
+            self._active_core_sum = np.zeros(dim, dtype=np.float64)
+        self._active_cells.append(cell)
+        self._active_index[cell.cell_id] = idx
+        oid = cell.origin_id or cell.cell_id
+        self._active_origin_to_indices.setdefault(oid, []).append(idx)
+        self._active_cores_buf[idx] = cell.core_vec
+        self._active_receptors_buf[idx] = cell.receptor_vec
+        self._active_core_sum += cell.core_vec.astype(np.float64, copy=False)
+        n = idx + 1
+        self._active_cores = self._active_cores_buf[:n]
+        self._active_receptors = self._active_receptors_buf[:n]
+        self._cone_dirty = True
+
+    def _soa_remove_active(self, cell_id: str) -> None:
+        if self._cache_dirty:
+            return
+        idx = self._active_index.pop(cell_id, None)
+        if idx is None:
+            return
+        removed = self._active_cells[idx]
+        rem_oid = removed.origin_id or removed.cell_id
+        rem_list = self._active_origin_to_indices.get(rem_oid)
+        if rem_list is not None:
+            rem_list.remove(idx)
+            if not rem_list:
+                del self._active_origin_to_indices[rem_oid]
+        if self._active_core_sum.size > 0:
+            self._active_core_sum -= removed.core_vec.astype(np.float64, copy=False)
+
+        last_idx = len(self._active_cells) - 1
+        if idx != last_idx:
+            moved = self._active_cells[last_idx]
+            self._active_cells[idx] = moved
+            self._active_cores_buf[idx] = self._active_cores_buf[last_idx]
+            self._active_receptors_buf[idx] = self._active_receptors_buf[last_idx]
+            self._active_index[moved.cell_id] = idx
+            mov_oid = moved.origin_id or moved.cell_id
+            mov_list = self._active_origin_to_indices.get(mov_oid)
+            if mov_list is not None:
+                pos = mov_list.index(last_idx)
+                mov_list[pos] = idx
+        self._active_cells.pop()
+        if last_idx == 0 and self._active_core_sum.size > 0:
+            self._active_core_sum.fill(0.0)
+        self._active_cores = self._active_cores_buf[:last_idx]
+        self._active_receptors = self._active_receptors_buf[:last_idx]
+        self._cone_dirty = True
+
+    def _soa_add_spore(self, cell: KnowledgeCell) -> None:
+        if self._cache_dirty:
+            return
+        dim = self._dim or cell.dim
+        if cell.cell_id in self._spore_index:
+            return
+        idx = len(self._spore_cells)
+        self._grow_spore_buffers(idx + 1, dim)
+        self._spore_cells.append(cell)
+        self._spore_index[cell.cell_id] = idx
+        self._spore_cores_buf[idx] = cell.core_vec
+        self._spore_cores = self._spore_cores_buf[: idx + 1]
+        if self._spore_index_backend is not None:
+            self._spore_index_backend.add(cell.cell_id, cell.core_vec)
+
+    def _soa_remove_spore(self, cell_id: str) -> None:
+        if self._cache_dirty:
+            return
+        idx = self._spore_index.pop(cell_id, None)
+        if idx is None:
+            return
+        last_idx = len(self._spore_cells) - 1
+        if idx != last_idx:
+            moved = self._spore_cells[last_idx]
+            self._spore_cells[idx] = moved
+            self._spore_cores_buf[idx] = self._spore_cores_buf[last_idx]
+            self._spore_index[moved.cell_id] = idx
+        self._spore_cells.pop()
+        self._spore_cores = self._spore_cores_buf[:last_idx]
+        if self._spore_index_backend is not None:
+            self._spore_index_backend.remove(cell_id)
+
     def _ensure_cache(self) -> None:
         if not self._cache_dirty:
+            self._refresh_cone_axis()
             return
+        self._cache_rebuilds += 1
         dim = self._dim or 0
         active: List[KnowledgeCell] = []
         spores: List[KnowledgeCell] = []
@@ -283,39 +484,41 @@ class AlluvialHolobiontSwarm:
             origin_map.setdefault(oid, []).append(idx)
         self._active_origin_to_indices = origin_map
 
-        if active:
-            self._active_cores = np.vstack([c.core_vec for c in active]).astype(np.float32, copy=False)
-            self._active_receptors = np.vstack([c.receptor_vec for c in active]).astype(np.float32, copy=False)
-            # Use explicit Out-of-Sample global cone axis if provided; otherwise auto-detect only on >=24 docs
-            # so tiny per-question candidate pools (e.g. 10 docs) don't mistake topic centroids for language cones.
-            n_act = len(active)
-            if self._explicit_cone_axis is not None:
-                self._active_cone_axis = self._explicit_cone_axis
-            elif n_act >= 24:
-                mean_vec = np.mean(self._active_cores, axis=0)
-                cone_norm = float(np.linalg.norm(mean_vec))
-                excess_anisotropy = (cone_norm * cone_norm) - (1.0 / n_act)
-                if excess_anisotropy > 0.04 and cone_norm > 0.28:
-                    cand_axis = (mean_vec / cone_norm).astype(np.float32, copy=False)
-                    # Verify it is a true global cone (even bottom-10% docs share strong positive projection)
-                    p10_proj = float(np.percentile(self._active_cores @ cand_axis, 10))
-                    self._active_cone_axis = cand_axis if p10_proj > 0.20 else None
-                else:
-                    self._active_cone_axis = None
-            else:
-                self._active_cone_axis = None
+        n_act = len(active)
+        if n_act > 0:
+            cap_a = max(16, n_act)
+            self._active_cores_buf = np.empty((cap_a, dim), dtype=np.float32)
+            self._active_receptors_buf = np.empty((cap_a, dim), dtype=np.float32)
+            self._active_cores_buf[:n_act] = np.vstack([c.core_vec for c in active]).astype(np.float32, copy=False)
+            self._active_receptors_buf[:n_act] = np.vstack([c.receptor_vec for c in active]).astype(np.float32, copy=False)
+            self._active_cores = self._active_cores_buf[:n_act]
+            self._active_receptors = self._active_receptors_buf[:n_act]
+            self._active_core_sum = np.sum(self._active_cores, axis=0, dtype=np.float64)
         else:
-            self._active_cores = np.empty((0, dim), dtype=np.float32)
-            self._active_receptors = np.empty((0, dim), dtype=np.float32)
-            self._active_cone_axis = None
+            self._active_cores_buf = np.empty((0, dim), dtype=np.float32)
+            self._active_receptors_buf = np.empty((0, dim), dtype=np.float32)
+            self._active_cores = self._active_cores_buf
+            self._active_receptors = self._active_receptors_buf
+            self._active_core_sum = np.zeros(dim, dtype=np.float64)
 
         self._spore_cells = spores
-        if spores:
-            self._spore_cores = np.vstack([c.core_vec for c in spores]).astype(np.float32, copy=False)
+        self._spore_index = {c.cell_id: idx for idx, c in enumerate(spores)}
+        n_sp = len(spores)
+        if n_sp > 0:
+            cap_s = max(16, n_sp)
+            self._spore_cores_buf = np.empty((cap_s, dim), dtype=np.float32)
+            self._spore_cores_buf[:n_sp] = np.vstack([c.core_vec for c in spores]).astype(np.float32, copy=False)
+            self._spore_cores = self._spore_cores_buf[:n_sp]
         else:
-            self._spore_cores = np.empty((0, dim), dtype=np.float32)
+            self._spore_cores_buf = np.empty((0, dim), dtype=np.float32)
+            self._spore_cores = self._spore_cores_buf
+
+        if self._spore_index_backend is not None:
+            self._spore_index_backend.rebuild([c.cell_id for c in spores], self._spore_cores)
 
         self._cache_dirty = False
+        self._cone_dirty = True
+        self._refresh_cone_axis(force_verify=True)
 
     # ------------------------------------------------------------------
     # Rule 1 & Rule 2: Vectorized Query Dispatch, Plasticity & Speciation
@@ -559,6 +762,7 @@ class AlluvialHolobiontSwarm:
 
     def _sporulate_cell(self, cell: KnowledgeCell) -> None:
         """Transition a cell to dormant SPORE while preserving SporePurityInv."""
+        was_active = cell.state == CellState.ACTIVE
         cell.energy = 0.0
         cell.delta_energy = 0.0
         cell.motility = 0.0
@@ -568,11 +772,16 @@ class AlluvialHolobiontSwarm:
         cell.adoption_count = 0
         cell.home_query_vec = None
         cell.home_core_affinity = -1.0
+        cell.dormant_sleep_cycles = 0
         if cell.mean_shear_vec is not None:
             cell.mean_shear_vec = np.zeros(cell.dim, dtype=np.float32)
         if cell.strain_dipole is not None:
             cell.strain_dipole = np.zeros(cell.dim, dtype=np.float32)
-        self._cache_dirty = True
+        if not self._cache_dirty and was_active:
+            self._soa_remove_active(cell.cell_id)
+            self._soa_add_spore(cell)
+        elif not self._cache_dirty and cell.cell_id not in self._spore_index:
+            self._cache_dirty = True
 
     def _purge_incoming_tubes(self, dead_ids: set[str]) -> None:
         """Remove dangling incoming mycelial tubes pointing to newly sporulated cells."""
@@ -784,13 +993,17 @@ class AlluvialHolobiontSwarm:
                         continue
                     core_sims = self._active_cores @ winner.core_vec
                     rival_indices = np.flatnonzero(core_sims > self.displacement_threshold)
-                    for r_idx in rival_indices:
-                        rival = self._active_cells[int(r_idx)]
+                    # Snapshot (rival, sim) before mutating active SoA via _sporulate_cell
+                    rivals = [
+                        (self._active_cells[int(r_idx)], float(core_sims[int(r_idx)]))
+                        for r_idx in rival_indices
+                    ]
+                    for rival, sim_val in rivals:
                         if rival.state != CellState.ACTIVE:
                             continue
                         if (rival.origin_id or rival.cell_id) in adopted_origins:
                             continue
-                        overlap_frac = (float(core_sims[int(r_idx)]) - self.displacement_threshold) / denom
+                        overlap_frac = (sim_val - self.displacement_threshold) / denom
                         rival.energy -= self.competitive_displacement * overlap_frac * payout
                         if rival.energy <= 0.0:
                             self._sporulate_cell(rival)
@@ -1017,7 +1230,11 @@ class AlluvialHolobiontSwarm:
             home_core_affinity=cell.home_core_affinity,
         )
         self.cells[clone_id] = clone
-        self._cache_dirty = True
+        if not self._cache_dirty:
+            p_idx = self._active_index.get(cell.cell_id)
+            if p_idx is not None:
+                self._active_receptors_buf[p_idx] = r_pos
+            self._soa_add_active(clone)
         return clone
 
     # ------------------------------------------------------------------
@@ -1074,115 +1291,170 @@ class AlluvialHolobiontSwarm:
         threshold = self.germination_threshold if min_resonance is None else float(min_resonance)
         limit = self.max_germinate_per_pulse if max_results is None else max(1, int(max_results))
 
-        resonances = self._spore_cores @ residual_q
-        hit_indices = np.flatnonzero(resonances >= threshold)
-        if hit_indices.size == 0:
-            return []
-
-        # Sort awakened spores by resonance descending
-        order = hit_indices[np.argsort(-resonances[hit_indices])]
         active_by_origin: Dict[str, int] = {
             oid: len(idxs) for oid, idxs in self._active_origin_to_indices.items()
         }
-        awakened: List[KnowledgeCell] = []
-        for idx in order:
-            sp = self._spore_cells[int(idx)]
-            if visited_cells and sp.cell_id in visited_cells:
-                continue
-            if visited_origins and sp.origin_id in visited_origins:
-                continue
-            oid = sp.origin_id or sp.cell_id
-            if active_by_origin.get(oid, 0) >= self.max_clones_per_doc:
-                continue
-            # Adaptive immune memory: quarantine spores repeatedly rejected by credit assignment
-            if sp.rejection_count >= 2:
-                continue
-            if sp.rejection_count == 1:
-                probation_th = min(0.99, self._opaque_threshold() + self.probation_breakthrough_margin)
-                if float(resonances[int(idx)]) < probation_th:
+
+        def _select_from_candidates(
+            candidates: Sequence[Tuple[KnowledgeCell, float]],
+        ) -> List[KnowledgeCell]:
+            selected: List[KnowledgeCell] = []
+            seen_ids: set[str] = set()
+            local_by_origin = dict(active_by_origin)
+            for sp, score in candidates:
+                if sp.cell_id in seen_ids:
                     continue
-            if mutate:
+                seen_ids.add(sp.cell_id)
+                if visited_cells and sp.cell_id in visited_cells:
+                    continue
+                if visited_origins and sp.origin_id in visited_origins:
+                    continue
+                oid = sp.origin_id or sp.cell_id
+                if local_by_origin.get(oid, 0) >= self.max_clones_per_doc:
+                    continue
+                # Adaptive immune memory: quarantine spores repeatedly rejected by credit assignment
+                if sp.rejection_count >= 2:
+                    continue
+                if sp.rejection_count == 1:
+                    probation_th = min(0.99, self._opaque_threshold() + self.probation_breakthrough_margin)
+                    if score < probation_th:
+                        continue
+                selected.append(sp)
+                local_by_origin[oid] = local_by_origin.get(oid, 0) + 1
+                if len(selected) >= limit:
+                    break
+            return selected
+
+        awakened: List[KnowledgeCell] = []
+        if self._spore_index_backend is not None:
+            n_spores = len(self._spore_cells)
+            search_k = min(n_spores, max(limit * 16, 64))
+            while True:
+                hits = self._spore_index_backend.search(residual_q, threshold=threshold, top_k=search_k)
+                candidates: List[Tuple[KnowledgeCell, float]] = []
+                for cid, score in hits:
+                    sp = self.cells.get(cid)
+                    if sp is not None and sp.state == CellState.SPORE and score >= threshold:
+                        candidates.append((sp, float(score)))
+                awakened = _select_from_candidates(candidates)
+                if len(awakened) >= limit or len(hits) < search_k or search_k >= n_spores:
+                    break
+                search_k = min(n_spores, search_k * 4)
+        else:
+            resonances = self._spore_cores @ residual_q
+            hit_indices = np.flatnonzero(resonances >= threshold)
+            if hit_indices.size == 0:
+                return []
+            order = hit_indices[np.argsort(-resonances[hit_indices])]
+            candidates = [(self._spore_cells[int(idx)], float(resonances[int(idx)])) for idx in order]
+            awakened = _select_from_candidates(candidates)
+
+        if not awakened:
+            return []
+
+        if mutate:
+            for sp in awakened:
                 sp.state = CellState.ACTIVE
                 sp.energy = min(self.max_energy, max(0.6, leaked_budget))
                 sp.delta_energy = sp.energy
                 sp.motility = 0.9
-            awakened.append(sp)
-            active_by_origin[oid] = active_by_origin.get(oid, 0) + 1
-            if len(awakened) >= limit:
-                break
-
-        if awakened and mutate:
-            self._cache_dirty = True
+                sp.dormant_sleep_cycles = 0
+            if not self._cache_dirty:
+                for sp in awakened:
+                    self._soa_remove_spore(sp.cell_id)
+                    self._soa_add_active(sp)
         return awakened
 
     def step_metabolism(self, dt: float = 1.0, block_size: int = 1024) -> None:
-        """Rule 3: Wood-Wide-Web nutrient reflux, Physarum decay, and block-vectorized congestion rent."""
-        self._ensure_cache()
-        active = self._active_cells
-        if not active:
+        """Rule 3: Wood-Wide-Web nutrient reflux, Physarum decay, crowding rent, and optional immune amnesty.
+
+        Note: `amnesty_sleep_cycles` counts discrete `step_metabolism()` invocations with `dt > 0`.
+        """
+        if not math.isfinite(dt) or dt < 0.0:
+            raise ValueError(f"dt must be finite and >= 0.0, got {dt}")
+        if dt == 0.0:
+            self.last_sleep_amnestied = 0
             return
-
-        # 1. Bounded Wood-Wide-Web nutrient reflux (energy-conserving for arbitrary dt) & tube decay
-        decay_factor = max(0.0, 1.0 - self.tube_decay * dt)
-        reflux_deltas: Dict[str, float] = {c.cell_id: 0.0 for c in active}
-        for c in active:
-            outgoing_fluxes: List[Tuple[KnowledgeCell, float]] = []
-            for target_id, weight in list(c.tubes.items()):
-                partner = self.cells.get(target_id)
-                if partner is None or partner.state != CellState.ACTIVE:
-                    del c.tubes[target_id]
-                    continue
-                if c.energy > partner.energy:
-                    raw_flux = self.mycelial_reflux_rate * dt * weight * (c.energy - partner.energy)
-                    if raw_flux > 0.0:
-                        outgoing_fluxes.append((partner, raw_flux))
-
-                new_w = weight * decay_factor
-                if new_w < self.min_tube_weight:
-                    del c.tubes[target_id]
-                else:
-                    c.tubes[target_id] = new_w
-
-            if outgoing_fluxes and c.energy > 0.0:
-                total_out = sum(f for _, f in outgoing_fluxes)
-                max_give = 0.5 * c.energy
-                scale = (max_give / total_out) if total_out > max_give else 1.0
-                for partner, raw_flux in outgoing_fluxes:
-                    actual_flux = raw_flux * scale
-                    reflux_deltas[c.cell_id] -= actual_flux
-                    reflux_deltas[partner.cell_id] += actual_flux
-
-        for c in active:
-            c.energy += reflux_deltas[c.cell_id]
-            c.energy = min(c.energy, self.max_energy)
-
-        # 2. Block-vectorized similarity crowding (avoids O(N^2) Python loops & bounds peak memory)
-        n_active = len(active)
-        crowding = np.zeros(n_active, dtype=np.float32)
-        if n_active > 1:
-            receptors = self._active_receptors
-            for start in range(0, n_active, block_size):
-                end = min(n_active, start + block_size)
-                # (B, d) @ (d, N) -> (B, N)
-                sim_block = receptors[start:end] @ receptors.T
-                excess = np.maximum(0.0, sim_block - self.rent_threshold)
-                # Subtract self-similarity excess on the diagonal of this block
-                diag_excess = max(0.0, 1.0 - self.rent_threshold)
-                crowding[start:end] = np.sum(excess, axis=1) - diag_excess
-
-        # 3. Apply metabolism + congestion rent -> transition starved cells to dormant SPORE
+        self._ensure_cache()
+        active = list(self._active_cells)
         newly_sporulated: set[str] = set()
-        for idx, c in enumerate(active):
-            cost = dt * (self.base_metabolism + self.congestion_rent * max(0.0, float(crowding[idx])))
-            c.energy -= cost
-            c.motility *= 0.92 ** dt
-            c.delta_energy *= 0.85 ** dt
-            if c.energy <= 0.0:
-                self._sporulate_cell(c)
-                newly_sporulated.add(c.cell_id)
+        if active:
+            # 1. Bounded Wood-Wide-Web nutrient reflux (energy-conserving for arbitrary dt) & tube decay
+            decay_factor = max(0.0, 1.0 - self.tube_decay * dt)
+            reflux_deltas: Dict[str, float] = {c.cell_id: 0.0 for c in active}
+            for c in active:
+                outgoing_fluxes: List[Tuple[KnowledgeCell, float]] = []
+                for target_id, weight in list(c.tubes.items()):
+                    partner = self.cells.get(target_id)
+                    if partner is None or partner.state != CellState.ACTIVE:
+                        del c.tubes[target_id]
+                        continue
+                    if c.energy > partner.energy:
+                        raw_flux = self.mycelial_reflux_rate * dt * weight * (c.energy - partner.energy)
+                        if raw_flux > 0.0:
+                            outgoing_fluxes.append((partner, raw_flux))
 
-        if newly_sporulated:
-            self._purge_incoming_tubes(newly_sporulated)
+                    new_w = weight * decay_factor
+                    if new_w < self.min_tube_weight:
+                        del c.tubes[target_id]
+                    else:
+                        c.tubes[target_id] = new_w
+
+                if outgoing_fluxes and c.energy > 0.0:
+                    total_out = sum(f for _, f in outgoing_fluxes)
+                    max_give = 0.5 * c.energy
+                    scale = (max_give / total_out) if total_out > max_give else 1.0
+                    for partner, raw_flux in outgoing_fluxes:
+                        actual_flux = raw_flux * scale
+                        reflux_deltas[c.cell_id] -= actual_flux
+                        reflux_deltas[partner.cell_id] += actual_flux
+
+            for c in active:
+                c.energy += reflux_deltas[c.cell_id]
+                c.energy = min(c.energy, self.max_energy)
+
+            # 2. Block-vectorized similarity crowding (avoids O(N^2) Python loops & bounds peak memory)
+            n_active = len(active)
+            crowding = np.zeros(n_active, dtype=np.float32)
+            if n_active > 1:
+                receptors = self._active_receptors
+                for start in range(0, n_active, block_size):
+                    end = min(n_active, start + block_size)
+                    # (B, d) @ (d, N) -> (B, N)
+                    sim_block = receptors[start:end] @ receptors.T
+                    excess = np.maximum(0.0, sim_block - self.rent_threshold)
+                    # Subtract self-similarity excess on the diagonal of this block
+                    diag_excess = max(0.0, 1.0 - self.rent_threshold)
+                    crowding[start:end] = np.sum(excess, axis=1) - diag_excess
+
+            # 3. Apply metabolism + congestion rent -> transition starved cells to dormant SPORE
+            for idx, c in enumerate(active):
+                cost = dt * (self.base_metabolism + self.congestion_rent * max(0.0, float(crowding[idx])))
+                c.energy -= cost
+                c.motility *= 0.92 ** dt
+                c.delta_energy *= 0.85 ** dt
+                if c.energy <= 0.0:
+                    self._sporulate_cell(c)
+                    newly_sporulated.add(c.cell_id)
+
+            if newly_sporulated:
+                self._purge_incoming_tubes(newly_sporulated)
+
+        # 4. Rule 3c: Optional time-decayed immune amnesty for long-lived corpora.
+        #    Quarantined spores (rejection_count >= 2) that remain dormant for `amnesty_sleep_cycles`
+        #    sleep ticks decay by 1 strike toward probation (floor=1, never 0), giving unseen rare docs
+        #    a strict high-bar probation retry without ever letting quarantined spores wake directly.
+        amnestied = 0
+        if self.amnesty_sleep_cycles > 0 and dt > 0.0:
+            for sp in self._spore_cells:
+                if sp.cell_id in newly_sporulated or sp.rejection_count < 2:
+                    continue
+                sp.dormant_sleep_cycles += 1
+                if sp.dormant_sleep_cycles >= self.amnesty_sleep_cycles:
+                    sp.rejection_count = max(1, sp.rejection_count - 1)
+                    sp.dormant_sleep_cycles = 0
+                    amnestied += 1
+        self.last_sleep_amnestied = amnestied
 
     # ------------------------------------------------------------------
     # Rule 4: Sleep Replay & Synaptic Homeostasis Pruning

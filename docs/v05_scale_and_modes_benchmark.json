@@ -1,0 +1,46 @@
+{
+  "zipf_50k_endurance": {
+    "n_docs": 2000,
+    "n_queries": 50000,
+    "dim": 256,
+    "anisotropic_cone": true,
+    "total_wall_sec": 12.323,
+    "qps_end_to_end": 4057.5,
+    "recall_p50_ms": 0.1402,
+    "recall_p99_ms": 0.1948,
+    "e2e_p50_ms": 0.2661,
+    "e2e_p99_ms": 0.3441,
+    "cache_rebuilds": 1,
+    "total_cells": 2000,
+    "active_cells": 185,
+    "dormant_spores": 1815,
+    "compression_pct": 90.75,
+    "germinations": 186,
+    "spore_bank_scans": 53340
+  },
+  "long_tail_soa_speedup": {
+    "n_docs": 5000,
+    "dim": 512,
+    "anisotropic_cone": true,
+    "n_long_tail_events": 400,
+    "v05_incremental_sec": 0.0714,
+    "v04_full_rebuild_sec": 2.9716,
+    "speedup_x": 41.6,
+    "v05_extra_cache_rebuilds": 0,
+    "exact_decision_parity": true
+  },
+  "mode_amnesty_comparison": {
+    "agent": {
+      "rare_recovery_pct": 0.0,
+      "spam_blocked_pct": 100.0
+    },
+    "wiki": {
+      "rare_recovery_pct": 100.0,
+      "spam_blocked_pct": 100.0
+    },
+    "strict": {
+      "rare_recovery_pct": 100.0,
+      "spam_blocked_pct": 80.0
+    }
+  }
+}

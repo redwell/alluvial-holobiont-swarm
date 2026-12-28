@@ -8,6 +8,7 @@ from .embeddings import (
     LocalHashingEmbedder,
     OpenAIEmbedder,
 )
+from .index import ExactNumPySporeIndex, SporeIndex
 from .llm import (
     CitationResult,
     ExtractiveCitationGenerator,
@@ -18,10 +19,11 @@ from .llm import (
 from .memory import AgentMemory, LivingMemory, MemoryHit, RecallResult
 from .models import CellState, KnowledgeCell, QueryHopProposal, QueryPulse, QueryTrace
 from .pipeline import AHSRAGPipeline, RAGResponse
+from .presets import MODE_PROFILES, VALID_MODES, MemoryMode, ModeProfile, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "AHSRAGPipeline",
@@ -31,6 +33,7 @@ __all__ = [
     "CellState",
     "CitationResult",
     "Embedder",
+    "ExactNumPySporeIndex",
     "ExtractiveCitationGenerator",
     "GeminiChatGenerator",
     "GeminiEmbedder",
@@ -38,8 +41,11 @@ __all__ = [
     "LLMGenerator",
     "LivingMemory",
     "LocalHashingEmbedder",
+    "MODE_PROFILES",
     "MarkdownChunker",
     "MemoryHit",
+    "MemoryMode",
+    "ModeProfile",
     "OpenAIChatGenerator",
     "OpenAIEmbedder",
     "QueryHopProposal",
@@ -47,7 +53,10 @@ __all__ = [
     "QueryTrace",
     "RAGResponse",
     "RecallResult",
+    "SporeIndex",
     "SwarmSnapshotStore",
     "TextChunk",
+    "VALID_MODES",
+    "resolve_mode_profile",
     "__version__",
 ]

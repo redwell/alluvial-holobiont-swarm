@@ -10,7 +10,9 @@ from typing import Dict, List
 
 import numpy as np
 
+from .index import SporeIndex
 from .models import CellState, KnowledgeCell
+from .presets import resolve_mode_profile
 from .swarm import AlluvialHolobiontSwarm
 
 
@@ -58,6 +60,7 @@ _CONFIG_KEYS = (
     "hop_stop_adapt_margin",
     "hop_stop_maturity_ratio",
     "hop_stop_max_active_ratio",
+    "amnesty_sleep_cycles",
 )
 
 
@@ -175,6 +178,7 @@ class SwarmSnapshotStore:
                 "rejection_count": int(c.rejection_count),
                 "adoption_count": int(c.adoption_count),
                 "home_core_affinity": round(float(c.home_core_affinity), 6),
+                "dormant_sleep_cycles": int(c.dormant_sleep_cycles),
             }
             for c in cells_ordered
         ]
@@ -183,6 +187,7 @@ class SwarmSnapshotStore:
             self.state_meta_path,
             {
                 "dim": dim,
+                "mode": getattr(swarm, "mode", "agent"),
                 "config": config_dict,
                 "clone_seq": swarm._clone_seq,
                 "cells": cells_meta,
@@ -223,7 +228,7 @@ class SwarmSnapshotStore:
         self.save_state_only(swarm)
         return added_to_vault
 
-    def load(self) -> AlluvialHolobiontSwarm:
+    def load(self, *, spore_index: SporeIndex | None = None) -> AlluvialHolobiontSwarm:
         """Reconstruct a full AlluvialHolobiontSwarm by joining immutable Vault + latest State."""
         if not self.exists():
             raise FileNotFoundError(f"No AHS snapshot found at {self.root_dir}")
@@ -243,7 +248,10 @@ class SwarmSnapshotStore:
         state_payload = json.loads(self.state_meta_path.read_text(encoding="utf-8"))
         raw_cfg = state_payload.get("config", {})
         filtered_cfg = {k: raw_cfg[k] for k in _CONFIG_KEYS if k in raw_cfg} if isinstance(raw_cfg, dict) else {}
+        if spore_index is not None:
+            filtered_cfg["spore_index"] = spore_index
         swarm = AlluvialHolobiontSwarm(**filtered_cfg)
+        swarm.mode = resolve_mode_profile(state_payload.get("mode")).name
         swarm._dim = state_payload.get("dim") or vault_meta.get("dim") or None
         swarm._clone_seq = {str(k): int(v) for k, v in state_payload.get("clone_seq", {}).items()}
 
@@ -286,6 +294,11 @@ class SwarmSnapshotStore:
                 else home_queries[idx]
             )
             eff_haff = -1.0 if (is_spore or eff_hq is None or not math.isfinite(raw_haff)) else raw_haff
+            raw_dormant = c_meta.get("dormant_sleep_cycles", 0)
+            if raw_dormant is None or isinstance(raw_dormant, bool) or not isinstance(raw_dormant, int):
+                eff_dormant = 0
+            else:
+                eff_dormant = max(0, raw_dormant) if (is_spore and rej_count >= 2) else 0
             cell = KnowledgeCell(
                 cell_id=str(c_meta["cell_id"]),
                 content=origins_text[oid],
@@ -303,6 +316,7 @@ class SwarmSnapshotStore:
                 adoption_count=0 if is_spore else raw_adopt,
                 home_query_vec=eff_hq,
                 home_core_affinity=eff_haff,
+                dormant_sleep_cycles=eff_dormant,
                 mean_shear_vec=None if is_spore else mean_shears[idx],
                 strain_dipole=None if is_spore else dipoles[idx],
             )
