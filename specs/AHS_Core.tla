@@ -34,12 +34,14 @@ CONSTANTS
     BYPASS_MIN_EDGE,    \* Min parent edge weight to synthesize bypass (e.g., 3)
     REFLUX_NUM,         \* Numerator of reflux rate * dt (e.g., 1)
     REFLUX_DEN,         \* Denominator of reflux rate * dt (e.g., 1; big dt tests overshoot!)
-    FIX_BUGS            \* BOOLEAN: FALSE reproduces pre-fix swarm.py bugs; TRUE verifies fixes
+    FIX_BUGS,           \* BOOLEAN: FALSE reproduces pre-fix swarm.py bugs; TRUE verifies fixes
+    AMNESTY_ENABLED     \* BOOLEAN: TRUE models Rule 3c sleep-cycle immune amnesty (floor = 1 probation)
 
 ASSUME MAX_CLONES >= 1
 ASSUME MAX_ENERGY >= 2
 ASSUME QUARANTINE_LIMIT >= 1 /\ QUARANTINE_LIMIT <= MAX_REJECTS
 ASSUME MAX_CAP >= PRUNE_THRESH /\ PRUNE_THRESH >= 1
+ASSUME AMNESTY_ENABLED \in BOOLEAN
 
 \* Static pool of cell slots: slot (o, k) represents origin o, clone index k \in 1..MAX_CLONES
 CELLS == ORIGINS \X (1..MAX_CLONES)
@@ -373,7 +375,7 @@ Speciate ==
  *)
 
 StepMetabolism ==
-    /\ ActiveCells # {}
+    /\ (ActiveCells # {} \/ (AMNESTY_ENABLED /\ \E c \in SporeCells : rejects[c] >= QUARANTINE_LIMIT))
     /\ LET
          \* Compute pairwise reflux from each active cell u to active partner v with tubes[u][v] > 0
          RawFlux(u, v) ==
@@ -416,18 +418,28 @@ StepMetabolism ==
              ELSE [v \in CELLS |->
                  IF v \in deadNow \/ ~exists[v] \/ tubes[u][v] = 0 THEN 0
                  ELSE Max(0, tubes[u][v] - 1)]]
+
+         \* Rule 3c: Pre-existing quarantined spores eligible for sleep-cycle immune amnesty
+         amnestyEligible ==
+             IF AMNESTY_ENABLED
+             THEN {c \in SporeCells : rejects[c] >= QUARANTINE_LIMIT}
+             ELSE {}
        IN
-       \* Under pre-fix mode, allow TLC to see intermediate negative energy if reflux overshot
-       /\ energy' = IF FIX_BUGS THEN eFinal
-                    ELSE [c \in CELLS |->
-                        IF c \in ActiveCells /\ eAfterReflux[c] < 0 THEN eAfterReflux[c]
-                        ELSE eFinal[c]]
-       /\ state'  = sFinal
-       /\ trusted' = [c \in CELLS |-> IF sFinal[c] = "SPORE" THEN FALSE ELSE trusted[c]]
-       /\ tubes'  = tFinal
-       /\ UNCHANGED <<exists, rejects, pending>>
-       /\ lastBypasses' = {}
-       /\ lastMetab' = TRUE
+       \E amnestied \in SUBSET amnestyEligible :
+           /\ (ActiveCells = {} => amnestied # {})
+           \* Under pre-fix mode, allow TLC to see intermediate negative energy if reflux overshot
+           /\ energy' = IF FIX_BUGS THEN eFinal
+                        ELSE [c \in CELLS |->
+                            IF c \in ActiveCells /\ eAfterReflux[c] < 0 THEN eAfterReflux[c]
+                            ELSE eFinal[c]]
+           /\ state'  = sFinal
+           /\ rejects' = [c \in CELLS |->
+                IF c \in amnestied THEN Max(1, rejects[c] - 1) ELSE rejects[c]]
+           /\ trusted' = [c \in CELLS |-> IF sFinal[c] = "SPORE" THEN FALSE ELSE trusted[c]]
+           /\ tubes'  = tFinal
+           /\ UNCHANGED <<exists, pending>>
+           /\ lastBypasses' = {}
+           /\ lastMetab' = TRUE
 
 -----------------------------------------------------------------------------
 (* Action 6: RunSleepReplay (Rule 4: A -> B -> C compression to A -> C + homeostatic downscaling)
@@ -576,8 +588,20 @@ EnergyConservationAction ==
     /\ (exists' # exists) => (TotalEnergy' = TotalEnergy)
     /\ lastMetab' => (TotalEnergy' <= TotalEnergy)
 
+\* 9. Rule 3c Immune Amnesty Floor: sleep-cycle amnesty decays quarantined spores strictly by
+\*    at most 1 strike per tick toward probation floor 1 (never 0, never increasing) while staying SPORE
+AmnestyFloorAction ==
+    \A c \in CELLS :
+        (lastMetab' /\ exists[c] /\ state[c] = "SPORE" /\ rejects[c] >= QUARANTINE_LIMIT)
+        => (
+            /\ state'[c] = "SPORE"
+            /\ energy'[c] = 0
+            /\ rejects'[c] >= Max(1, rejects[c] - 1)
+            /\ rejects'[c] <= rejects[c]
+        )
+
 ActionProperties ==
-    [][ImmuneQuarantineAction /\ EnergyConservationAction]_vars
+    [][ImmuneQuarantineAction /\ EnergyConservationAction /\ AmnestyFloorAction]_vars
 
 StateView == <<exists, state, energy, rejects, trusted, tubes, pending>>
 

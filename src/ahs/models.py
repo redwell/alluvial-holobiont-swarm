@@ -70,6 +70,7 @@ class KnowledgeCell:
     adoption_count: int = 0
     home_query_vec: Vector | None = None
     home_core_affinity: float = -1.0
+    dormant_sleep_cycles: int = 0
     mean_shear_vec: Vector | None = None
     strain_dipole: Vector | None = None
 
@@ -101,6 +102,15 @@ class KnowledgeCell:
         else:
             aff = float(self.home_core_affinity)
             self.home_core_affinity = max(-1.0, min(1.0, aff)) if np.isfinite(aff) else -1.0
+
+        raw_cycles = self.dormant_sleep_cycles
+        if isinstance(raw_cycles, bool) or not isinstance(raw_cycles, int):
+            raise TypeError(f"dormant_sleep_cycles must be an int, got {type(raw_cycles).__name__}")
+        self.dormant_sleep_cycles = (
+            max(0, raw_cycles)
+            if (self.state == CellState.SPORE and self.rejection_count >= 2)
+            else 0
+        )
 
         if self.mean_shear_vec is None:
             self.mean_shear_vec = np.zeros(dim, dtype=np.float32)

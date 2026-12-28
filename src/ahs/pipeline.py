@@ -5,40 +5,30 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
+import warnings
 
 from .chunker import MarkdownChunker
 from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .index import SporeIndex
 from .llm import ExtractiveCitationGenerator, LLMGenerator
 from .models import CellState, KnowledgeCell, QueryPulse
+from .presets import MemoryMode, build_swarm_for_mode, is_dense_neural_embedder, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
 
 def _is_dense_neural_embedder(embedder: Embedder) -> bool:
     """Detect dense neural embedders (including CachedEmbedder wrappers) that exhibit anisotropic cones."""
-    target: object = embedder
-    while hasattr(target, "inner"):
-        target = getattr(target, "inner")
-    return isinstance(target, (OpenAIEmbedder, GeminiEmbedder))
+    return is_dense_neural_embedder(embedder)
 
 
-def _default_swarm_for_embedder(embedder: Embedder) -> AlluvialHolobiontSwarm:
-    if _is_dense_neural_embedder(embedder):
-        # Step 1 Out-of-Sample calibrated defaults for anisotropic dense neural embedding spaces (OpenAI / Gemini)
-        return AlluvialHolobiontSwarm(
-            canopy_absorption_threshold=0.28,
-            germination_threshold=0.44,
-            residual_damping=0.35,
-            budget_decay=0.90,
-            cone_preserving=True,
-        )
-    return AlluvialHolobiontSwarm(
-        canopy_absorption_threshold=0.12,
-        germination_threshold=0.15,
-        residual_damping=1.0,
-        budget_decay=0.65,
-        cone_preserving=True,
-    )
+def _default_swarm_for_embedder(
+    embedder: Embedder,
+    *,
+    mode: MemoryMode | str | None = None,
+    spore_index: SporeIndex | None = None,
+) -> AlluvialHolobiontSwarm:
+    return build_swarm_for_mode(embedder, mode=mode, spore_index=spore_index)
 
 
 @dataclass
@@ -71,9 +61,20 @@ class AHSRAGPipeline:
         generator: LLMGenerator | None = None,
         chunker: MarkdownChunker | None = None,
         store: SwarmSnapshotStore | None = None,
+        *,
+        mode: MemoryMode | str | None = None,
+        spore_index: SporeIndex | None = None,
     ) -> None:
+        if swarm is not None and mode is not None:
+            raise ValueError("Cannot specify both 'swarm' and 'mode'; configure mode on the swarm directly")
+        if swarm is not None and spore_index is not None:
+            raise ValueError("Cannot specify both 'swarm' and 'spore_index'; pass spore_index to AlluvialHolobiontSwarm")
         self.embedder = embedder or LocalHashingEmbedder(dim=256)
-        self.swarm = swarm or _default_swarm_for_embedder(self.embedder)
+        self.swarm = swarm or _default_swarm_for_embedder(
+            self.embedder,
+            mode=mode,
+            spore_index=spore_index,
+        )
         self.generator = generator or ExtractiveCitationGenerator()
         self.chunker = chunker or MarkdownChunker(max_chars=500, overlap_chars=60)
         self.store = store
@@ -86,13 +87,23 @@ class AHSRAGPipeline:
         embedder: Embedder | None = None,
         generator: LLMGenerator | None = None,
         chunker: MarkdownChunker | None = None,
+        mode: MemoryMode | str | None = None,
+        spore_index: SporeIndex | None = None,
     ) -> "AHSRAGPipeline":
         store = SwarmSnapshotStore(store_dir)
         emb = embedder or LocalHashingEmbedder(dim=256)
         if store.exists():
-            swarm = store.load()
+            swarm = store.load(spore_index=spore_index)
+            if mode is not None:
+                requested = resolve_mode_profile(mode).name
+                if requested != swarm.mode:
+                    warnings.warn(
+                        f"Opened existing snapshot with saved mode={swarm.mode!r}, ignoring requested mode={requested!r}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
         else:
-            swarm = _default_swarm_for_embedder(emb)
+            swarm = _default_swarm_for_embedder(emb, mode=mode, spore_index=spore_index)
         return cls(swarm=swarm, embedder=emb, generator=generator, chunker=chunker, store=store)
 
     def ingest_document(
@@ -152,6 +163,7 @@ class AHSRAGPipeline:
         top_k: int = 3,
         budget: float = 1.15,
         settle_credit: bool = True,
+        rejection_penalty: float | None = None,
         persist_state: bool = True,
     ) -> RAGResponse:
         q_vec = self.embedder.embed_query(question)
@@ -161,7 +173,16 @@ class AHSRAGPipeline:
         citation_result = self.generator.generate(question, trace.cells)
         settled_payouts: Dict[str, float] = {}
         if settle_credit and trace.proposals:
-            settled_payouts = self.swarm.settle_feedback(trace, citation_result.citations)
+            eff_penalty = (
+                resolve_mode_profile(getattr(self.swarm, "mode", "agent")).default_rejection_penalty
+                if rejection_penalty is None
+                else rejection_penalty
+            )
+            settled_payouts = self.swarm.settle_feedback(
+                trace,
+                citation_result.citations,
+                rejection_penalty=eff_penalty,
+            )
             if persist_state and self.store is not None:
                 # Fast state-only checkpoint (unless speciation added new cells with existing origins, still zero new origins!)
                 if not self.store.exists():
@@ -185,6 +206,7 @@ class AHSRAGPipeline:
             self.store.save_state_only(self.swarm)
         stats = self.status()
         stats["bypasses_created"] = bypasses
+        stats["amnestied_spores"] = self.swarm.last_sleep_amnestied
         return stats
 
     def status(self) -> Dict[str, int]:

@@ -48,7 +48,7 @@ jobs:
           /tmp/wheel-check/bin/pip install --upgrade pip
           /tmp/wheel-check/bin/pip install dist/*.whl
           cd /tmp
-          /tmp/wheel-check/bin/python -c "from pathlib import Path; import ahs; assert (Path(ahs.__file__).parent / 'py.typed').is_file(); m = ahs.LivingMemory(); m.remember('hello world', memory_id='h1'); assert m.recall('hello').ids == ['h1']; print('Wheel smoke OK:', ahs.__version__)"
+          /tmp/wheel-check/bin/python -c "import importlib.metadata; from pathlib import Path; import ahs; assert (Path(ahs.__file__).parent / 'py.typed').is_file(); assert importlib.metadata.version('alluvial-holobiont-swarm') == ahs.__version__; m = ahs.LivingMemory(mode='wiki'); m.remember('hello world', memory_id='h1'); assert m.recall('hello').ids == ['h1']; print('Wheel smoke OK:', ahs.__version__, m.mode)"
           /tmp/wheel-check/bin/ahs --help > /dev/null
 
   tla-formal-verification:
@@ -98,10 +98,10 @@ jobs:
           fi
           echo "PreFix invariant counterexample reproduced cleanly (exit=12)."
 
-      - name: Exhaustive TLC2 verification (Liveness, Speciation, Apoptosis)
+      - name: Exhaustive TLC2 verification (Liveness, Speciation, Apoptosis, Amnesty)
         working-directory: specs
         run: |
-          for cfg in AHS_Core_Liveness.cfg AHS_Core_Speciation.cfg AHS_Core_Apoptosis.cfg; do
+          for cfg in AHS_Core_Liveness.cfg AHS_Core_Speciation.cfg AHS_Core_Apoptosis.cfg AHS_Core_Amnesty.cfg; do
             echo "=== Running TLC2 on $cfg ==="
             java -XX:+UseParallelGC -cp ../.ahs_cache/tools/tla2tools.jar tlc2.TLC \
               -workers auto -metadir "/tmp/tlc_${cfg%.cfg}" -cleanup -deadlock -noGenerateSpecTE \

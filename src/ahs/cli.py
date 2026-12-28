@@ -16,6 +16,7 @@ from .llm import (
     OpenAIChatGenerator,
 )
 from .pipeline import AHSRAGPipeline
+from .presets import VALID_MODES
 from .storage import SwarmSnapshotStore
 
 
@@ -60,6 +61,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Embedding dimension (defaults to existing store dim, or 256 local / 1536 openai / 768 gemini)",
     )
+    parser.add_argument(
+        "--mode",
+        choices=VALID_MODES,
+        default=None,
+        help="Workload preset mode for new stores: agent (default), wiki, or strict",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -81,6 +88,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.store,
         embedder=embedder,
         generator=generator,
+        mode=args.mode,
     )
 
     if args.command == "ingest":

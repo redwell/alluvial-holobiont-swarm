@@ -13,8 +13,10 @@ from typing import Dict, Iterator, List, Mapping, Sequence, Set
 import warnings
 
 from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .index import SporeIndex
 from .models import CellState, QueryPulse, QueryTrace
 from .pipeline import _default_swarm_for_embedder
+from .presets import MemoryMode, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
@@ -111,13 +113,28 @@ class LivingMemory:
         self,
         *,
         embedder: Embedder | str | None = None,
+        mode: MemoryMode | str | None = None,
         swarm: AlluvialHolobiontSwarm | None = None,
+        spore_index: SporeIndex | None = None,
         store: SwarmSnapshotStore | str | Path | None = None,
         auto_save: bool = False,
         dim: int | None = None,
     ) -> None:
+        if swarm is not None and mode is not None:
+            raise ValueError("Cannot specify both 'swarm' and 'mode'")
+        if swarm is not None and spore_index is not None:
+            raise ValueError("Cannot specify both 'swarm' and 'spore_index'; pass spore_index to AlluvialHolobiontSwarm")
         self.embedder: Embedder = _resolve_embedder(embedder, dim=dim)
-        self.swarm: AlluvialHolobiontSwarm = swarm or _default_swarm_for_embedder(self.embedder)
+        if swarm is not None:
+            self.swarm: AlluvialHolobiontSwarm = swarm
+            self._mode_profile = resolve_mode_profile(getattr(swarm, "mode", "agent"))
+        else:
+            self._mode_profile = resolve_mode_profile(mode)
+            self.swarm = _default_swarm_for_embedder(
+                self.embedder,
+                mode=self._mode_profile.name,
+                spore_index=spore_index,
+            )
         if self.swarm._dim is not None and self.swarm._dim != self.embedder.dim:
             raise ValueError(
                 f"Embedder dim ({self.embedder.dim}) does not match swarm dim ({self.swarm._dim})"
@@ -128,6 +145,11 @@ class LivingMemory:
             self.store = store
         self.auto_save: bool = auto_save
         self._id_seq: int = len(self.swarm.cells)
+
+    @property
+    def mode(self) -> str:
+        """Active workload preset mode ('agent', 'wiki', or 'strict')."""
+        return getattr(self.swarm, "mode", self._mode_profile.name)
 
     def _known_ids(self) -> Set[str]:
         known: Set[str] = set(self.swarm.cells.keys())
@@ -275,7 +297,7 @@ class LivingMemory:
         result: RecallResult | QueryTrace,
         adopted: Sequence[str] | Set[str] | Mapping[str, float],
         *,
-        rejection_penalty: float = 0.25,
+        rejection_penalty: float | None = None,
         auto_save: bool | None = None,
     ) -> Dict[str, float]:
         """Settle post-answer credit assignment (rewards helpful memories, culls stale/noise cells).
@@ -315,21 +337,27 @@ class LivingMemory:
                 oid = prop.cell.origin_id or cid
                 weights[cid] = 1.0 if (cid in adopted_set or oid in adopted_set) else 0.0
 
+        eff_penalty = (
+            resolve_mode_profile(self.mode).default_rejection_penalty
+            if rejection_penalty is None
+            else rejection_penalty
+        )
         payouts = self.swarm.settle_feedback(
             trace,
             adoption_weights=weights,
-            rejection_penalty=rejection_penalty,
+            rejection_penalty=eff_penalty,
         )
         self._maybe_persist(full=False, auto_save=auto_save)
         return payouts
 
     def sleep(self, dt: float = 1.0, *, auto_save: bool | None = None) -> Dict[str, int]:
-        """Run metabolic crowding rent, sporulation, and sleep bypass replay."""
+        """Run metabolic crowding rent, sporulation, immune amnesty, and sleep bypass replay."""
         self.swarm.step_metabolism(dt=dt)
         bypasses = self.swarm.run_sleep_replay()
         self._maybe_persist(full=False, auto_save=auto_save)
         stats = self.status()
         stats["bypasses_created"] = bypasses
+        stats["amnestied_spores"] = self.swarm.last_sleep_amnestied
         return stats
 
     def status(self) -> Dict[str, int]:
@@ -376,6 +404,7 @@ class LivingMemory:
         path: str | Path,
         *,
         embedder: Embedder | str | None = None,
+        spore_index: SporeIndex | None = None,
         auto_save: bool = False,
         dim: int | None = None,
     ) -> "LivingMemory":
@@ -390,7 +419,7 @@ class LivingMemory:
         store = SwarmSnapshotStore(path)
         if not store.exists():
             raise FileNotFoundError(f"No LivingMemory snapshot found at {store.root_dir}")
-        swarm = store.load()
+        swarm = store.load(spore_index=spore_index)
         inferred_dim = swarm._dim
         if inferred_dim is None and store.vault_meta_path.exists():
             vault_meta = json.loads(store.vault_meta_path.read_text(encoding="utf-8"))
@@ -418,6 +447,8 @@ class LivingMemory:
         path: str | Path,
         *,
         embedder: Embedder | str | None = None,
+        mode: MemoryMode | str | None = None,
+        spore_index: SporeIndex | None = None,
         auto_save: bool = True,
         dim: int | None = None,
     ) -> "LivingMemory":
@@ -427,8 +458,17 @@ class LivingMemory:
         """
         store = SwarmSnapshotStore(path)
         if store.exists():
-            return cls.load(path, embedder=embedder, auto_save=auto_save, dim=dim)
-        return cls(embedder=embedder, store=store, auto_save=auto_save, dim=dim)
+            loaded = cls.load(path, embedder=embedder, spore_index=spore_index, auto_save=auto_save, dim=dim)
+            if mode is not None:
+                requested = resolve_mode_profile(mode).name
+                if requested != loaded.mode:
+                    warnings.warn(
+                        f"Opened existing snapshot with saved mode={loaded.mode!r}, ignoring requested mode={requested!r}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            return loaded
+        return cls(embedder=embedder, mode=mode, spore_index=spore_index, store=store, auto_save=auto_save, dim=dim)
 
 
 # Public ergonomic alias requested for agentic frameworks
