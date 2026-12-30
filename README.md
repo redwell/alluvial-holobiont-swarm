@@ -92,6 +92,19 @@ claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":
 
 Full setup snippets (Cursor, Codex, Antigravity, OpenAI embeddings, `AHS_INGEST_ROOT` sandboxing, and recommended `CLAUDE.md` / `AGENTS.md` rules) live in **[docs/mcp.md](docs/mcp.md)**.
 
+### Use as a One-Shot Agent CLI (`v0.8.0` Cross-Process `recall_id`)
+
+Prefer shell/cron/custom-agent scripts over a resident MCP server? `recall_id` traces are persisted atomically inside the store (`state/pending_traces.npz`), so `recall` and `feedback` work seamlessly **across separate processes and MCP server restarts**:
+
+```bash
+export AHS_STORE=./my_mem AHS_PROVIDER=fastembed
+
+ahs remember "API v2 rate limit is 300 req/min." --id rate_v2
+ahs recall "What is the API rate limit?" --json   # returns recall_id: rc_...
+ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2    # fast (~50 ms; skips model load!)
+ahs sleep && ahs status
+```
+
 ---
 
 ## How It Works (Without the Academic Jargon)
