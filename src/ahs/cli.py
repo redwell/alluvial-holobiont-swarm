@@ -346,6 +346,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.85,
         help="Initial cell vitality in [1e-5, max_energy] (default: 0.85)",
     )
+    p_remember.add_argument(
+        "--lines",
+        action="store_true",
+        help="Split input by non-empty lines and batch-store each line as its own atomic memory (single model load)",
+    )
     p_remember.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_recall = sub.add_parser(
@@ -421,12 +426,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Run metabolism, sporulation, immune amnesty, and sleep bypass replay",
     )
     p_sleep.add_argument("--dt", type=float, default=1.0, help="Metabolic time delta (default: 1.0)")
+    p_sleep.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON (default)")
 
-    sub.add_parser(
+    p_status = sub.add_parser(
         "status",
         parents=[common],
         help="Display swarm health, active cells, spores, mycelial tubes, and pending recall traces",
     )
+    p_status.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON (default)")
 
     p_mcp = sub.add_parser(
         "mcp",
@@ -615,15 +622,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Validate remember / recall arguments BEFORE initializing potentially heavy embedding models
     if args.command == "remember":
         try:
-            content = _read_bounded_stdin() if (args.content is None or args.content == "-") else args.content
-            if not content or not content.strip():
-                raise ValueError("Memory content must not be empty.")
+            if args.lines and args.memory_id is not None:
+                raise ValueError("Cannot combine --lines with --id.")
             if args.memory_id is not None:
                 _validate_memory_id(args.memory_id)
                 if "#clone" in args.memory_id:
                     raise ValueError("--id must not contain reserved delimiter '#clone'.")
             if not math.isfinite(args.initial_energy) or args.initial_energy < _MIN_INITIAL_ENERGY:
                 raise ValueError(f"--energy must be a finite number >= {_MIN_INITIAL_ENERGY}.")
+            content = _read_bounded_stdin() if (args.content is None or args.content == "-") else args.content
+            if args.lines:
+                lines = [line.strip() for line in content.splitlines() if line.strip()]
+                if not lines:
+                    raise ValueError("No non-empty memory lines provided.")
+            else:
+                lines = []
+                if not content or not content.strip():
+                    raise ValueError("Memory content must not be empty.")
             embedder = _build_embedder(
                 provider,
                 dim,
@@ -635,12 +650,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_e = mem.swarm.max_energy
             if args.initial_energy > max_e:
                 raise ValueError(f"--energy must be a finite number in [{_MIN_INITIAL_ENERGY}, {max_e}].")
-            mid = mem.remember(content, memory_id=args.memory_id, initial_energy=args.initial_energy)
-            payload = {
-                "memory_id": mid,
-                "mode": mem.mode,
-                "status": mem.status(),
-            }
+            if args.lines:
+                mids = mem.remember_many(lines, initial_energy=args.initial_energy)
+                payload = {
+                    "memory_ids": mids,
+                    "count": len(mids),
+                    "mode": mem.mode,
+                    "status": mem.status(),
+                }
+            else:
+                mid = mem.remember(content, memory_id=args.memory_id, initial_energy=args.initial_energy)
+                payload = {
+                    "memory_id": mid,
+                    "mode": mem.mode,
+                    "status": mem.status(),
+                }
             rendered = _dumps_json(payload)
         except (ValueError, RuntimeError, ImportError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -650,7 +674,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(rendered)
         else:
             st = payload["status"]
-            print(f"Remembered {mid} (active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})")  # type: ignore[index]
+            if args.lines:
+                mids_list = payload["memory_ids"]
+                preview = ", ".join(mids_list[:5]) + (", ..." if len(mids_list) > 5 else "")  # type: ignore[index,arg-type]
+                print(
+                    f"Remembered {len(mids_list)} memories: {preview} "  # type: ignore[arg-type]
+                    f"(active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})"  # type: ignore[index]
+                )
+            else:
+                print(
+                    f"Remembered {payload['memory_id']} "
+                    f"(active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})"  # type: ignore[index]
+                )
         return 0
 
     if args.command == "recall":

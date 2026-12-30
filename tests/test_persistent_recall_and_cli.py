@@ -521,3 +521,48 @@ def test_h5_h6_m2_m5_m6_m7_cli_security_and_hardening(
     assert cli_main(["sleep", "--store", str(s_dim8)]) == 0
     capsys.readouterr()
 
+
+def test_v081_cli_status_sleep_json_flag_and_remember_lines_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for var in ("AHS_STORE", "AHS_PROVIDER", "AHS_EMBED_MODEL", "AHS_EMBED_URL", "AHS_MODE", "AHS_DIM"):
+        monkeypatch.delenv(var, raising=False)
+
+    store_dir = tmp_path / "v081_store"
+
+    # 1. --lines rejects --id and blank-only input BEFORE loading embedder
+    assert cli_main(["remember", "--lines", "Fact A\nFact B", "--id", "bad", "--store", str(store_dir)]) == 1
+    assert "Cannot combine --lines with --id" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "stdin", io.StringIO("   \n\n  \n"))
+    assert cli_main(["remember", "--lines", "-", "--store", str(store_dir)]) == 1
+    assert "No non-empty memory lines" in capsys.readouterr().err
+
+    # 2. --lines from stdin skips blank lines and batch-stores all facts in one call
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO("Micron HBM3E supply sold out.\n\n  Anthropic lockup ends Q3.  \nS.6088 passed committee.\n"),
+    )
+    assert cli_main(["remember", "--lines", "-", "--store", str(store_dir), "--json"]) == 0
+    batch_out = json.loads(capsys.readouterr().out)
+    assert batch_out["count"] == 3
+    assert len(batch_out["memory_ids"]) == 3
+    assert batch_out["status"]["unique_origins"] == 3
+
+    # 3. --lines human output also works with inline multiline string
+    assert cli_main(["remember", "--lines", "Line four.\nLine five.", "--store", str(store_dir)]) == 0
+    human_out = capsys.readouterr().out
+    assert "Remembered 2 memories:" in human_out
+
+    # 4. status --json and sleep --json are accepted cleanly
+    assert cli_main(["status", "--json", "--store", str(store_dir)]) == 0
+    st_json = json.loads(capsys.readouterr().out)
+    assert st_json["unique_origins"] == 5
+
+    assert cli_main(["sleep", "--json", "--dt", "0.5", "--store", str(store_dir)]) == 0
+    sl_json = json.loads(capsys.readouterr().out)
+    assert "bypasses_created" in sl_json
+
+
