@@ -1,0 +1,134 @@
+# Using AHS as an MCP Server (`ahs-mcp`)
+
+Alluvial Holobiont Swarm (AHS) ships a **zero-extra-dependency** [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) stdio server (`ahs-mcp` / `ahs mcp`) powered purely by Python's standard library + `numpy>=2.0`.
+
+Plug it into **Claude Code**, **Cursor**, **Codex**, **VS Code**, or **Antigravity** to give your coding agent a **self-cleaning, zero-write-LLM long-term memory** that automatically retires outdated rules (`v1` -> `v2`) and noise without manual maintenance.
+
+---
+
+## 1. Install
+
+```bash
+# From GitHub release wheel or editable clone (depends ONLY on numpy>=2.0)
+pip install -e .
+# or via uv:
+uv sync
+```
+
+Verify both entrypoints (`ahs-mcp` and `ahs mcp` accept the exact same options):
+
+```bash
+ahs-mcp --help
+ahs mcp --help
+```
+
+---
+
+## 2. Connect to Your AI Coding Tool
+
+### Claude Code
+
+**Zero-API-key local mode (works completely offline):**
+
+```bash
+claude mcp add-json ahs '{
+  "type": "stdio",
+  "command": "ahs-mcp",
+  "env": {
+    "AHS_STORE": "/absolute/path/to/.ahs_store",
+    "AHS_MODE": "wiki",
+    "AHS_PROVIDER": "local",
+    "AHS_AUTO_SLEEP_EVERY": "20",
+    "AHS_INGEST_ROOT": "/absolute/path/to/your/project/docs"
+  }
+}' -s user
+```
+
+**With OpenAI embeddings (`text-embedding-3-small`, still `$0` write-time LLM calls):**
+
+```bash
+claude mcp add-json ahs '{
+  "type": "stdio",
+  "command": "ahs-mcp",
+  "env": {
+    "AHS_STORE": "/absolute/path/to/.ahs_store",
+    "AHS_MODE": "wiki",
+    "AHS_PROVIDER": "openai",
+    "OPENAI_API_KEY": "sk-...",
+    "AHS_AUTO_SLEEP_EVERY": "20",
+    "AHS_INGEST_ROOT": "/absolute/path/to/your/project/docs"
+  }
+}' -s user
+```
+
+### Cursor / VS Code / Antigravity (`mcpServers` JSON)
+
+Add to your client's MCP configuration (`~/.cursor/mcp.json`, `.vscode/mcp.json`, or Antigravity MCP config):
+
+```json
+{
+  "mcpServers": {
+    "ahs": {
+      "command": "ahs-mcp",
+      "args": ["--mode", "wiki", "--auto-sleep-every", "20"],
+      "env": {
+        "AHS_STORE": "/absolute/path/to/.ahs_store",
+        "AHS_PROVIDER": "local",
+        "AHS_INGEST_ROOT": "/absolute/path/to/your/project/docs"
+      }
+    }
+  }
+}
+```
+
+> **Security Note (`AHS_INGEST_ROOT`):** `ingest_file` is **disabled by default** unless `--ingest-root` / `AHS_INGEST_ROOT` is set to an existing directory. Hidden dotfiles (`.env`, `.git`, `.ssh`, etc.), symlinks escaping the root, and oversized files (`> 1 MiB` per file / `> 5 MiB` total / `> 200` files / `> 1,000` chunks) are blocked automatically. Omit `AHS_INGEST_ROOT` if you only want `remember` / `recall` / `feedback`.
+
+> **Tip (`uv` without global install):** Set `"command": "uv"`, `"args": ["run", "--directory", "/path/to/alluvial-holobiont-swarm", "ahs-mcp", "--mode", "wiki", "--auto-sleep-every", "20"]`.
+
+### Codex CLI
+
+```bash
+codex mcp add ahs -- ahs-mcp --store /absolute/path/to/.ahs_store --mode wiki --auto-sleep-every 20 --ingest-root /absolute/path/to/your/project/docs
+```
+
+---
+
+## 3. Recommended Agent Rule (Close the Self-Cleaning Loop!)
+
+AHS's MCP `initialize` response already sends built-in `instructions` to MCP clients. For best results, add this 4-line rule to your `CLAUDE.md`, `.cursorrules`, or `AGENTS.md`:
+
+```markdown
+## Long-Term Memory (AHS MCP)
+- Before answering project architecture, convention, or preference questions, call `recall`.
+- After answering, call `feedback` with the `recall_id` and the exact `memory_id`s you actually relied on (pass `[]` if none helped) so AHS automatically retires stale rules and noise.
+- When a design decision or rule changes, call `remember` with a new `memory_id` (e.g. `auth_policy_v2`) — never overwrite old IDs.
+```
+
+---
+
+## 4. Available MCP Tools
+
+| Tool | Purpose | Key Arguments |
+| :--- | :--- | :--- |
+| `remember` | Store an atomic fact, decision, or revised rule (`$0` write-LLM) | `content`, optional `memory_id`, `initial_energy` |
+| `recall` | Multi-hop retrieval; returns `recall_id` for credit settlement | `query`, optional `top_k` (1–20), `read_only` |
+| `feedback` | Reward cited `memory_id`s and retire unchosen stale/noise cells | `recall_id`, `adopted_ids` (`list[str]` or `{id: weight}` in `[0, 2]`), optional `rejection_penalty` |
+| `sleep` | Run crowding rent, archive consolidation, immune amnesty, shortcuts | optional `dt` (`[0.0, 1e6]`, default `1.0`) |
+| `status` | Inspect active cells, archive spores, compression %, mode | *(none)* |
+| `ingest_file` | Chunk & ingest local `.md`/`.txt` inside `ingest_root` | `path`, optional `id_prefix`, `extensions`, `max_chars` |
+
+---
+
+## 5. Configuration Reference (CLI Flags & Environment Variables)
+
+CLI flags take precedence over environment variables (both `ahs-mcp` and `ahs mcp` accept all flags below):
+
+| CLI Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--store` | `AHS_STORE` | `.ahs_store` | Persistent two-tier Vault + State directory (file-locked against corruption; one active writer per store recommended) |
+| `--provider` | `AHS_PROVIDER` | `local` | `local` (zero-API-key hashing), `openai`, or `gemini` |
+| `--mode` | `AHS_MODE` | `agent` *(new store)* | Preset mode: `agent`, `wiki`, or `strict` |
+| `--dim` | `AHS_DIM` | *(auto)* | Vector dimension (inferred from existing store or provider) |
+| `--auto-sleep-every` | `AHS_AUTO_SLEEP_EVERY` | `0` *(off)* | Auto-run `sleep()` every `N` feedback settlements |
+| `--ingest-root` | `AHS_INGEST_ROOT` | *(disabled)* | Existing directory enabling and sandboxing `ingest_file` |
+| `--env-file` | *(none)* | *(none)* | Explicit `.env` file for API keys (never walks untrusted ancestor dirs) |

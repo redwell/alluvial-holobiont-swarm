@@ -50,6 +50,9 @@ jobs:
           cd /tmp
           /tmp/wheel-check/bin/python -c "import importlib.metadata; from pathlib import Path; import ahs; assert (Path(ahs.__file__).parent / 'py.typed').is_file(); assert importlib.metadata.version('alluvial-holobiont-swarm') == ahs.__version__; m = ahs.LivingMemory(mode='wiki'); m.remember('hello world', memory_id='h1'); assert m.recall('hello').ids == ['h1']; print('Wheel smoke OK:', ahs.__version__, m.mode)"
           /tmp/wheel-check/bin/ahs --help > /dev/null
+          /tmp/wheel-check/bin/ahs mcp --help > /dev/null
+          /tmp/wheel-check/bin/ahs-mcp --help > /dev/null
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n' | /tmp/wheel-check/bin/ahs-mcp --store /tmp/wheel-mcp-store | grep -q '"id":2'
 
   tla-formal-verification:
     name: TLA+ / TLC2 Formal Verification

@@ -1197,6 +1197,8 @@ class AlluvialHolobiontSwarm:
         cell.strain_dipole = np.zeros(cell.dim, dtype=np.float32)
 
         seq = self._clone_seq.get(origin, 0) + 1
+        while f"{origin}#clone{seq}" in self.cells:
+            seq += 1
         self._clone_seq[origin] = seq
         clone_id = f"{origin}#clone{seq}"
 

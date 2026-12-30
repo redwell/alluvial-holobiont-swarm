@@ -39,33 +39,36 @@ def _build_providers(provider: str, dim: int | None, store_dir: Path) -> tuple[E
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="ahs",
-        description="Alluvial Holobiont Swarm (AHS) — Swarm Knowledge Management CLI",
-    )
-    parser.add_argument(
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
         "--store",
         type=Path,
-        default=Path(".ahs_store"),
-        help="Snapshot store directory (default: .ahs_store)",
+        default=argparse.SUPPRESS,
+        help="Snapshot store directory (default: .ahs_store, or AHS_STORE in `mcp` mode)",
     )
-    parser.add_argument(
+    common.add_argument(
         "--provider",
         choices=("local", "openai", "gemini"),
-        default="local",
-        help="Embedding & LLM provider (default: local zero-dependency mode)",
+        default=argparse.SUPPRESS,
+        help="Embedding & LLM provider (default: local, or AHS_PROVIDER in `mcp` mode)",
     )
-    parser.add_argument(
+    common.add_argument(
         "--dim",
         type=int,
-        default=None,
+        default=argparse.SUPPRESS,
         help="Embedding dimension (defaults to existing store dim, or 256 local / 1536 openai / 768 gemini)",
     )
-    parser.add_argument(
+    common.add_argument(
         "--mode",
         choices=VALID_MODES,
-        default=None,
+        default=argparse.SUPPRESS,
         help="Workload preset mode for new stores: agent (default), wiki, or strict",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="ahs",
+        parents=[common],
+        description="Alluvial Holobiont Swarm (AHS) — Swarm Knowledge Management CLI",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -82,19 +85,70 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     sub.add_parser("status", help="Display swarm health, active cells, spores, and mycelial tubes")
 
+    p_mcp = sub.add_parser(
+        "mcp",
+        parents=[common],
+        help="Run zero-dependency MCP stdio server (same as `ahs-mcp`)",
+    )
+    p_mcp.add_argument(
+        "--auto-sleep-every",
+        type=int,
+        default=None,
+        help="Automatically run sleep() every N feedback settlements (env: AHS_AUTO_SLEEP_EVERY)",
+    )
+    p_mcp.add_argument(
+        "--ingest-root",
+        type=Path,
+        default=None,
+        help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
+    )
+    p_mcp.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional explicit .env file to load API keys from",
+    )
+
     args = parser.parse_args(argv)
-    embedder, generator = _build_providers(args.provider, args.dim, args.store)
+    opt_store = getattr(args, "store", None)
+    opt_provider = getattr(args, "provider", None)
+    opt_mode = getattr(args, "mode", None)
+    opt_dim = getattr(args, "dim", None)
+
+    if args.command == "mcp":
+        from .mcp_server import main as mcp_main
+
+        mcp_argv: list[str] = []
+        if opt_store is not None:
+            mcp_argv.append(f"--store={opt_store}")
+        if opt_provider is not None:
+            mcp_argv.append(f"--provider={opt_provider}")
+        if opt_mode is not None:
+            mcp_argv.append(f"--mode={opt_mode}")
+        if opt_dim is not None:
+            mcp_argv.append(f"--dim={opt_dim}")
+        if args.auto_sleep_every is not None:
+            mcp_argv.append(f"--auto-sleep-every={args.auto_sleep_every}")
+        if args.ingest_root is not None:
+            mcp_argv.append(f"--ingest-root={args.ingest_root}")
+        if args.env_file is not None:
+            mcp_argv.append(f"--env-file={args.env_file}")
+        return mcp_main(mcp_argv)
+
+    store_dir = opt_store or Path(".ahs_store")
+    provider = opt_provider or "local"
+    embedder, generator = _build_providers(provider, opt_dim, store_dir)
     pipeline = AHSRAGPipeline.open_or_create(
-        args.store,
+        store_dir,
         embedder=embedder,
         generator=generator,
-        mode=args.mode,
+        mode=opt_mode,
     )
 
     if args.command == "ingest":
         created = pipeline.ingest_path(args.path)
         st = pipeline.status()
-        print(f"Ingested {len(created)} chunks into {args.store}")
+        print(f"Ingested {len(created)} chunks into {store_dir}")
         print(json.dumps(st, indent=2, ensure_ascii=False))
         return 0
 

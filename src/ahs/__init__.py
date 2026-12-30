@@ -16,6 +16,7 @@ from .llm import (
     LLMGenerator,
     OpenAIChatGenerator,
 )
+from .mcp_server import AHSMCPServer
 from .memory import AgentMemory, LivingMemory, MemoryHit, RecallResult
 from .models import CellState, KnowledgeCell, QueryHopProposal, QueryPulse, QueryTrace
 from .pipeline import AHSRAGPipeline, RAGResponse
@@ -23,9 +24,10 @@ from .presets import MODE_PROFILES, VALID_MODES, MemoryMode, ModeProfile, resolv
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
+    "AHSMCPServer",
     "AHSRAGPipeline",
     "AgentMemory",
     "AlluvialHolobiontSwarm",

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
-from typing import Dict, List
+import tempfile
+from typing import Dict, Iterator, List
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -66,9 +73,29 @@ _CONFIG_KEYS = (
 
 def _atomic_write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            fh.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_savez(path: Path, **arrays: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".npz")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        np.savez(tmp, **arrays)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class SwarmSnapshotStore:
@@ -89,8 +116,23 @@ class SwarmSnapshotStore:
         self.vault_cores_path = self.vault_dir / "cores.npz"
         self.state_meta_path = self.state_dir / "cells.json"
         self.state_vecs_path = self.state_dir / "receptors.npz"
+        self._lock_path = self.root_dir / ".ahs.lock"
 
         self._known_vault_origins: set[str] | None = None
+
+    @contextmanager
+    def _file_lock(self, *, exclusive: bool = True) -> Iterator[None]:
+        """Advisory cross-process lock protecting concurrent reads/writes on shared stores."""
+        if fcntl is None:  # pragma: no cover - Windows fallback
+            yield
+            return
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        with open(self._lock_path, "a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     def exists(self) -> bool:
         return self.vault_meta_path.exists() and self.state_meta_path.exists()
@@ -107,6 +149,10 @@ class SwarmSnapshotStore:
 
     def sync_vault(self, swarm: AlluvialHolobiontSwarm) -> int:
         """Write immutable origin texts and core vectors only if new origins were added."""
+        with self._file_lock(exclusive=True):
+            return self._sync_vault_unlocked(swarm)
+
+    def _sync_vault_unlocked(self, swarm: AlluvialHolobiontSwarm) -> int:
         known = self._load_known_origins()
 
         # Gather unique origins currently present in swarm
@@ -144,21 +190,24 @@ class SwarmSnapshotStore:
         else:
             core_mat = np.empty((0, dim), dtype=np.float32)
 
+        max_id_len = max((len(oid) for oid in ordered_ids), default=1)
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(self.vault_meta_path, {"dim": dim, "origins": existing_texts})
-        tmp_npz = self.vault_dir / "cores_tmp.npz"
-        np.savez(
-            tmp_npz,
-            origin_ids=np.asarray(ordered_ids, dtype="U256"),
+        _atomic_savez(
+            self.vault_cores_path,
+            origin_ids=np.asarray(ordered_ids, dtype=f"U{max_id_len}"),
             cores=core_mat,
         )
-        os.replace(tmp_npz, self.vault_cores_path)
 
         self._known_vault_origins = set(ordered_ids)
         return len(new_oids)
 
     def save_state_only(self, swarm: AlluvialHolobiontSwarm) -> None:
         """Checkpoint lightweight dynamic cell states (`r_i, E_i, D_ij, state`) without touching Vault."""
+        with self._file_lock(exclusive=True):
+            self._save_state_only_unlocked(swarm)
+
+    def _save_state_only_unlocked(self, swarm: AlluvialHolobiontSwarm) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         cells_ordered: List[KnowledgeCell] = list(swarm.cells.values())
         dim = swarm._dim or 0
@@ -210,7 +259,6 @@ class SwarmSnapshotStore:
             dipoles = np.empty((0, dim), dtype=np.float32)
             home_queries = np.empty((0, dim), dtype=np.float32)
 
-        tmp_npz = self.state_dir / "receptors_tmp.npz"
         save_kwargs: Dict[str, np.ndarray] = {
             "receptors": receptors,
             "mean_shears": mean_shears,
@@ -219,17 +267,23 @@ class SwarmSnapshotStore:
         }
         if swarm._explicit_cone_axis is not None:
             save_kwargs["explicit_cone_axis"] = np.asarray(swarm._explicit_cone_axis, dtype=np.float32)
-        np.savez(tmp_npz, **save_kwargs)
-        os.replace(tmp_npz, self.state_vecs_path)
+        _atomic_savez(self.state_vecs_path, **save_kwargs)
 
     def save(self, swarm: AlluvialHolobiontSwarm) -> int:
         """Sync any newly added origins to Vault, then checkpoint the lightweight state tier."""
-        added_to_vault = self.sync_vault(swarm)
-        self.save_state_only(swarm)
-        return added_to_vault
+        with self._file_lock(exclusive=True):
+            added_to_vault = self._sync_vault_unlocked(swarm)
+            self._save_state_only_unlocked(swarm)
+            return added_to_vault
 
     def load(self, *, spore_index: SporeIndex | None = None) -> AlluvialHolobiontSwarm:
         """Reconstruct a full AlluvialHolobiontSwarm by joining immutable Vault + latest State."""
+        if not self.exists():
+            raise FileNotFoundError(f"No AHS snapshot found at {self.root_dir}")
+        with self._file_lock(exclusive=False):
+            return self._load_unlocked(spore_index=spore_index)
+
+    def _load_unlocked(self, *, spore_index: SporeIndex | None = None) -> AlluvialHolobiontSwarm:
         if not self.exists():
             raise FileNotFoundError(f"No AHS snapshot found at {self.root_dir}")
 
