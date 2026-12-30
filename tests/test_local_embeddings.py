@@ -349,12 +349,17 @@ def test_mcp_subprocess_aliases_and_provider_switch_isolation(tmp_path: Path) ->
 def test_fastembed_cache_dir_precedence_avoids_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
     monkeypatch.delenv("AHS_CACHE_DIR", raising=False)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
-    # 4. Default uses persistent user cache (XDG_CACHE_HOME/ahs/fastembed), NOT /tmp
+    # 4a. Default with no env vars uses ~/.cache/ahs/fastembed (NOT /tmp)
+    e_home = FastEmbedEmbedder()
+    assert Path(e_home.cache_dir) == Path.home() / ".cache" / "ahs" / "fastembed"
+    assert not e_home.cache_dir.startswith("/tmp")
+
+    # 4b. XDG_CACHE_HOME is respected when set
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     e_default = FastEmbedEmbedder()
     assert Path(e_default.cache_dir) == tmp_path / "xdg" / "ahs" / "fastembed"
-    assert not e_default.cache_dir.startswith("/tmp")
 
     # 3. AHS_CACHE_DIR overrides XDG_CACHE_HOME
     monkeypatch.setenv("AHS_CACHE_DIR", str(tmp_path / "ahs_cache"))
