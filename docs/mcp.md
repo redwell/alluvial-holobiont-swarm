@@ -191,8 +191,9 @@ Pending recall traces are persisted atomically in `<store>/state/pending_traces.
 export AHS_STORE=/path/to/.ahs_store
 export AHS_PROVIDER=fastembed
 
-# 1. Store atomic facts (or pipe multiline text via stdin with '-')
+# 1. Store atomic facts (pipe multiline fact via '-', or batch 1 fact per line via '--lines')
 ahs remember "API v2 rate limit is 300 req/min." --id rate_v2 --json
+printf "Fact A\nFact B\n" | ahs remember --lines - --json
 
 # 2. Retrieve complementary memories and receive a persisted recall_id
 ahs recall "What is the API rate limit?" --top-k 3 --json
@@ -203,6 +204,6 @@ ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2 --json
 ahs feedback rc_a1b2c3d4e5f6 --weight rate_v2=0.9 --json
 ahs feedback rc_a1b2c3d4e5f6 --none --json
 
-# 4. Periodic maintenance & health inspection (also skips model load)
-ahs sleep && ahs status
+# 4. Periodic maintenance & health inspection (also skips model load; accepts --json)
+ahs sleep --json && ahs status --json
 ```
