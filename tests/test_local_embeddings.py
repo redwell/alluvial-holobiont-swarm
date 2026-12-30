@@ -342,5 +342,5 @@ def test_mcp_subprocess_aliases_and_provider_switch_isolation(tmp_path: Path) ->
     out = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     st = out[1]["result"]["structuredContent"]
     assert st["embedder"] == "FastEmbedEmbedder"
-    assert st["embed_model"] == "intfloat/multilingual-e5-small"
+    assert st["embed_model"] == "google/embeddinggemma-300m"
     assert st["mode"] == "wiki"

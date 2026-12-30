@@ -66,7 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--embed-model",
         type=str,
         default=argparse.SUPPRESS,
-        help="Optional embedding model name (e.g. bge-m3, intfloat/multilingual-e5-small, cl-nagoya/ruri-v3-70m)",
+        help="Optional embedding model name (e.g. bge-m3, google/embeddinggemma-300m, cl-nagoya/ruri-v3-70m)",
     )
     common.add_argument(
         "--embed-url",

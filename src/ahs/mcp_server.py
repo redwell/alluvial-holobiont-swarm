@@ -927,7 +927,7 @@ def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
         "--embed-model",
         type=str,
         default=None,
-        help="Optional embedding model name (env: AHS_EMBED_MODEL; e.g. bge-m3, intfloat/multilingual-e5-small, cl-nagoya/ruri-v3-70m)",
+        help="Optional embedding model name (env: AHS_EMBED_MODEL; e.g. bge-m3, google/embeddinggemma-300m, cl-nagoya/ruri-v3-70m)",
     )
     parser.add_argument(
         "--embed-url",

@@ -739,14 +739,14 @@ class FastEmbedEmbedder(Embedder):
     """In-process CPU ONNX embedder via optional `fastembed` (no PyTorch required).
 
     Install with: `pip install "alluvial-holobiont-swarm[local-embed]"`
-    Default model: `intfloat/multilingual-e5-small` (384d, Japanese & multilingual, fast on CPU).
+    Default model: `google/embeddinggemma-300m` (768d, multilingual/Japanese katakana verified, ~11 ms on CPU).
     """
 
     is_dense_neural: bool = True
 
     def __init__(
         self,
-        model: str = "intfloat/multilingual-e5-small",
+        model: str = "google/embeddinggemma-300m",
         *,
         dim: int | None = None,
         threads: int | None = None,
@@ -923,7 +923,7 @@ def resolve_embedder(
       - `'gemini'` (`GEMINI_API_KEY`)
       - `'ollama'` (zero-dep local Ollama `/api/embed`)
       - `'openai-compat'` (zero-dep LM Studio / llama.cpp / vLLM `/v1/embeddings`)
-      - `'fastembed'` (optional CPU ONNX `intfloat/multilingual-e5-small`)
+      - `'fastembed'` (optional CPU ONNX `google/embeddinggemma-300m`)
       - `'hf'` (optional HuggingFace `cl-nagoya/ruri-v3-70m`)
     """
     validated_dim = _validate_dim_opt(dim)
@@ -988,7 +988,7 @@ def resolve_embedder(
         if base_url is not None:
             raise ValueError("'fastembed' provider runs locally in-process and does not accept embed_url")
         return FastEmbedEmbedder(
-            model=model or "intfloat/multilingual-e5-small",
+            model=model or "google/embeddinggemma-300m",
             dim=validated_dim,
         )
     if provider == "hf":

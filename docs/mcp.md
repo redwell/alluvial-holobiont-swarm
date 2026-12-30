@@ -75,7 +75,7 @@ claude mcp add-json ahs '{
     "AHS_STORE": "/absolute/path/to/.ahs_store",
     "AHS_MODE": "wiki",
     "AHS_PROVIDER": "fastembed",
-    "AHS_EMBED_MODEL": "intfloat/multilingual-e5-small",
+    "AHS_EMBED_MODEL": "google/embeddinggemma-300m",
     "AHS_AUTO_SLEEP_EVERY": "20"
   }
 }' -s user
@@ -164,7 +164,7 @@ CLI flags take precedence over environment variables (both `ahs-mcp` and `ahs mc
 | :--- | :--- | :--- | :--- |
 | `--store` | `AHS_STORE` | `.ahs_store` | Persistent two-tier Vault + State directory (file-locked against corruption; one active writer per store recommended) |
 | `--provider` | `AHS_PROVIDER` | `local` | `local` (zero-dep hashing), `ollama`, `openai-compat`, `fastembed` (`onnx`), `hf` (`sentence-transformers`), `openai`, or `gemini` |
-| `--embed-model` | `AHS_EMBED_MODEL` | *(provider default)* | Model name (e.g. `bge-m3`, `embeddinggemma`, `intfloat/multilingual-e5-small`, `cl-nagoya/ruri-v3-70m`) |
+| `--embed-model` | `AHS_EMBED_MODEL` | *(provider default)* | Model name (e.g. `bge-m3`, `google/embeddinggemma-300m`, `cl-nagoya/ruri-v3-70m`) |
 | `--embed-url` | `AHS_EMBED_URL` | *(provider default)* | Endpoint URL for `ollama` or `openai-compat` (LM Studio, llama.cpp, vLLM) |
 | *(header)* | `AHS_EMBED_API_KEY` | *(none)* | Optional Bearer token for authenticated `openai-compat` servers |
 | `--mode` | `AHS_MODE` | `agent` *(new store)* | Preset mode: `agent`, `wiki`, or `strict` |
