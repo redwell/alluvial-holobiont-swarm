@@ -81,6 +81,10 @@ claude mcp add-json ahs '{
 }' -s user
 ```
 
+> **First-run download & cache note:** `google/embeddinggemma-300m` downloads ~1.24 GB on first use (usually 1–3 minutes; if Hugging Face read-times out on a slow link, `huggingface_hub` retries automatically, or you can set `HF_HUB_DOWNLOAD_TIMEOUT`). Models are cached persistently under `~/.cache/ahs/fastembed` (configurable via `FASTEMBED_CACHE_PATH` or `AHS_CACHE_DIR`), so subsequent runs start quickly without using `/tmp`. If you prefer a much smaller (~140 MB) Japanese+English CPU model, use `--provider hf --embed-model cl-nagoya/ruri-v3-70m` (`pip install "alluvial-holobiont-swarm[hf]"`).
+
+> **Why `recall` may return fewer than `top_k` results:** AHS intentionally stops early when the top memory already saturates the query and remaining candidates are unrelated noise (keeping LLM prompts clean). If your workflow prefers always receiving broader multi-document candidates up to `top_k`, switch to `AHS_MODE=strict`.
+
 **With OpenAI embeddings (`text-embedding-3-small`, still `$0` write-time LLM calls):**
 
 ```bash
