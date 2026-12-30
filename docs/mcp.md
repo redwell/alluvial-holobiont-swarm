@@ -167,6 +167,7 @@ CLI flags take precedence over environment variables (both `ahs-mcp` and `ahs mc
 | `--embed-model` | `AHS_EMBED_MODEL` | *(provider default)* | Model name (e.g. `bge-m3`, `google/embeddinggemma-300m`, `cl-nagoya/ruri-v3-70m`) |
 | `--embed-url` | `AHS_EMBED_URL` | *(provider default)* | Endpoint URL for `ollama` or `openai-compat` (LM Studio, llama.cpp, vLLM) |
 | *(header)* | `AHS_EMBED_API_KEY` | *(none)* | Optional Bearer token for authenticated `openai-compat` servers |
+| *(cache)* | `FASTEMBED_CACHE_PATH` / `AHS_CACHE_DIR` | `~/.cache/ahs/fastembed` | Persistent ONNX model cache directory for `fastembed` (avoids small/volatile `/tmp` limits) |
 | `--mode` | `AHS_MODE` | `agent` *(new store)* | Preset mode: `agent`, `wiki`, or `strict` |
 | `--dim` | `AHS_DIM` | *(auto)* | Vector dimension (inferred from existing store or provider) |
 | `--auto-sleep-every` | `AHS_AUTO_SLEEP_EVERY` | `0` *(off)* | Auto-run `sleep()` every `N` feedback settlements |

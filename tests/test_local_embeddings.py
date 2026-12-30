@@ -344,3 +344,31 @@ def test_mcp_subprocess_aliases_and_provider_switch_isolation(tmp_path: Path) ->
     assert st["embedder"] == "FastEmbedEmbedder"
     assert st["embed_model"] == "google/embeddinggemma-300m"
     assert st["mode"] == "wiki"
+
+
+def test_fastembed_cache_dir_precedence_avoids_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
+    monkeypatch.delenv("AHS_CACHE_DIR", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+
+    # 4. Default uses persistent user cache (XDG_CACHE_HOME/ahs/fastembed), NOT /tmp
+    e_default = FastEmbedEmbedder()
+    assert Path(e_default.cache_dir) == tmp_path / "xdg" / "ahs" / "fastembed"
+    assert not e_default.cache_dir.startswith("/tmp")
+
+    # 3. AHS_CACHE_DIR overrides XDG_CACHE_HOME
+    monkeypatch.setenv("AHS_CACHE_DIR", str(tmp_path / "ahs_cache"))
+    e_ahs = FastEmbedEmbedder()
+    assert Path(e_ahs.cache_dir) == tmp_path / "ahs_cache" / "fastembed"
+
+    # 2. FASTEMBED_CACHE_PATH overrides AHS_CACHE_DIR
+    monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path / "fe_cache"))
+    e_fe = FastEmbedEmbedder()
+    assert Path(e_fe.cache_dir) == tmp_path / "fe_cache"
+
+    # 1. Explicit cache_dir wins over all env vars; blank explicit cache_dir raises ValueError
+    e_explicit = FastEmbedEmbedder(cache_dir=str(tmp_path / "explicit"))
+    assert Path(e_explicit.cache_dir) == tmp_path / "explicit"
+    with pytest.raises(ValueError, match="cache_dir must not be empty"):
+        FastEmbedEmbedder(cache_dir="   ")
+

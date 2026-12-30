@@ -13,6 +13,7 @@ import http.client
 import json
 import math
 import os
+from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 import urllib.error
@@ -735,11 +736,42 @@ class OpenAICompatEmbedder(Embedder):
         return out
 
 
+def _resolve_fastembed_cache_dir(explicit_cache_dir: str | None) -> tuple[Path, bool]:
+    """Resolve persistent FastEmbed cache directory avoiding small/volatile /tmp defaults.
+
+    Precedence:
+      1. Explicit `cache_dir` argument
+      2. `FASTEMBED_CACHE_PATH` environment variable
+      3. `AHS_CACHE_DIR` environment variable (`<AHS_CACHE_DIR>/fastembed`)
+      4. Persistent user cache (`$XDG_CACHE_HOME/ahs/fastembed` or `~/.cache/ahs/fastembed`)
+    Returns `(path, is_explicit)`.
+    """
+    if explicit_cache_dir is not None:
+        cleaned = str(explicit_cache_dir).strip()
+        if not cleaned:
+            raise ValueError("cache_dir must not be empty")
+        return Path(cleaned).expanduser(), True
+
+    env_fe = (os.environ.get("FASTEMBED_CACHE_PATH") or "").strip()
+    if env_fe:
+        return Path(env_fe).expanduser(), True
+
+    env_ahs = (os.environ.get("AHS_CACHE_DIR") or "").strip()
+    if env_ahs:
+        return Path(env_ahs).expanduser() / "fastembed", True
+
+    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base / "ahs" / "fastembed", False
+
+
 class FastEmbedEmbedder(Embedder):
     """In-process CPU ONNX embedder via optional `fastembed` (no PyTorch required).
 
     Install with: `pip install "alluvial-holobiont-swarm[local-embed]"`
     Default model: `google/embeddinggemma-300m` (768d, multilingual/Japanese katakana verified, ~11 ms on CPU).
+    Caches models persistently under `~/.cache/ahs/fastembed` (or `FASTEMBED_CACHE_PATH` / `AHS_CACHE_DIR`)
+    rather than volatile `/tmp`.
     """
 
     is_dense_neural: bool = True
@@ -760,10 +792,17 @@ class FastEmbedEmbedder(Embedder):
         self.model = model.strip()
         self._dim: int | None = _validate_dim_opt(dim)
         self._threads = threads
-        self._cache_dir = cache_dir
+        resolved_cache, cache_is_explicit = _resolve_fastembed_cache_dir(cache_dir)
+        self._cache_dir: str = str(resolved_cache)
+        self._cache_is_explicit: bool = cache_is_explicit
         self._query_prefix: str | None = query_prefix
         self._document_prefix: str | None = document_prefix
         self._backend: Any | None = _model_instance
+
+    @property
+    def cache_dir(self) -> str:
+        """Resolved persistent cache directory passed to `fastembed.TextEmbedding`."""
+        return self._cache_dir
 
     def _get_backend(self) -> Any:
         if self._backend is not None:
@@ -778,8 +817,13 @@ class FastEmbedEmbedder(Embedder):
         kwargs: Dict[str, Any] = {"model_name": self.model}
         if self._threads is not None:
             kwargs["threads"] = self._threads
-        if self._cache_dir is not None:
-            kwargs["cache_dir"] = self._cache_dir
+        cache_path = Path(self._cache_dir)
+        try:
+            cache_path.mkdir(parents=True, exist_ok=True)
+            kwargs["cache_dir"] = str(cache_path)
+        except OSError:
+            if self._cache_is_explicit:
+                raise
         self._backend = TextEmbedding(**kwargs)
         return self._backend
 

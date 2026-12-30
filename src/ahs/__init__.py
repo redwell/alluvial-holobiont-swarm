@@ -31,7 +31,7 @@ from .presets import MODE_PROFILES, VALID_MODES, MemoryMode, ModeProfile, resolv
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 __all__ = [
     "AHSMCPServer",
