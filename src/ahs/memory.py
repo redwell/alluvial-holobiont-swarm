@@ -12,8 +12,10 @@ import json
 import math
 from pathlib import Path
 import secrets
-from typing import Dict, Iterator, List, Mapping, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Sequence, Set, Tuple
 import warnings
+
+import numpy as np
 
 from .embeddings import Embedder, resolve_embedder
 from .index import SporeIndex
@@ -68,6 +70,7 @@ class RecallResult:
     read_only: bool = False
     recall_id: str | None = None
     _persisted: bool = field(default=False, repr=False, compare=False)
+    _dismissed: bool = field(default=False, repr=False, compare=False)
 
     @property
     def ids(self) -> List[str]:
@@ -707,6 +710,8 @@ class LivingMemory:
             raise TypeError(
                 "adopted must be a sequence/set of memory IDs or a {memory_id: weight} mapping, not a bare str"
             )
+        if isinstance(result, RecallResult) and (result._dismissed or result.trace.settled):
+            raise ValueError("Cannot settle feedback on an already-settled or dismissed recall result")
 
         if isinstance(adopted, Mapping):
             raw_weights: Dict[str, float] = {}
@@ -861,6 +866,7 @@ class LivingMemory:
     def _compute_status_unlocked(self) -> Dict[str, int]:
         active = 0
         spores = 0
+        quarantined = 0
         clones = 0
         tubes = 0
         origins: Set[str] = set()
@@ -873,23 +879,411 @@ class LivingMemory:
                 tubes += len(c.tubes)
             else:
                 spores += 1
+                if c.rejection_count >= 2:
+                    quarantined += 1
         return {
             "unique_origins": len(origins),
             "total_cells": len(self.swarm.cells),
             "active_cells": active,
             "dormant_spores": spores,
+            "quarantined_spores": quarantined,
             "specialized_clones": clones,
             "mycelial_tubes": tubes,
         }
 
     def status(self) -> Dict[str, int]:
-        """Return swarm health metrics (active cells, dormant spores, clones, mycelial tubes)."""
+        """Return swarm health metrics (active cells, spores, quarantined spores, clones, tubes)."""
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
             if self.store.exists():
                 with self.store._file_lock(exclusive=False):
                     self._sync_from_store_unlocked()
         return self._compute_status_unlocked()
+
+    def dismiss_trace(self, recall_id: str) -> bool:
+        """Discard a pending `recall_id` with ZERO feedback signal (no reward, no penalty, no strikes).
+
+        When backed by a `SwarmSnapshotStore`, removes the persisted trace entry immediately
+        regardless of `auto_save` without mutating swarm cell state.
+        """
+        if not isinstance(recall_id, str) or not recall_id.strip():
+            raise ValueError("recall_id must be a non-empty string")
+        rid = recall_id.strip()
+        if rid in self._deferred_settled_trace_ids:
+            return False
+
+        cached = self._pending_traces.get(rid)
+        was_persisted = rid in self._persisted_trace_ids or (cached is not None and cached._persisted)
+        need_disk = self._store_supports_pending_traces() and (was_persisted or cached is None)
+
+        removed_disk = False
+        if need_disk:
+            assert isinstance(self.store, SwarmSnapshotStore)
+            # Perform disk deletion BEFORE mutating in-memory caches so errors preserve consistency
+            removed_disk = self.store.delete_pending_trace(rid)
+
+        removed_mem = False
+        popped = self._pending_traces.pop(rid, None)
+        if popped is not None and not popped.trace.settled and not popped._dismissed:
+            popped._dismissed = True
+            popped.trace.settled = True
+            removed_mem = True
+        self._persisted_trace_ids.discard(rid)
+
+        if was_persisted and self._store_supports_pending_traces():
+            return removed_disk
+        return removed_disk or removed_mem
+
+    def clear_pending_traces(self) -> int:
+        """Discard all unsettled pending recall traces with ZERO feedback signal.
+
+        When backed by a `SwarmSnapshotStore`, removes the persisted pending-trace archive
+        immediately regardless of `auto_save` without mutating swarm cell state.
+        """
+        disk_cleared = 0
+        if self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            # Perform disk cleanup BEFORE mutating in-memory caches so errors preserve consistency
+            disk_cleared = self.store.clear_pending_traces(
+                exclude_ids=set(self._deferred_settled_trace_ids)
+            )
+
+        mem_only_count = 0
+        for rid, res in list(self._pending_traces.items()):
+            is_mem_only = (
+                not res.trace.settled
+                and not res._dismissed
+                and not res._persisted
+                and rid not in self._persisted_trace_ids
+                and rid not in self._deferred_settled_trace_ids
+            )
+            if is_mem_only:
+                mem_only_count += 1
+            res._dismissed = True
+            res.trace.settled = True
+        self._pending_traces.clear()
+        self._persisted_trace_ids.clear()
+        return disk_cleared + mem_only_count
+
+    def list_pending_traces(self) -> List[Dict[str, Any]]:
+        """Return summaries of all unsettled pending recall traces (disk + memory-only)."""
+        summaries: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        if self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            for item in self.store.list_pending_trace_summaries():
+                rid = str(item["recall_id"])
+                if rid in self._deferred_settled_trace_ids:
+                    continue
+                summaries.append(item)
+                seen.add(rid)
+        for rid, res in self._pending_traces.items():
+            if (
+                rid in seen
+                or res.trace.settled
+                or res._persisted
+                or rid in self._persisted_trace_ids
+                or rid in self._deferred_settled_trace_ids
+            ):
+                continue
+            summaries.append(
+                {
+                    "recall_id": rid,
+                    "query": res.query,
+                    "created_at": None,
+                    "memory_ids": list(res.ids),
+                }
+            )
+            seen.add(rid)
+        return summaries
+
+    def list_memories(self, *, state: str = "all") -> List[Dict[str, Any]]:
+        """Inspect memories filtered by lifecycle state (`all`, `active`, `spores`, `dormant`, `quarantined`)."""
+        valid_states = ("all", "active", "spores", "dormant", "quarantined")
+        if not isinstance(state, str) or state.strip().lower() not in valid_states:
+            raise ValueError(f"state must be one of {valid_states}, got {state!r}")
+        filt = state.strip().lower()
+
+        if self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            if self.store.exists():
+                with self.store._file_lock(exclusive=False):
+                    self._sync_from_store_unlocked()
+
+        rows: List[Dict[str, Any]] = []
+        for cid in sorted(self.swarm.cells.keys()):
+            c = self.swarm.cells[cid]
+            if c.state == CellState.ACTIVE:
+                lifecycle = "active"
+            elif c.rejection_count >= 2:
+                lifecycle = "quarantined"
+            else:
+                lifecycle = "dormant"
+
+            if filt == "active" and lifecycle != "active":
+                continue
+            if filt == "spores" and c.state != CellState.SPORE:
+                continue
+            if filt == "dormant" and lifecycle != "dormant":
+                continue
+            if filt == "quarantined" and lifecycle != "quarantined":
+                continue
+
+            rows.append(
+                {
+                    "memory_id": c.cell_id,
+                    "origin_id": c.origin_id or c.cell_id,
+                    "state": c.state.value,
+                    "lifecycle": lifecycle,
+                    "energy": round(float(c.energy), 6),
+                    "rejection_count": int(c.rejection_count),
+                    "adoption_count": int(c.adoption_count),
+                    "dormant_sleep_cycles": int(c.dormant_sleep_cycles),
+                    "generation": int(c.generation),
+                    "tubes": len(c.tubes) if c.state == CellState.ACTIVE else 0,
+                    "content": c.content,
+                }
+            )
+        return rows
+
+    def _apply_revive_unlocked(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        initial_energy: float,
+        reset_receptor: bool,
+    ) -> List[Dict[str, Any]]:
+        deduped: List[str] = []
+        seen: Set[str] = set()
+        for raw_id in memory_ids:
+            mid = _validate_memory_id(raw_id)
+            if mid not in seen:
+                seen.add(mid)
+                deduped.append(mid)
+
+        # Pre-validate existence and ActiveCloneCapInv across the entire batch before mutating
+        missing = [mid for mid in deduped if mid not in self.swarm.cells]
+        if missing:
+            raise KeyError(f"Unknown memory_id(s): {missing}")
+
+        active_per_origin: Dict[str, int] = {}
+        for c in self.swarm.cells.values():
+            if c.state == CellState.ACTIVE:
+                oid = c.origin_id or c.cell_id
+                active_per_origin[oid] = active_per_origin.get(oid, 0) + 1
+
+        planned_add_per_origin: Dict[str, int] = {}
+        for mid in deduped:
+            cell = self.swarm.cells[mid]
+            if cell.state == CellState.SPORE:
+                oid = cell.origin_id or cell.cell_id
+                planned_add_per_origin[oid] = planned_add_per_origin.get(oid, 0) + 1
+                if active_per_origin.get(oid, 0) + planned_add_per_origin[oid] > self.swarm.max_clones_per_doc:
+                    raise ValueError(
+                        f"Cannot revive {mid!r}: origin {oid!r} would exceed max_clones_per_doc "
+                        f"({self.swarm.max_clones_per_doc})"
+                    )
+
+        energy_val = min(float(initial_energy), self.swarm.max_energy)
+        results: List[Dict[str, Any]] = []
+        for mid in deduped:
+            cell = self.swarm.cells[mid]
+            prev_state = cell.state.value
+            was_spore = cell.state == CellState.SPORE
+
+            cell.state = CellState.ACTIVE
+            if not was_spore and not reset_receptor:
+                cell.energy = min(max(float(cell.energy), energy_val), self.swarm.max_energy)
+                cell.delta_energy = min(max(float(cell.delta_energy), energy_val), 1.5 * self.swarm.max_energy)
+            else:
+                cell.energy = energy_val
+                cell.delta_energy = energy_val
+            cell.motility = 1.0
+            cell.rejection_count = 0
+            cell.dormant_sleep_cycles = 0
+            cell.shear_strain = 0.0
+            cell.mean_shear_vec = np.zeros(cell.dim, dtype=np.float32)
+            cell.strain_dipole = np.zeros(cell.dim, dtype=np.float32)
+            if reset_receptor:
+                cell.receptor_vec = cell.core_vec.copy()
+                cell.home_query_vec = None
+                cell.home_core_affinity = -1.0
+                cell.adoption_count = 0
+
+            if not self.swarm._cache_dirty:
+                if was_spore:
+                    self.swarm._soa_remove_spore(mid)
+                    self.swarm._soa_add_active(cell)
+                else:
+                    idx = self.swarm._active_index.get(mid)
+                    if idx is not None:
+                        self.swarm._active_receptors[idx] = cell.receptor_vec
+                    else:
+                        self.swarm._cache_dirty = True
+
+            results.append(
+                {
+                    "memory_id": cell.cell_id,
+                    "origin_id": cell.origin_id or cell.cell_id,
+                    "previous_state": prev_state,
+                    "state": cell.state.value,
+                    "energy": round(float(cell.energy), 6),
+                    "rejection_count": int(cell.rejection_count),
+                }
+            )
+        return results
+
+    def revive_many(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        initial_energy: float = 0.85,
+        reset_receptor: bool = True,
+        auto_save: bool | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Atomically revive one or more dormant/quarantined memories back to ACTIVE."""
+        if isinstance(memory_ids, (str, bytes)):
+            raise TypeError("memory_ids must be a sequence of memory ID strings, not a bare str")
+        if not memory_ids:
+            raise ValueError("memory_ids must not be empty")
+        if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
+            raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
+        try:
+            e_val = float(initial_energy)
+        except OverflowError as exc:
+            raise ValueError(f"initial_energy is out of range: {initial_energy!r}") from exc
+        if not math.isfinite(e_val) or not (1e-5 <= e_val <= self.swarm.max_energy):
+            raise ValueError(f"initial_energy must be finite and in [1e-5, {self.swarm.max_energy}], got {initial_energy!r}")
+
+        should_save = self.auto_save if auto_save is None else auto_save
+        if should_save and self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            with self.store._file_lock(exclusive=True):
+                self._sync_from_store_unlocked()
+                if e_val > self.swarm.max_energy:
+                    raise ValueError(
+                        f"initial_energy must be finite and in [1e-5, {self.swarm.max_energy}], got {initial_energy!r}"
+                    )
+                res = self._apply_revive_unlocked(
+                    memory_ids,
+                    initial_energy=e_val,
+                    reset_receptor=reset_receptor,
+                )
+                try:
+                    if not self.store.exists():
+                        self.store._sync_vault_unlocked(self.swarm)
+                    self._store_rev = self.store._save_state_only_unlocked(self.swarm)
+                except BaseException:
+                    self._safe_rollback_from_store_unlocked()
+                    raise
+                return res
+
+        res = self._apply_revive_unlocked(
+            memory_ids,
+            initial_energy=e_val,
+            reset_receptor=reset_receptor,
+        )
+        self._maybe_persist(full=False, auto_save=auto_save)
+        return res
+
+    def revive(
+        self,
+        memory_id: str,
+        *,
+        initial_energy: float = 0.85,
+        reset_receptor: bool = True,
+        auto_save: bool | None = None,
+    ) -> Dict[str, Any]:
+        """Revive a dormant or immune-quarantined memory back to ACTIVE (`rejection_count=0`)."""
+        return self.revive_many(
+            [memory_id],
+            initial_energy=initial_energy,
+            reset_receptor=reset_receptor,
+            auto_save=auto_save,
+        )[0]
+
+    def _apply_retire_unlocked(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        quarantine: bool,
+    ) -> List[Dict[str, Any]]:
+        deduped: List[str] = []
+        seen: Set[str] = set()
+        for raw_id in memory_ids:
+            mid = _validate_memory_id(raw_id)
+            if mid not in seen:
+                seen.add(mid)
+                deduped.append(mid)
+
+        missing = [mid for mid in deduped if mid not in self.swarm.cells]
+        if missing:
+            raise KeyError(f"Unknown memory_id(s): {missing}")
+
+        retired_ids: Set[str] = set()
+        results: List[Dict[str, Any]] = []
+        for mid in deduped:
+            cell = self.swarm.cells[mid]
+            prev_state = cell.state.value
+            self.swarm._sporulate_cell(cell)
+            cell.rejection_count = max(cell.rejection_count, 3) if quarantine else 0
+            cell.dormant_sleep_cycles = 0
+            retired_ids.add(mid)
+            results.append(
+                {
+                    "memory_id": cell.cell_id,
+                    "origin_id": cell.origin_id or cell.cell_id,
+                    "previous_state": prev_state,
+                    "state": cell.state.value,
+                    "quarantined": bool(quarantine),
+                    "rejection_count": int(cell.rejection_count),
+                }
+            )
+        if retired_ids:
+            self.swarm._purge_incoming_tubes(retired_ids)
+        return results
+
+    def retire_many(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        quarantine: bool = True,
+        auto_save: bool | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Atomically retire one or more memories to SPORE (quarantined by default so they won't wake)."""
+        if isinstance(memory_ids, (str, bytes)):
+            raise TypeError("memory_ids must be a sequence of memory ID strings, not a bare str")
+        if not memory_ids:
+            raise ValueError("memory_ids must not be empty")
+
+        should_save = self.auto_save if auto_save is None else auto_save
+        if should_save and self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            with self.store._file_lock(exclusive=True):
+                self._sync_from_store_unlocked()
+                res = self._apply_retire_unlocked(memory_ids, quarantine=quarantine)
+                try:
+                    if not self.store.exists():
+                        self.store._sync_vault_unlocked(self.swarm)
+                    self._store_rev = self.store._save_state_only_unlocked(self.swarm)
+                except BaseException:
+                    self._safe_rollback_from_store_unlocked()
+                    raise
+                return res
+
+        res = self._apply_retire_unlocked(memory_ids, quarantine=quarantine)
+        self._maybe_persist(full=False, auto_save=auto_save)
+        return res
+
+    def retire(
+        self,
+        memory_id: str,
+        *,
+        quarantine: bool = True,
+        auto_save: bool | None = None,
+    ) -> Dict[str, Any]:
+        """Retire a memory to SPORE (`quarantine=True` sets `rejection_count>=3`; `False` keeps it wakeable)."""
+        return self.retire_many([memory_id], quarantine=quarantine, auto_save=auto_save)[0]
 
     def save(self, path: str | Path | None = None) -> Path:
         """Persist immutable Vault + lightweight dynamic State snapshot (and pending traces) to disk."""

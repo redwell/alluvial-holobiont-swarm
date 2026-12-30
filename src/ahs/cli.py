@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 from typing import Dict, List, Sequence, Set
@@ -30,6 +31,7 @@ _MIN_INITIAL_ENERGY = 1e-5
 _MAX_DT = 1e6
 _MAX_TOP_K = 20
 _MAX_STDIN_BYTES = 1024 * 1024  # 1 MiB cap for piped `ahs remember`
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 class _NoOpEmbedder(Embedder):
@@ -395,7 +397,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_feedback.add_argument(
         "--none",
         action="store_true",
-        help="Mark 0 memories as adopted (reject all candidates in this recall trace)",
+        help=(
+            "Explicitly reject ALL recalled candidates (applies energy penalty & 3-strike quarantine; "
+            "use --dismiss to discard a trace with zero signal)"
+        ),
+    )
+    p_feedback.add_argument(
+        "--dismiss",
+        action="store_true",
+        help="Discard this pending recall_id with ZERO feedback signal (no reward, penalty, or strikes)",
     )
     p_feedback.add_argument(
         "--rejection-penalty",
@@ -404,6 +414,72 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional override for unchosen-candidate energy penalty (>= 0.0)",
     )
     p_feedback.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_trace = sub.add_parser(
+        "trace",
+        parents=[common],
+        help="Inspect or clear unsettled pending recall_id traces (zero feedback signal)",
+    )
+    trace_sub = p_trace.add_subparsers(dest="trace_command", required=True)
+    p_trace_list = trace_sub.add_parser(
+        "list",
+        parents=[common],
+        help="List all unsettled pending recall_id traces",
+    )
+    p_trace_list.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+    p_trace_clear = trace_sub.add_parser(
+        "clear",
+        parents=[common],
+        help="Discard all pending recall_id traces with ZERO feedback signal",
+    )
+    p_trace_clear.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_list = sub.add_parser(
+        "list",
+        parents=[common],
+        help="List memories and their lifecycle state (active, dormant, quarantined)",
+    )
+    p_list.add_argument(
+        "--state",
+        choices=("all", "active", "spores", "dormant", "quarantined"),
+        default="all",
+        help="Filter by lifecycle state (default: all)",
+    )
+    p_list.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_revive = sub.add_parser(
+        "revive",
+        parents=[common],
+        help="Revive dormant or immune-quarantined memory ID(s) back to ACTIVE (rejection_count=0)",
+    )
+    p_revive.add_argument("memory_ids", nargs="+", help="One or more memory IDs to revive")
+    p_revive.add_argument(
+        "--energy",
+        "--initial-energy",
+        dest="initial_energy",
+        type=float,
+        default=0.85,
+        help="Restored cell vitality in [1e-5, max_energy] (default: 0.85)",
+    )
+    p_revive.add_argument(
+        "--keep-receptor",
+        action="store_true",
+        help="Keep existing receptor vector instead of resetting to immutable core_vec",
+    )
+    p_revive.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_retire = sub.add_parser(
+        "retire",
+        parents=[common],
+        help="Retire memory ID(s) to SPORE (quarantined by default so duplicates/obsolete facts stay retired)",
+    )
+    p_retire.add_argument("memory_ids", nargs="+", help="One or more memory IDs to retire")
+    p_retire.add_argument(
+        "--dormant",
+        action="store_true",
+        help="Archive as plain dormant SPORE (rejection_count=0, still auto-wakeable) instead of quarantined",
+    )
+    p_retire.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_ingest = sub.add_parser(
         "ingest",
@@ -493,7 +569,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         load_dotenv(opt_env_file)
 
-    need_provider = args.command not in {"status", "sleep", "feedback"}
+    need_provider = args.command not in {"status", "sleep", "feedback", "trace", "list", "revive", "retire"}
     try:
         store_dir, provider, embed_model, embed_url, mode, dim = _resolve_common_options(
             args,
@@ -545,20 +621,184 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(rendered)
         return 0
 
+    if args.command == "trace":
+        try:
+            store = SwarmSnapshotStore(store_dir)
+            if args.trace_command == "list":
+                traces = store.list_pending_trace_summaries()
+                payload = {"count": len(traces), "traces": traces}
+                rendered = _dumps_json(payload)
+                if args.as_json:
+                    print(rendered)
+                elif not traces:
+                    print("No pending recall traces.")
+                else:
+                    for t in traces:
+                        q_snip = " ".join(_CTRL_CHARS_RE.sub(" ", str(t["query"])).split())
+                        if len(q_snip) > 64:
+                            q_snip = q_snip[:61] + "..."
+                        mids = ",".join(t["memory_ids"]) if t["memory_ids"] else "-"
+                        print(f"{t['recall_id']} | candidates=[{mids}] | query={q_snip!r}")
+                return 0
+
+            if args.trace_command == "clear":
+                cleared = store.clear_pending_traces()
+                payload = {"cleared": cleared, "pending_recall_traces": 0}
+                rendered = _dumps_json(payload)
+                if args.as_json:
+                    print(rendered)
+                else:
+                    print(f"Cleared {cleared} pending recall trace(s) (no feedback signal applied).")
+                return 0
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    if args.command == "list":
+        try:
+            mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
+            rows = mem.list_memories(state=args.state)
+            payload = {
+                "mode": mem.mode,
+                "state_filter": args.state,
+                "count": len(rows),
+                "memories": rows,
+            }
+            rendered = _dumps_json(payload)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        elif not rows:
+            print(f"No memories found (state={args.state}).")
+        else:
+            for r in rows:
+                snippet = " ".join(_CTRL_CHARS_RE.sub(" ", str(r["content"])).split())
+                if len(snippet) > 84:
+                    snippet = snippet[:81] + "..."
+                tag = str(r["lifecycle"]).upper()
+                print(
+                    f"[{tag:<11}] {r['memory_id']} | E={r['energy']:.3f} | "
+                    f"rej={r['rejection_count']} | adopt={r['adoption_count']} | {snippet}"
+                )
+        return 0
+
+    if args.command == "revive":
+        try:
+            if not math.isfinite(args.initial_energy) or args.initial_energy < _MIN_INITIAL_ENERGY:
+                raise ValueError(f"--energy must be a finite number >= {_MIN_INITIAL_ENERGY}.")
+            store = SwarmSnapshotStore(store_dir)
+            if not store.exists():
+                raise FileNotFoundError(f"No AHS store found at {store_dir}")
+            mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=True)
+            revived = mem.revive_many(
+                args.memory_ids,
+                initial_energy=args.initial_energy,
+                reset_receptor=not args.keep_receptor,
+            )
+            payload = {
+                "revived": revived,
+                "count": len(revived),
+                "status": mem.status(),
+            }
+            rendered = _dumps_json(payload)
+        except (KeyError, ValueError, FileNotFoundError, OSError) as exc:
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        else:
+            for r in revived:
+                print(
+                    f"Revived {r['memory_id']} ({r['previous_state']} -> {r['state']}, "
+                    f"E={r['energy']:.3f}, rej={r['rejection_count']})"
+                )
+            st = payload["status"]
+            print(
+                f"Status: active={st['active_cells']} spores={st['dormant_spores']} "  # type: ignore[index]
+                f"quarantined={st['quarantined_spores']} origins={st['unique_origins']}"  # type: ignore[index]
+            )
+        return 0
+
+    if args.command == "retire":
+        try:
+            store = SwarmSnapshotStore(store_dir)
+            if not store.exists():
+                raise FileNotFoundError(f"No AHS store found at {store_dir}")
+            mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=True)
+            retired = mem.retire_many(args.memory_ids, quarantine=not args.dormant)
+            payload = {
+                "retired": retired,
+                "count": len(retired),
+                "status": mem.status(),
+            }
+            rendered = _dumps_json(payload)
+        except (KeyError, ValueError, FileNotFoundError, OSError) as exc:
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        else:
+            for r in retired:
+                kind = "quarantined" if r["quarantined"] else "dormant"
+                print(
+                    f"Retired {r['memory_id']} ({r['previous_state']} -> {r['state']} [{kind}], "
+                    f"rej={r['rejection_count']})"
+                )
+            st = payload["status"]
+            print(
+                f"Status: active={st['active_cells']} spores={st['dormant_spores']} "  # type: ignore[index]
+                f"quarantined={st['quarantined_spores']} origins={st['unique_origins']}"  # type: ignore[index]
+            )
+        return 0
+
     if args.command == "feedback":
         try:
+            recall_id = args.recall_id.strip()
+            if not recall_id:
+                raise ValueError("recall_id must be a non-empty string.")
+
+            if args.dismiss:
+                if args.none or bool(args.adopted) or bool(args.weight) or args.rejection_penalty is not None:
+                    raise ValueError("Cannot combine --dismiss with --adopted, --weight, --none, or --rejection-penalty.")
+                store = SwarmSnapshotStore(store_dir)
+                if not store.exists():
+                    raise FileNotFoundError(f"No AHS store found at {store_dir}")
+                mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
+                if not mem.dismiss_trace(recall_id):
+                    raise KeyError(
+                        f"Unknown or already-settled recall_id {recall_id!r}."
+                    )
+                payload = {
+                    "recall_id": recall_id,
+                    "dismissed": True,
+                    "pending_recall_traces": mem.pending_trace_count(),
+                }
+                rendered = _dumps_json(payload)
+                if args.as_json:
+                    print(rendered)
+                else:
+                    print(
+                        f"Dismissed {recall_id} (no feedback signal applied; "
+                        f"{payload['pending_recall_traces']} pending trace(s) remaining)."
+                    )
+                return 0
+
             if args.rejection_penalty is not None and (
                 not math.isfinite(args.rejection_penalty) or args.rejection_penalty < 0.0
             ):
                 raise ValueError("--rejection-penalty must be a finite number >= 0.0.")
-            recall_id = args.recall_id.strip()
-            if not recall_id:
-                raise ValueError("recall_id must be a non-empty string.")
             # Pre-validate basic flag presence before touching disk (without comma-splitting raw IDs yet)
             if args.none and (bool(args.adopted) or bool(args.weight)):
                 raise ValueError("Cannot combine --none with --adopted or --weight.")
             if not args.none and not args.adopted and not args.weight:
-                raise ValueError("Specify --adopted <id ...>, --weight <id=weight ...>, or --none.")
+                raise ValueError("Specify --adopted <id ...>, --weight <id=weight ...>, --none, or --dismiss.")
 
             store = SwarmSnapshotStore(store_dir)
             if not store.exists():

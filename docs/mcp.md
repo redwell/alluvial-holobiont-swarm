@@ -200,10 +200,16 @@ ahs recall "What is the API rate limit?" --top-k 3 --json
 
 # 3. Settle feedback in a separate process (skips loading heavy embedding models!)
 ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2 --json
-# Or continuous weights / zero adoption:
+# Continuous weights or explicit rejection (applies strikes):
 ahs feedback rc_a1b2c3d4e5f6 --weight rate_v2=0.9 --json
 ahs feedback rc_a1b2c3d4e5f6 --none --json
+# No-signal cleanup for test/aborted recalls (never penalizes or quarantines memories!):
+ahs feedback rc_a1b2c3d4e5f6 --dismiss --json
+ahs trace list --json && ahs trace clear --json
 
-# 4. Periodic maintenance & health inspection (also skips model load; accepts --json)
+# 4. Inspect, revive, or retire memories & run periodic maintenance (all fast-path without model load)
+ahs list --state quarantined --json
+ahs revive mem_0001 mem_0002 --json
+ahs retire mem_0016 --json
 ahs sleep --json && ahs status --json
 ```

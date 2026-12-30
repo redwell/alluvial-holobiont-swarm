@@ -944,10 +944,11 @@ class SwarmSnapshotStore:
         entries, q0_mat, hq_mat, pr_mat = self._read_pending_traces_raw_unlocked()
         if not entries or q0_mat is None or hq_mat is None or pr_mat is None:
             return False
-        existed = any(e.get("recall_id") == recall_id for e in entries)
-        if not existed:
-            return False
         tombstones = set(self._read_settled_tombstones_unlocked())
+        in_archive = any(e.get("recall_id") == recall_id for e in entries)
+        if not in_archive:
+            return False
+        existed_live = recall_id not in tombstones
         kept, q0_rows, hq_rows, pr_rows, dim = self._compact_pending_entries(
             entries,
             q0_mat,
@@ -956,14 +957,58 @@ class SwarmSnapshotStore:
             exclude_ids={recall_id} | tombstones,
         )
         self._write_pending_traces_raw_unlocked(kept, q0_rows, hq_rows, pr_rows, dim)
-        return True
+        return existed_live
 
     def delete_pending_trace(self, recall_id: str) -> bool:
-        """Atomically remove a pending trace by `recall_id`. Returns True if removed."""
+        """Atomically remove a pending trace by `recall_id`. Returns True if an unsettled trace was removed."""
         if not self.pending_traces_path.exists():
             return False
         with self._file_lock(exclusive=True):
             return self._delete_pending_trace_unlocked(recall_id)
+
+    def clear_pending_traces(self, *, exclude_ids: set[str] | None = None) -> int:
+        """Remove all persisted pending traces without modifying swarm cell state.
+
+        Returns the number of unsettled traces removed. Cleans up a corrupted `pending_traces.npz`
+        archive safely while still surfacing `state/cells.json` corruption as `ValueError`.
+        """
+        if not self.pending_traces_path.exists():
+            return 0
+        with self._file_lock(exclusive=True):
+            if not self.pending_traces_path.exists():
+                return 0
+            tombstones = set(self._read_settled_tombstones_unlocked())
+            excluded = tombstones | (exclude_ids or set())
+            count = 0
+            try:
+                entries, _, _, _ = self._read_pending_traces_raw_unlocked()
+                count = sum(1 for e in entries if str(e["recall_id"]) not in excluded)
+            except ValueError:
+                count = 0
+            self.pending_traces_path.unlink(missing_ok=True)
+            return count
+
+    def list_pending_trace_summaries(self) -> List[Dict[str, Any]]:
+        """Return ordered summaries for unsettled pending recall traces persisted in the store."""
+        if not self.pending_traces_path.exists():
+            return []
+        with self._file_lock(exclusive=False):
+            tombstones = set(self._read_settled_tombstones_unlocked())
+            entries, _, _, _ = self._read_pending_traces_raw_unlocked()
+            summaries: List[Dict[str, Any]] = []
+            for e in entries:
+                rid = str(e["recall_id"])
+                if rid in tombstones:
+                    continue
+                summaries.append(
+                    {
+                        "recall_id": rid,
+                        "query": str(e.get("query", "")),
+                        "created_at": e.get("created_at"),
+                        "memory_ids": [str(p.get("cell_id", "")) for p in e.get("proposals", [])],
+                    }
+                )
+            return summaries
 
     def list_pending_trace_ids(self) -> List[str]:
         """Return ordered pending `recall_id` tokens currently persisted in the store."""
