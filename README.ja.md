@@ -8,7 +8,7 @@
 
 **書き込み時 LLM コストゼロ・`NumPy` だけで動く、AI エージェント向けの「勝手に掃除される」長期記憶エンジン。**
 
-[English README](README.md) · [テクニカル・プレプリント PDF (GitHub 公開)](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
+[English README](README.md) · [MCP サーバー連携ガイド (`ahs-mcp`)](docs/mcp.md) · [テクニカル・プレプリント PDF (GitHub 公開)](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
 
 <p align="center">
   <img src="docs/assets/ahs_demo_ja.gif" alt="Alluvial Holobiont Swarm (AHS) — 古いルールやノイズを自動で書庫へ片付け、別テーマの重要情報は保護し、レアな質問が来たら自動で復活させる20秒デモ" width="840">
@@ -77,7 +77,7 @@ uv run python examples/agent_memory_openai.py
 
 オプション extras: `pip install -e ".[dev]"`（テスト・ビルド）、`".[rerank]"`（Cross-Encoder リランカー）、`".[bench]"`（オープンウェイト GPU ベンチマーク）。
 
-### CLI（`ahs` コマンド）
+### CLI（`ahs`）＆ AI コーディングツール向けゼロ依存 MCP サーバー（`ahs-mcp`）
 
 ```bash
 uv run ahs --store .ahs_store ingest docs/
@@ -85,6 +85,15 @@ uv run ahs --store .ahs_store ask "古い文書はどうやって自動で掃除
 uv run ahs --store .ahs_store sleep
 uv run ahs --store .ahs_store status
 ```
+
+**Claude Code / Cursor / Codex / VS Code / Antigravity から MCP 経由でそのまま接続**できます（追加依存ゼロ・Python 標準ライブラリのみで動作）：
+
+```bash
+# Claude Code 登録例（API キー不要のローカル構成・20 フィードバック毎に自動 sleep）
+claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":"/path/to/.ahs_store","AHS_MODE":"wiki","AHS_AUTO_SLEEP_EVERY":"20"}}' -s user
+```
+
+Cursor / Codex / Antigravity 向けの `mcpServers` JSON、OpenAI Embedding 連携、`AHS_INGEST_ROOT` サンドボックス設定、`CLAUDE.md` / `AGENTS.md` 用ルール例は **[docs/mcp.md](docs/mcp.md)** を参照してください。
 
 ---
 

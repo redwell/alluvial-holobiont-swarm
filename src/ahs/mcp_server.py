@@ -1,0 +1,986 @@
+"""Zero-dependency Model Context Protocol (MCP) stdio server for AHS (`ahs-mcp` / `ahs mcp`).
+
+Implements JSON-RPC 2.0 over newline-delimited stdio using only the Python standard
+library so AI coding tools (Claude Code, Cursor, Codex, VS Code, Antigravity) can
+attach AHS as a self-cleaning long-term memory server with zero extra dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import OrderedDict
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import stat
+import sys
+import traceback
+from typing import Any, Dict, List, Mapping, Sequence, Set, TextIO
+
+from .chunker import MarkdownChunker
+from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .env import load_dotenv
+from .memory import LivingMemory, RecallResult
+from .presets import VALID_MODES, resolve_mode_profile
+from .storage import SwarmSnapshotStore
+
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-06-18", "2025-03-26", "2024-11-05")
+SERVER_NAME = "alluvial-holobiont-swarm"
+
+SERVER_INSTRUCTIONS = (
+    "Alluvial Holobiont Swarm (AHS) is a self-cleaning long-term memory engine with zero write-time LLM cost. "
+    "Workflow: (1) Call `recall` before answering project or preference questions. "
+    "(2) After answering, call `feedback` with the returned `recall_id` and the exact `memory_id`s you cited "
+    "so helpful memories strengthen while outdated/noisy rules automatically retire to the cold archive. "
+    "(3) Call `remember` to record new decisions or updated rules (always use a new `memory_id` for revisions)."
+)
+
+# Standard JSON-RPC 2.0 error codes
+ERR_PARSE = -32700
+ERR_INVALID_REQUEST = -32600
+ERR_METHOD_NOT_FOUND = -32601
+ERR_INVALID_PARAMS = -32602
+ERR_INTERNAL = -32603
+
+# Security & resource limits
+DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB per file
+DEFAULT_MAX_TOTAL_BYTES = 5_242_880  # 5 MiB per ingest_file call
+DEFAULT_MAX_FILES = 200
+DEFAULT_MAX_CHUNKS = 1_000
+DEFAULT_MAX_LINE_BYTES = 10_485_760  # 10 MiB max JSON-RPC line
+MAX_DT = 1_000_000.0
+MIN_INITIAL_ENERGY = 1e-5
+SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+    {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".ahs_store"}
+)
+
+TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "name": "remember",
+        "description": (
+            "Store a new atomic memory (fact, architecture decision, preference, or revised rule) "
+            "with zero write-time LLM calls. Origins are immutable: pass a new `memory_id` (or omit it) "
+            "when storing an updated revision so AHS can automatically supersede the old version."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "Atomic text content to remember.",
+                },
+                "memory_id": {
+                    "type": "string",
+                    "description": "Optional unique ID (auto-generated if omitted).",
+                },
+                "initial_energy": {
+                    "type": "number",
+                    "description": "Optional initial vitality in [1e-5, max_energy], default 0.85.",
+                    "exclusiveMinimum": 0.0,
+                },
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "recall",
+        "description": (
+            "Retrieve complementary memories for a natural-language query via AHS multi-hop routing. "
+            "Returns `recall_id` (when read_only=false and hits are non-empty) so you can call `feedback` "
+            "after answering to keep the memory index self-cleaning."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural-language search query.",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Maximum number of complementary memories to retrieve (default 3).",
+                    "minimum": 1,
+                    "maximum": 20,
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "description": "If true, inspect memories without mutating swarm state (no feedback token).",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "feedback",
+        "description": (
+            "Settle post-answer credit assignment for a prior `recall` call. Strengthens `adopted_ids` "
+            "and adapts their receptors to user phrasing while striking unchosen stale/noisy candidates "
+            "toward the cold archive (unrelated specialists stay protected)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recall_id": {
+                    "type": "string",
+                    "description": "The `recall_id` token returned by `recall`.",
+                },
+                "adopted_ids": {
+                    "description": (
+                        "List of helpful `memory_id`s (or `origin_id`s) actually used in the answer, "
+                        "or an object mapping `{memory_id: weight}` in [0.0, 2.0]. Pass `[]` if none helped."
+                    ),
+                    "anyOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 2.0,
+                            },
+                        },
+                    ],
+                },
+                "rejection_penalty": {
+                    "type": "number",
+                    "description": "Optional override for unchosen-candidate energy penalty (>= 0.0).",
+                    "minimum": 0.0,
+                },
+            },
+            "required": ["recall_id", "adopted_ids"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sleep",
+        "description": (
+            "Run metabolic maintenance: crowding rent, sporulation of unused clutter, "
+            "time-decayed immune amnesty (in wiki/strict modes), and multi-hop shortcut consolidation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dt": {
+                    "type": "number",
+                    "description": "Metabolic time delta in [0.0, 1e6] (default 1.0).",
+                    "minimum": 0.0,
+                    "maximum": MAX_DT,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "status",
+        "description": (
+            "Return current AHS memory health: active preset mode, active cells, dormant archive spores, "
+            "compression percentage, specialized clones, mycelial shortcuts, and pending feedback traces."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ingest_file",
+        "description": (
+            "Chunk and ingest a local Markdown/text file or directory within the configured `ingest_root` "
+            "sandbox with zero write-LLM calls. Pass a distinct `id_prefix` (e.g. 'v2/') when ingesting a "
+            "revised version of an already-stored file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Local path to a Markdown/text file or directory inside `ingest_root`.",
+                },
+                "id_prefix": {
+                    "type": "string",
+                    "description": "Optional prefix prepended to generated chunk memory_ids (useful for revisions).",
+                },
+                "extensions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowed file extensions (default ['.md', '.txt']).",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters per chunk (default 500).",
+                    "minimum": 64,
+                    "maximum": 8000,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _jsonrpc_result(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+def _tool_error(message: str) -> Dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": message}],
+        "isError": True,
+    }
+
+
+def _is_real_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_number(val: Any) -> bool:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _check_allowed_keys(args: Mapping[str, Any], allowed: Set[str]) -> str | None:
+    extra = sorted(str(k) for k in args.keys() if k not in allowed)
+    if extra:
+        return f"Unexpected argument(s): {', '.join(extra)}"
+    return None
+
+
+def _get_env_str(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped if stripped else None
+
+
+def _parse_int_env(name: str, default: int | None) -> int | None:
+    raw = _get_env_str(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+
+
+def _resolve_server_embedder(provider: str, dim: int | None, store_dir: Path) -> Embedder:
+    if dim is not None and (not _is_real_int(dim) or dim < 1):
+        raise ValueError(f"dim must be an integer >= 1, got {dim!r}")
+    resolved_dim = dim
+    if resolved_dim is None:
+        store = SwarmSnapshotStore(store_dir)
+        if store.vault_meta_path.exists():
+            try:
+                meta = json.loads(store.vault_meta_path.read_text(encoding="utf-8"))
+                raw_dim = int(meta.get("dim") or 0)
+                resolved_dim = raw_dim if raw_dim > 0 else None
+            except (OSError, ValueError, TypeError) as exc:
+                raise ValueError(f"Failed to read store metadata at {store.vault_meta_path}: {exc}") from exc
+
+    key = provider.strip().lower()
+    if key == "local":
+        return LocalHashingEmbedder(dim=resolved_dim or 256)
+    if key == "openai":
+        return OpenAIEmbedder(dim=resolved_dim or 1536)
+    if key == "gemini":
+        return GeminiEmbedder(dim=resolved_dim or 768)
+    raise ValueError(f"Unknown provider: {provider!r}. Expected 'local', 'openai', or 'gemini'.")
+
+
+def _has_hidden_segment(rel_path: Path) -> bool:
+    return any(part.startswith(".") or part in SKIPPED_DIR_NAMES for part in rel_path.parts)
+
+
+def _read_regular_utf8_file(path: Path, max_bytes: int) -> str:
+    """Open a resolved regular file without following symlinks and read bounded UTF-8 text."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Cannot open file safely: {exc.strerror or exc}") from exc
+    owns_fd = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Target is not a regular file.")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds max_file_bytes limit ({st.st_size} > {max_bytes} bytes).")
+        fh = os.fdopen(fd, "rb")
+        owns_fd = False
+        with fh:
+            data = fh.read(max_bytes + 1)
+    finally:
+        if owns_fd:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"File exceeds max_file_bytes limit (> {max_bytes} bytes).")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("File is not valid UTF-8 text.") from exc
+
+
+class AHSMCPServer:
+    """Stateful JSON-RPC 2.0 MCP handler over a persistent `LivingMemory` instance."""
+
+    def __init__(
+        self,
+        memory: LivingMemory,
+        *,
+        auto_sleep_every: int = 0,
+        max_pending_traces: int = 64,
+        ingest_root: Path | str | None = None,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+        max_files: int = DEFAULT_MAX_FILES,
+        max_chunks: int = DEFAULT_MAX_CHUNKS,
+        max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+        server_version: str | None = None,
+    ) -> None:
+        if not _is_real_int(auto_sleep_every) or auto_sleep_every < 0:
+            raise ValueError(f"auto_sleep_every must be an int >= 0, got {auto_sleep_every!r}")
+        if not _is_real_int(max_pending_traces) or max_pending_traces < 1:
+            raise ValueError(f"max_pending_traces must be an int >= 1, got {max_pending_traces!r}")
+        if not _is_real_int(max_file_bytes) or max_file_bytes < 1:
+            raise ValueError(f"max_file_bytes must be an int >= 1, got {max_file_bytes!r}")
+        if not _is_real_int(max_total_bytes) or max_total_bytes < max_file_bytes:
+            raise ValueError(f"max_total_bytes must be >= max_file_bytes, got {max_total_bytes!r}")
+        if not _is_real_int(max_files) or max_files < 1:
+            raise ValueError(f"max_files must be an int >= 1, got {max_files!r}")
+        if not _is_real_int(max_chunks) or max_chunks < 1:
+            raise ValueError(f"max_chunks must be an int >= 1, got {max_chunks!r}")
+        if not _is_real_int(max_line_bytes) or max_line_bytes < 1024:
+            raise ValueError(f"max_line_bytes must be an int >= 1024, got {max_line_bytes!r}")
+
+        resolved_root: Path | None = None
+        if ingest_root is not None:
+            raw_root = str(ingest_root).strip()
+            if not raw_root:
+                raise ValueError("ingest_root must be a non-empty existing directory path")
+            cand = Path(raw_root).expanduser().resolve()
+            if not cand.is_dir():
+                raise ValueError(f"ingest_root must be an existing directory, got {cand}")
+            resolved_root = cand
+
+        self.memory = memory
+        self.auto_sleep_every = auto_sleep_every
+        self.max_pending_traces = max_pending_traces
+        self.ingest_root = resolved_root
+        self.max_file_bytes = max_file_bytes
+        self.max_total_bytes = max_total_bytes
+        self.max_files = max_files
+        self.max_chunks = max_chunks
+        self.max_line_bytes = max_line_bytes
+
+        if server_version is None:
+            from . import __version__
+
+            self.server_version = __version__
+        else:
+            self.server_version = server_version
+
+        self._negotiated_protocol: str = SUPPORTED_PROTOCOL_VERSIONS[0]
+        self._session_nonce: str = secrets.token_hex(3)
+        self._trace_seq: int = 0
+        self._feedback_count: int = 0
+        self._pending_traces: "OrderedDict[str, RecallResult]" = OrderedDict()
+
+    def _tool_ok(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        res: Dict[str, Any] = {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)}],
+            "isError": False,
+        }
+        # `structuredContent` was introduced in MCP 2025-06-18
+        if self._negotiated_protocol >= "2025-06-18":
+            res["structuredContent"] = payload
+        return res
+
+    def _register_trace(self, result: RecallResult) -> str:
+        self._trace_seq += 1
+        rid = f"rc_{self._session_nonce}_{self._trace_seq:04d}"
+        self._pending_traces[rid] = result
+        while len(self._pending_traces) > self.max_pending_traces:
+            self._pending_traces.popitem(last=False)
+        return rid
+
+    def _tool_remember(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"content", "memory_id", "initial_energy"})
+        if extra_err:
+            return _tool_error(extra_err)
+        content = args.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return _tool_error("`content` must be a non-empty string.")
+        memory_id = args.get("memory_id")
+        if memory_id is not None:
+            if not isinstance(memory_id, str) or not memory_id.strip():
+                return _tool_error("`memory_id` must be a non-empty string when provided.")
+            if "#clone" in memory_id:
+                return _tool_error("`memory_id` must not contain reserved delimiter '#clone'.")
+        initial_energy = args.get("initial_energy", 0.85)
+        max_e = self.memory.swarm.max_energy
+        if not _is_finite_number(initial_energy) or not (MIN_INITIAL_ENERGY <= float(initial_energy) <= max_e):
+            return _tool_error(
+                f"`initial_energy` must be a finite number in [{MIN_INITIAL_ENERGY}, {max_e}]."
+            )
+
+        mid = self.memory.remember(
+            content,
+            memory_id=memory_id,
+            initial_energy=float(initial_energy),
+        )
+        return self._tool_ok(
+            {
+                "memory_id": mid,
+                "mode": self.memory.mode,
+                "status": self.memory.status(),
+            }
+        )
+
+    def _tool_recall(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only"})
+        if extra_err:
+            return _tool_error(extra_err)
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return _tool_error("`query` must be a non-empty string.")
+        top_k = args.get("top_k", 3)
+        if not _is_real_int(top_k) or top_k < 1 or top_k > 20:
+            return _tool_error("`top_k` must be an integer between 1 and 20.")
+        read_only = args.get("read_only", False)
+        if not isinstance(read_only, bool):
+            return _tool_error("`read_only` must be a boolean.")
+
+        result = self.memory.recall(query, top_k=top_k, read_only=read_only)
+        recall_id: str | None = None
+        if not read_only and len(result) > 0:
+            recall_id = self._register_trace(result)
+
+        memories = [
+            {
+                "memory_id": hit.memory_id,
+                "origin_id": hit.origin_id,
+                "content": hit.content,
+                "score": round(float(hit.score), 6),
+                "energy": round(float(hit.energy), 6),
+                "hop": hit.hop,
+                "germinated_from_spore": hit.germinated_from_spore,
+            }
+            for hit in result
+        ]
+        return self._tool_ok(
+            {
+                "recall_id": recall_id,
+                "query": query,
+                "read_only": read_only,
+                "count": len(memories),
+                "memories": memories,
+                "formatted_context": result.format_context(),
+            }
+        )
+
+    def _tool_feedback(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"recall_id", "adopted_ids", "rejection_penalty"})
+        if extra_err:
+            return _tool_error(extra_err)
+        recall_id = args.get("recall_id")
+        if not isinstance(recall_id, str) or not recall_id.strip():
+            return _tool_error("`recall_id` must be a non-empty string.")
+        result = self._pending_traces.get(recall_id)
+        if result is None:
+            return _tool_error(
+                f"Unknown or already-settled recall_id {recall_id!r}. "
+                "Call `recall` first (with read_only=false) to obtain a fresh `recall_id`."
+            )
+
+        valid_trace_ids: Set[str] = set()
+        for hit in result.memories:
+            valid_trace_ids.add(hit.memory_id)
+            valid_trace_ids.add(hit.origin_id)
+
+        raw_adopted = args.get("adopted_ids")
+        adopted: List[str] | Dict[str, float]
+        if isinstance(raw_adopted, list):
+            if not all(isinstance(item, str) and item.strip() for item in raw_adopted):
+                return _tool_error("`adopted_ids` array elements must all be non-empty strings.")
+            unknown = [item for item in raw_adopted if item not in valid_trace_ids]
+            if unknown:
+                return _tool_error(
+                    f"`adopted_ids` contains ID(s) not present in recall {recall_id!r}: {unknown}. "
+                    f"Valid IDs for this trace: {sorted(valid_trace_ids)}."
+                )
+            adopted = list(raw_adopted)
+        elif isinstance(raw_adopted, Mapping):
+            parsed: Dict[str, float] = {}
+            unknown_keys: List[str] = []
+            for k, v in raw_adopted.items():
+                if not isinstance(k, str) or not k.strip():
+                    return _tool_error("`adopted_ids` mapping keys must be non-empty strings.")
+                if not _is_finite_number(v) or not (0.0 <= float(v) <= 2.0):
+                    return _tool_error("`adopted_ids` mapping values must be finite numbers in [0.0, 2.0].")
+                if k not in valid_trace_ids:
+                    unknown_keys.append(k)
+                parsed[k] = float(v)
+            if unknown_keys:
+                return _tool_error(
+                    f"`adopted_ids` contains ID(s) not present in recall {recall_id!r}: {unknown_keys}. "
+                    f"Valid IDs for this trace: {sorted(valid_trace_ids)}."
+                )
+            adopted = parsed
+        else:
+            return _tool_error("`adopted_ids` must be a list of memory_id strings or a {memory_id: weight} map.")
+
+        penalty = args.get("rejection_penalty")
+        if penalty is not None and (not _is_finite_number(penalty) or float(penalty) < 0.0):
+            return _tool_error("`rejection_penalty` must be a finite number >= 0.0.")
+
+        try:
+            payouts = self.memory.feedback(
+                result,
+                adopted=adopted,
+                rejection_penalty=None if penalty is None else float(penalty),
+            )
+        finally:
+            if result.trace.settled:
+                self._pending_traces.pop(recall_id, None)
+
+        self._feedback_count += 1
+        payload: Dict[str, Any] = {
+            "recall_id": recall_id,
+            "settled_payouts": {k: round(float(v), 6) for k, v in payouts.items()},
+            "status": self.memory.status(),
+        }
+        if self.auto_sleep_every > 0 and (self._feedback_count % self.auto_sleep_every == 0):
+            try:
+                payload["auto_sleep"] = self.memory.sleep()
+            except Exception as exc:
+                payload["auto_sleep_error"] = str(exc)
+        return self._tool_ok(payload)
+
+    def _tool_sleep(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"dt"})
+        if extra_err:
+            return _tool_error(extra_err)
+        dt = args.get("dt", 1.0)
+        if not _is_finite_number(dt) or not (0.0 <= float(dt) <= MAX_DT):
+            return _tool_error(f"`dt` must be a finite number in [0.0, {MAX_DT}].")
+        stats = self.memory.sleep(dt=float(dt))
+        return self._tool_ok({"dt": float(dt), "mode": self.memory.mode, "stats": stats})
+
+    def _tool_status(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, set())
+        if extra_err:
+            return _tool_error(extra_err)
+        st = self.memory.status()
+        total = st["total_cells"]
+        compression_pct = round(100.0 * st["dormant_spores"] / total, 2) if total > 0 else 0.0
+        return self._tool_ok(
+            {
+                "mode": self.memory.mode,
+                "embedder": type(self.memory.embedder).__name__,
+                "dim": self.memory.embedder.dim,
+                "store_path": str(self.memory.store.root_dir) if self.memory.store is not None else None,
+                "ingest_root": str(self.ingest_root) if self.ingest_root is not None else None,
+                "auto_save": self.memory.auto_save,
+                "auto_sleep_every": self.auto_sleep_every,
+                "pending_recall_traces": len(self._pending_traces),
+                "compression_pct": compression_pct,
+                **st,
+            }
+        )
+
+    def _tool_ingest_file(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"path", "id_prefix", "extensions", "max_chars"})
+        if extra_err:
+            return _tool_error(extra_err)
+        if self.ingest_root is None:
+            return _tool_error(
+                "`ingest_file` is disabled until `--ingest-root` (or `AHS_INGEST_ROOT`) is configured "
+                "to sandbox local file access."
+            )
+
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return _tool_error("`path` must be a non-empty string.")
+        id_prefix = args.get("id_prefix", "")
+        if not isinstance(id_prefix, str):
+            return _tool_error("`id_prefix` must be a string.")
+        if "#clone" in id_prefix:
+            return _tool_error("`id_prefix` must not contain reserved delimiter '#clone'.")
+
+        raw_exts = args.get("extensions", [".md", ".txt"])
+        if (
+            not isinstance(raw_exts, list)
+            or not raw_exts
+            or not all(isinstance(e, str) and len(e) >= 2 and e.startswith(".") for e in raw_exts)
+        ):
+            return _tool_error("`extensions` must be a non-empty list of strings starting with '.' (e.g. ['.md', '.txt']).")
+        exts = tuple(e.lower() for e in raw_exts)
+        max_chars = args.get("max_chars", 500)
+        if not _is_real_int(max_chars) or max_chars < 64 or max_chars > 8000:
+            return _tool_error("`max_chars` must be an integer between 64 and 8000.")
+
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.ingest_root / candidate
+        # Pre-check lexical/non-strict resolution before strict stat to avoid an outside-root existence oracle
+        try:
+            candidate.resolve(strict=False).relative_to(self.ingest_root)
+        except (OSError, ValueError):
+            return _tool_error(f"Path {raw_path!r} is outside allowed ingest_root.")
+        try:
+            resolved_target = candidate.resolve(strict=True)
+        except OSError:
+            return _tool_error(f"Path does not exist or cannot be accessed: {raw_path!r}")
+
+        try:
+            rel_target = resolved_target.relative_to(self.ingest_root)
+        except ValueError:
+            # Never disclose the resolved target path outside ingest_root
+            return _tool_error(f"Path {raw_path!r} is outside allowed ingest_root.")
+
+        if rel_target.parts and _has_hidden_segment(rel_target):
+            return _tool_error(f"Refusing to ingest hidden or protected path: {raw_path!r}")
+
+        resolved_files: List[tuple[Path, str]] = []
+        if resolved_target.is_file():
+            if resolved_target.suffix.lower() not in exts:
+                return _tool_error(
+                    f"File extension {resolved_target.suffix!r} is not in allowed extensions {list(exts)}."
+                )
+            resolved_files.append((resolved_target, resolved_target.name))
+        elif resolved_target.is_dir():
+            for root_str, dirs, filenames in os.walk(resolved_target, followlinks=False):
+                dirs[:] = sorted(
+                    d for d in dirs if not d.startswith(".") and d not in SKIPPED_DIR_NAMES
+                )
+                root_path = Path(root_str)
+                for fname in sorted(filenames):
+                    if fname.startswith("."):
+                        continue
+                    fpath = root_path / fname
+                    if fpath.is_symlink():
+                        # Resolve symlink and enforce both ingest_root and real extension
+                        try:
+                            rf = fpath.resolve(strict=True)
+                            rrel = rf.relative_to(self.ingest_root)
+                        except (OSError, ValueError):
+                            continue
+                        if _has_hidden_segment(rrel):
+                            continue
+                    else:
+                        rf = fpath
+                    if rf.suffix.lower() not in exts:
+                        continue
+                    if len(resolved_files) >= self.max_files:
+                        return _tool_error(
+                            f"Directory exceeds max_files limit ({self.max_files}). Narrow the target path."
+                        )
+                    rel_id = str(fpath.relative_to(resolved_target))
+                    resolved_files.append((rf, rel_id))
+        else:
+            return _tool_error(f"Path is neither a regular file nor directory: {raw_path!r}")
+
+        chunker = MarkdownChunker(max_chars=max_chars, overlap_chars=min(60, max_chars // 4))
+        items: List[tuple[str, str]] = []
+        total_bytes = 0
+        for rf, rel_id in resolved_files:
+            text = _read_regular_utf8_file(rf, self.max_file_bytes)
+            total_bytes += len(text.encode("utf-8"))
+            if total_bytes > self.max_total_bytes:
+                return _tool_error(
+                    f"Total ingested bytes exceed max_total_bytes limit ({self.max_total_bytes} bytes)."
+                )
+            for chunk in chunker.chunk_document(f"{id_prefix}{rel_id}", text):
+                if len(items) >= self.max_chunks:
+                    return _tool_error(
+                        f"Ingest exceeds max_chunks limit ({self.max_chunks}). Increase `max_chars` or narrow target."
+                    )
+                items.append((chunk.chunk_id, chunk.content))
+
+        if not items:
+            return self._tool_ok({"ingested_chunks": 0, "files_scanned": len(resolved_files), "memory_ids": []})
+
+        ids = self.memory.remember_many(items)
+        return self._tool_ok(
+            {
+                "ingested_chunks": len(ids),
+                "files_scanned": len(resolved_files),
+                "memory_ids": ids,
+                "status": self.memory.status(),
+            }
+        )
+
+    def _handle_single_message(self, message: Any) -> Dict[str, Any] | None:
+        if not isinstance(message, Mapping):
+            return _jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC message must be an object")
+
+        if message.get("jsonrpc") != "2.0":
+            return _jsonrpc_error(None, ERR_INVALID_REQUEST, "Missing or unsupported 'jsonrpc' version (expected '2.0')")
+
+        has_id = "id" in message
+        req_id = message.get("id")
+        if has_id and not (isinstance(req_id, str) or _is_real_int(req_id)):
+            return _jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC 'id' must be a string or integer")
+
+        method = message.get("method")
+        if not isinstance(method, str) or not method:
+            return _jsonrpc_error(req_id if has_id else None, ERR_INVALID_REQUEST, "Missing or invalid 'method'")
+
+        # JSON-RPC 2.0 notifications carry no `id` and MUST NOT receive a response
+        if not has_id:
+            return None
+
+        params = message.get("params", {})
+        if params is None:
+            params = {}
+        if not isinstance(params, Mapping):
+            return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "'params' must be an object")
+
+        if method == "initialize":
+            client_proto = params.get("protocolVersion")
+            negotiated = (
+                client_proto
+                if isinstance(client_proto, str) and client_proto in SUPPORTED_PROTOCOL_VERSIONS
+                else SUPPORTED_PROTOCOL_VERSIONS[0]
+            )
+            self._negotiated_protocol = negotiated
+            return _jsonrpc_result(
+                req_id,
+                {
+                    "protocolVersion": negotiated,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": SERVER_NAME, "version": self.server_version},
+                    "instructions": SERVER_INSTRUCTIONS,
+                },
+            )
+
+        if method == "ping":
+            return _jsonrpc_result(req_id, {})
+
+        if method == "tools/list":
+            return _jsonrpc_result(req_id, {"tools": TOOL_DEFINITIONS})
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "Missing or invalid tool 'name'")
+            tool_args = params.get("arguments", {})
+            if tool_args is None:
+                tool_args = {}
+            if not isinstance(tool_args, Mapping):
+                return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "Tool 'arguments' must be an object")
+
+            handlers = {
+                "remember": self._tool_remember,
+                "recall": self._tool_recall,
+                "feedback": self._tool_feedback,
+                "sleep": self._tool_sleep,
+                "status": self._tool_status,
+                "ingest_file": self._tool_ingest_file,
+            }
+            handler = handlers.get(tool_name)
+            if handler is None:
+                return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, f"Unknown tool: {tool_name!r}")
+
+            try:
+                tool_res = handler(tool_args)
+            except (ValueError, TypeError, OverflowError, FileNotFoundError, OSError) as exc:
+                tool_res = _tool_error(str(exc))
+            except Exception:  # pragma: no cover - defensive server boundary
+                traceback.print_exc(file=sys.stderr)
+                return _jsonrpc_error(req_id, ERR_INTERNAL, "Internal server error")
+            return _jsonrpc_result(req_id, tool_res)
+
+        if method == "resources/list":
+            return _jsonrpc_result(req_id, {"resources": []})
+
+        if method == "prompts/list":
+            return _jsonrpc_result(req_id, {"prompts": []})
+
+        return _jsonrpc_error(req_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method!r}")
+
+    def handle_message(self, message: Any) -> Dict[str, Any] | List[Dict[str, Any]] | None:
+        """Process a single decoded JSON-RPC 2.0 message or batch array."""
+        if isinstance(message, list):
+            if not message:
+                return _jsonrpc_error(None, ERR_INVALID_REQUEST, "Empty JSON-RPC batch is invalid")
+            responses: List[Dict[str, Any]] = []
+            for item in message:
+                res = self._handle_single_message(item)
+                if res is not None:
+                    responses.append(res)
+            return responses if responses else None
+        return self._handle_single_message(message)
+
+    def serve_stdio(
+        self,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+    ) -> int:
+        """Run the newline-delimited JSON-RPC 2.0 loop over stdio until EOF."""
+        in_stream = sys.stdin if stdin is None else stdin
+        out_stream = sys.stdout if stdout is None else stdout
+
+        try:
+            while True:
+                try:
+                    raw_line = in_stream.readline(self.max_line_bytes + 1)
+                except UnicodeDecodeError as exc:
+                    err_resp = _jsonrpc_error(None, ERR_PARSE, f"Invalid UTF-8 on stdin: {exc}")
+                    out_stream.write(
+                        json.dumps(err_resp, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
+                    )
+                    out_stream.flush()
+                    continue
+                if not raw_line:
+                    break
+                if len(raw_line) > self.max_line_bytes and not raw_line.endswith("\n"):
+                    # Drain remainder of oversized line
+                    while True:
+                        chunk = in_stream.readline(self.max_line_bytes)
+                        if not chunk or chunk.endswith("\n"):
+                            break
+                    resp: Any = _jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC line exceeds maximum size")
+                else:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        decoded = json.loads(line, parse_constant=_reject_json_constant)
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        resp = _jsonrpc_error(None, ERR_PARSE, f"Parse error: {exc}")
+                    else:
+                        resp = self.handle_message(decoded)
+
+                if resp is not None:
+                    # `ensure_ascii=True` prevents ASCII-locale encoding crashes AND escapes U+2028/U+2029
+                    out_stream.write(
+                        json.dumps(resp, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
+                    )
+                    out_stream.flush()
+        except (BrokenPipeError, KeyboardInterrupt):
+            return 0
+        return 0
+
+
+def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Alluvial Holobiont Swarm (AHS) — Zero-dependency MCP stdio server",
+    )
+    parser.add_argument(
+        "--store",
+        type=Path,
+        default=None,
+        help="Snapshot store directory (env: AHS_STORE, default: .ahs_store)",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("local", "openai", "gemini"),
+        default=None,
+        help="Embedding provider (env: AHS_PROVIDER, default: local)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=VALID_MODES,
+        default=None,
+        help="Workload preset mode for new stores: agent, wiki, or strict (env: AHS_MODE)",
+    )
+    parser.add_argument(
+        "--dim",
+        type=int,
+        default=None,
+        help="Embedding dimension (env: AHS_DIM; defaults to existing store dim or provider default)",
+    )
+    parser.add_argument(
+        "--auto-sleep-every",
+        type=int,
+        default=None,
+        help="Automatically run sleep() every N feedback settlements; 0 disables (env: AHS_AUTO_SLEEP_EVERY)",
+    )
+    parser.add_argument(
+        "--ingest-root",
+        type=Path,
+        default=None,
+        help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional explicit .env file to load provider API keys from (no unscoped ancestor .env walk)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    # Only load .env when explicitly requested via --env-file so untrusted repo/ancestor .env files
+    # cannot hijack AHS_INGEST_ROOT, AHS_STORE, or provider settings.
+    if args.env_file is not None:
+        if not args.env_file.is_file():
+            parser.error(f"--env-file does not exist: {args.env_file}")
+        load_dotenv(args.env_file)
+
+    try:
+        store_str = str(args.store).strip() if args.store is not None else (_get_env_str("AHS_STORE") or ".ahs_store")
+        if not store_str:
+            raise ValueError("Store path must not be empty")
+        store_dir = Path(store_str)
+
+        provider = args.provider if args.provider is not None else (_get_env_str("AHS_PROVIDER") or "local")
+        mode = args.mode if args.mode is not None else _get_env_str("AHS_MODE")
+        if mode is not None:
+            mode = resolve_mode_profile(mode).name
+
+        dim = args.dim if args.dim is not None else _parse_int_env("AHS_DIM", None)
+        auto_sleep_every = (
+            args.auto_sleep_every
+            if args.auto_sleep_every is not None
+            else (_parse_int_env("AHS_AUTO_SLEEP_EVERY", 0) or 0)
+        )
+        ingest_root_raw = args.ingest_root if args.ingest_root is not None else _get_env_str("AHS_INGEST_ROOT")
+        ingest_root = Path(ingest_root_raw) if ingest_root_raw is not None else None
+
+        embedder = _resolve_server_embedder(provider, dim, store_dir)
+        memory = LivingMemory.open(
+            store_dir,
+            embedder=embedder,
+            mode=mode,
+            auto_save=True,
+        )
+        server = AHSMCPServer(
+            memory,
+            auto_sleep_every=auto_sleep_every,
+            ingest_root=ingest_root,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    return server.serve_stdio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

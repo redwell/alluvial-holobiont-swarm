@@ -8,7 +8,7 @@
 
 **A self-cleaning, zero-write-LLM long-term memory engine for AI agents — pure `NumPy`, ~1 ms CPU search, no vector DB bloat.**
 
-[日本語版 README (README.ja.md)](README.ja.md) · [Technical Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Browser Simulator](demo/simulator.html)
+[日本語版 README (README.ja.md)](README.ja.md) · [MCP Server Guide (`ahs-mcp`)](docs/mcp.md) · [Technical Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Browser Simulator](demo/simulator.html)
 
 <p align="center">
   <img src="docs/assets/ahs_demo_en.gif" alt="Alluvial Holobiont Swarm (AHS) — 20-second visual overview showing automatic archiving of stale rules, protection of unrelated topics, and automatic restore on rare queries" width="840">
@@ -74,7 +74,7 @@ uv run python examples/agent_memory_openai.py
 
 Optional extras: `pip install -e ".[dev]"` (tests & wheel build), `".[rerank]"` (cross-encoder rerankers), `".[bench]"` (open-weight GPU benchmarks).
 
-### CLI (`ahs`)
+### CLI (`ahs`) & Zero-Dependency MCP Server (`ahs-mcp`)
 
 ```bash
 uv run ahs --store .ahs_store ingest docs/
@@ -82,6 +82,15 @@ uv run ahs --store .ahs_store ask "How does AHS clean up outdated documents?"
 uv run ahs --store .ahs_store sleep
 uv run ahs --store .ahs_store status
 ```
+
+**Connect directly to Claude Code, Cursor, Codex, VS Code, or Antigravity via MCP** (zero extra dependencies — stdlib JSON-RPC 2.0 over stdio):
+
+```bash
+# Claude Code example (zero-API-key local mode, auto-sleep every 20 settlements)
+claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":"/path/to/.ahs_store","AHS_MODE":"wiki","AHS_AUTO_SLEEP_EVERY":"20"}}' -s user
+```
+
+Full setup snippets (Cursor, Codex, Antigravity, OpenAI embeddings, `AHS_INGEST_ROOT` sandboxing, and recommended `CLAUDE.md` / `AGENTS.md` rules) live in **[docs/mcp.md](docs/mcp.md)**.
 
 ---
 

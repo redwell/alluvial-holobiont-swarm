@@ -268,6 +268,7 @@ class LivingMemory:
         top_k: int = 3,
         budget: float = 1.15,
         read_only: bool = False,
+        auto_save: bool | None = None,
     ) -> RecallResult:
         """Retrieve a complementary set of memories via residual multi-hop routing."""
         if top_k < 1:
@@ -278,6 +279,8 @@ class LivingMemory:
             max_hops=top_k,
             read_only=read_only,
         )
+        if not read_only and any(p.germinated_from_spore for p in trace.proposals):
+            self._maybe_persist(full=False, auto_save=auto_save)
         hits = [
             MemoryHit(
                 memory_id=p.cell.cell_id,
