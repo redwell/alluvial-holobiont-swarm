@@ -177,3 +177,32 @@ CLI flags take precedence over environment variables (both `ahs-mcp` and `ahs mc
 | `--auto-sleep-every` | `AHS_AUTO_SLEEP_EVERY` | `0` *(off)* | Auto-run `sleep()` every `N` feedback settlements |
 | `--ingest-root` | `AHS_INGEST_ROOT` | *(disabled)* | Existing directory enabling and sandboxing `ingest_file` |
 | `--env-file` | *(none)* | *(none)* | Explicit `.env` file for API keys (never walks untrusted ancestor dirs) |
+
+---
+
+## 6. Cross-Process & Restart-Resilient `recall_id` (One-Shot CLI Mode)
+
+Pending recall traces are persisted atomically in `<store>/state/pending_traces.npz` (FIFO-capped at 64 entries, guarded by `fcntl.flock`). This enables two workflows out of the box:
+
+1. **MCP server restarts mid-turn**: If your MCP client restarts `ahs-mcp` between `recall` and `feedback`, the next `feedback(recall_id=...)` still settles cleanly against the persisted trace.
+2. **One-shot CLI / custom agents / cron jobs**: Use the native `ahs remember`, `ahs recall`, and `ahs feedback` commands across separate processes:
+
+```bash
+export AHS_STORE=/path/to/.ahs_store
+export AHS_PROVIDER=fastembed
+
+# 1. Store atomic facts (or pipe multiline text via stdin with '-')
+ahs remember "API v2 rate limit is 300 req/min." --id rate_v2 --json
+
+# 2. Retrieve complementary memories and receive a persisted recall_id
+ahs recall "What is the API rate limit?" --top-k 3 --json
+
+# 3. Settle feedback in a separate process (skips loading heavy embedding models!)
+ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2 --json
+# Or continuous weights / zero adoption:
+ahs feedback rc_a1b2c3d4e5f6 --weight rate_v2=0.9 --json
+ahs feedback rc_a1b2c3d4e5f6 --none --json
+
+# 4. Periodic maintenance & health inspection (also skips model load)
+ahs sleep && ahs status
+```

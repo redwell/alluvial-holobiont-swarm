@@ -1,11 +1,16 @@
-"""Command-line interface (`ahs`) for ingesting documents, querying, and running sleep cycles."""
+"""Command-line interface (`ahs`) for agent memory loops, ingestion, querying, and sleep cycles."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 from pathlib import Path
-from typing import Sequence
+import shlex
+import sys
+from typing import Dict, List, Sequence, Set
+import warnings
 
 from .embeddings import Embedder, canonicalize_provider, resolve_embedder
 from .env import load_dotenv
@@ -15,43 +20,265 @@ from .llm import (
     LLMGenerator,
     OpenAIChatGenerator,
 )
+from .memory import LivingMemory, _validate_memory_id
+from .models import Vector
 from .pipeline import AHSRAGPipeline
-from .presets import VALID_MODES
+from .presets import VALID_MODES, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 
+_MIN_INITIAL_ENERGY = 1e-5
+_MAX_DT = 1e6
+_MAX_TOP_K = 20
+_MAX_STDIN_BYTES = 1024 * 1024  # 1 MiB cap for piped `ahs remember`
 
-def _build_providers(
+
+class _NoOpEmbedder(Embedder):
+    """Lightweight placeholder embedder for non-embedding CLI operations (`feedback`, `sleep`, `status`)."""
+
+    def __init__(self, dim: int) -> None:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+            raise ValueError(f"dim must be an integer >= 1, got {dim!r}")
+        self._dim = dim
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    def embed_texts(self, texts: Sequence[str]) -> List[Vector]:
+        raise RuntimeError("No-op embedder cannot embed texts")
+
+
+def _get_env_str(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    val = raw.strip()
+    return val if val else None
+
+
+def _parse_int_env(name: str) -> int | None:
+    raw = _get_env_str(name)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+
+
+def _resolve_common_options(
+    args: argparse.Namespace,
+    *,
+    need_provider: bool,
+) -> tuple[Path, str, str | None, str | None, str | None, int | None]:
+    opt_store = getattr(args, "store", None)
+    opt_provider = getattr(args, "provider", None)
+    opt_embed_model = getattr(args, "embed_model", None)
+    opt_embed_url = getattr(args, "embed_url", None)
+    opt_mode = getattr(args, "mode", None)
+    opt_dim = getattr(args, "dim", None)
+
+    if opt_store is not None:
+        store_str = str(opt_store).strip()
+        if not store_str:
+            raise ValueError("--store must not be empty")
+    else:
+        store_str = _get_env_str("AHS_STORE") or ".ahs_store"
+    store_dir = Path(store_str)
+
+    mode = opt_mode if opt_mode is not None else _get_env_str("AHS_MODE")
+    if mode is not None:
+        mode = resolve_mode_profile(mode).name
+    dim = opt_dim if opt_dim is not None else _parse_int_env("AHS_DIM")
+    if dim is not None and dim < 1:
+        raise ValueError(f"--dim must be >= 1, got {dim}")
+
+    if not need_provider:
+        return store_dir, "local", None, None, mode, dim
+
+    env_provider_raw = _get_env_str("AHS_PROVIDER")
+    if opt_provider is not None:
+        provider = opt_provider
+        try:
+            env_provider = canonicalize_provider(env_provider_raw) if env_provider_raw is not None else None
+        except ValueError:
+            env_provider = None
+        provider_switched = env_provider_raw is not None and env_provider != provider
+    else:
+        env_provider = canonicalize_provider(env_provider_raw) if env_provider_raw is not None else None
+        provider = env_provider or "local"
+        provider_switched = False
+
+    embed_model = (
+        opt_embed_model
+        if opt_embed_model is not None
+        else (None if provider_switched else _get_env_str("AHS_EMBED_MODEL"))
+    )
+    embed_url = (
+        opt_embed_url
+        if opt_embed_url is not None
+        else (None if provider_switched else _get_env_str("AHS_EMBED_URL"))
+    )
+
+    return store_dir, provider, embed_model, embed_url, mode, dim
+
+
+def _infer_store_dim(store_dir: Path, dim: int | None) -> int | None:
+    if dim is not None:
+        return dim
+    store = SwarmSnapshotStore(store_dir)
+    if store.vault_meta_path.exists():
+        try:
+            meta = json.loads(store.vault_meta_path.read_text(encoding="utf-8"))
+            raw_dim = int(meta.get("dim") or 0)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"Corrupted vault metadata at {store.vault_meta_path}: {exc}") from exc
+        return raw_dim if raw_dim > 0 else None
+    return None
+
+
+def _build_embedder(
     provider: str,
     dim: int | None,
     store_dir: Path,
     *,
     embed_model: str | None = None,
     embed_url: str | None = None,
-) -> tuple[Embedder, LLMGenerator]:
-    load_dotenv()
-    resolved_dim = dim
-    if resolved_dim is None:
-        store = SwarmSnapshotStore(store_dir)
-        if store.vault_meta_path.exists():
-            meta = json.loads(store.vault_meta_path.read_text(encoding="utf-8"))
-            resolved_dim = int(meta.get("dim") or 0) or None
+) -> Embedder:
+    resolved_dim = _infer_store_dim(store_dir, dim)
+    return resolve_embedder(
+        provider,
+        dim=resolved_dim,
+        model=embed_model,
+        base_url=embed_url,
+        auto_load_dotenv=False,
+    )
 
-    emb = resolve_embedder(provider, dim=resolved_dim, model=embed_model, base_url=embed_url)
+
+def _build_generator(provider: str) -> LLMGenerator:
     key = canonicalize_provider(provider)
     if key == "openai":
-        return emb, OpenAIChatGenerator()
+        return OpenAIChatGenerator()
     if key == "gemini":
-        return emb, GeminiChatGenerator()
-    return emb, ExtractiveCitationGenerator()
+        return GeminiChatGenerator()
+    return ExtractiveCitationGenerator()
+
+
+def _open_memory_lightweight(
+    store_dir: Path,
+    *,
+    mode: str | None = None,
+    dim: int | None = None,
+    auto_save: bool = True,
+) -> LivingMemory:
+    """Open an existing (or fresh) store without initializing heavy local/remote embedding models.
+
+    Safe for non-embedding operations (`feedback`, `sleep`, `status`) that operate purely on
+    stored vectors and swarm state, supporting any stored dimension >= 1.
+    """
+    store = SwarmSnapshotStore(store_dir)
+    if store.exists():
+        swarm = store.load()
+        stored_dim = swarm._dim or _infer_store_dim(store_dir, None) or 256
+        if dim is not None and dim != stored_dim:
+            raise ValueError(f"Requested --dim ({dim}) does not match stored snapshot dim ({stored_dim}).")
+        if mode is not None:
+            requested = resolve_mode_profile(mode).name
+            if requested != swarm.mode:
+                warnings.warn(
+                    f"Opened existing snapshot with saved mode={swarm.mode!r}, ignoring requested mode={requested!r}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        mem = LivingMemory(
+            embedder=_NoOpEmbedder(dim=stored_dim),
+            swarm=swarm,
+            store=store,
+            auto_save=auto_save,
+        )
+        mem._store_rev = store.last_loaded_rev
+        return mem
+    return LivingMemory(
+        embedder=_NoOpEmbedder(dim=dim or 256),
+        mode=mode,
+        store=store,
+        auto_save=auto_save,
+    )
+
+
+def _parse_feedback_adopted(
+    adopted_tokens: Sequence[str] | None,
+    weight_tokens: Sequence[str] | None,
+    none_flag: bool,
+    *,
+    valid_trace_ids: Set[str] | None = None,
+) -> List[str] | Dict[str, float]:
+    has_adopted = bool(adopted_tokens)
+    has_weights = bool(weight_tokens)
+    if none_flag and (has_adopted or has_weights):
+        raise ValueError("Cannot combine --none with --adopted or --weight.")
+    if not none_flag and not has_adopted and not has_weights:
+        raise ValueError("Specify --adopted <id ...>, --weight <id=weight ...>, or --none.")
+    if none_flag:
+        return []
+
+    parsed_ids: List[str] = []
+    if adopted_tokens:
+        for raw in adopted_tokens:
+            if valid_trace_ids is not None and raw in valid_trace_ids:
+                parsed_ids.append(raw)
+                continue
+            for part in raw.split(","):
+                item = part.strip()
+                if not item:
+                    raise ValueError("--adopted contains an empty memory ID.")
+                parsed_ids.append(item)
+
+    if not has_weights:
+        return parsed_ids
+
+    weights: Dict[str, float] = {}
+    for mid in parsed_ids:
+        weights[mid] = 1.0
+    for raw in weight_tokens or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --weight {raw!r}; expected MEMORY_ID=WEIGHT (e.g. mem_0001=0.8).")
+        key, val_str = raw.rsplit("=", 1)
+        mid = key.strip()
+        if not mid:
+            raise ValueError(f"Invalid --weight {raw!r}: memory ID must not be empty.")
+        try:
+            w = float(val_str.strip())
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid --weight {raw!r}: weight must be a finite number.") from exc
+        if not math.isfinite(w) or not (0.0 <= w <= 2.0):
+            raise ValueError(f"Invalid --weight {raw!r}: weight must be finite and in [0.0, 2.0].")
+        if mid in weights and not math.isclose(weights[mid], w, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"Conflicting weights specified for memory ID {mid!r} ({weights[mid]} vs {w}).")
+        weights[mid] = w
+    return weights
+
+
+def _read_bounded_stdin(max_bytes: int = _MAX_STDIN_BYTES) -> str:
+    if getattr(sys.stdin, "isatty", lambda: False)():
+        raise ValueError("No memory content provided. Pass content as an argument or pipe text via stdin.")
+    buf = sys.stdin.read(max_bytes + 1)
+    if len(buf.encode("utf-8")) > max_bytes:
+        raise ValueError(f"Stdin content exceeds maximum allowed size ({max_bytes} bytes).")
+    return buf
+
+
+def _dumps_json(payload: object) -> str:
+    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--store",
-        type=Path,
+        type=str,
         default=argparse.SUPPRESS,
-        help="Snapshot store directory (default: .ahs_store, or AHS_STORE in `mcp` mode)",
+        help="Snapshot store directory (env: AHS_STORE, default: .ahs_store)",
     )
     common.add_argument(
         "--provider",
@@ -59,27 +286,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=argparse.SUPPRESS,
         help=(
             "Embedding provider: local, openai, gemini, ollama, openai-compat, fastembed (onnx), or hf "
-            "(sentence-transformers) (default: local, or AHS_PROVIDER in `mcp` mode)"
+            "(sentence-transformers) (env: AHS_PROVIDER, default: local)"
         ),
     )
     common.add_argument(
         "--embed-model",
         type=str,
         default=argparse.SUPPRESS,
-        help="Optional embedding model name (e.g. bge-m3, google/embeddinggemma-300m, cl-nagoya/ruri-v3-70m)",
+        help="Optional embedding model name (env: AHS_EMBED_MODEL; e.g. bge-m3, google/embeddinggemma-300m, cl-nagoya/ruri-v3-70m)",
     )
     common.add_argument(
         "--embed-url",
         type=str,
         default=argparse.SUPPRESS,
-        help="Optional HTTP endpoint URL for ollama or openai-compat providers",
+        help="Optional HTTP endpoint URL for ollama or openai-compat providers (env: AHS_EMBED_URL)",
     )
     common.add_argument(
         "--dim",
         type=int,
         default=argparse.SUPPRESS,
         help=(
-            "Embedding dimension (defaults to existing store dim, 256 local / 1536 openai / 768 gemini, "
+            "Embedding dimension (env: AHS_DIM; defaults to existing store dim, 256 local / 1536 openai / 768 gemini, "
             "or auto-inferred from ollama / openai-compat / fastembed / hf)"
         ),
     )
@@ -87,28 +314,119 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--mode",
         choices=VALID_MODES,
         default=argparse.SUPPRESS,
-        help="Workload preset mode for new stores: agent (default), wiki, or strict",
+        help="Workload preset mode for new stores: agent (default), wiki, or strict (env: AHS_MODE)",
+    )
+    common.add_argument(
+        "--env-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Optional explicit .env file to load provider API keys / AHS_* settings from",
     )
 
     parser = argparse.ArgumentParser(
         prog="ahs",
         parents=[common],
-        description="Alluvial Holobiont Swarm (AHS) — Swarm Knowledge Management CLI",
+        description="Alluvial Holobiont Swarm (AHS) — Self-Evolving Agent Memory & Dynamic RAG CLI",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ingest = sub.add_parser("ingest", help="Chunk and release Markdown/text files into the swarm")
+    p_remember = sub.add_parser(
+        "remember",
+        parents=[common],
+        help="Store an atomic memory with zero write-time LLM calls (reads stdin when content is omitted or '-')",
+    )
+    p_remember.add_argument("content", nargs="?", default=None, help="Memory text (omit or pass '-' to read stdin)")
+    p_remember.add_argument("--id", "--memory-id", dest="memory_id", type=str, default=None, help="Optional unique memory ID")
+    p_remember.add_argument(
+        "--energy",
+        "--initial-energy",
+        dest="initial_energy",
+        type=float,
+        default=0.85,
+        help="Initial cell vitality in [1e-5, max_energy] (default: 0.85)",
+    )
+    p_remember.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_recall = sub.add_parser(
+        "recall",
+        parents=[common],
+        help="Retrieve complementary memories and persist a cross-process `recall_id` for `ahs feedback`",
+    )
+    p_recall.add_argument("query", type=str, help="Natural-language query")
+    p_recall.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help=f"Maximum complementary hops in [1, {_MAX_TOP_K}] (default: 3)",
+    )
+    p_recall.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Inspect memories without mutating swarm state or issuing a recall_id",
+    )
+    p_recall.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_feedback = sub.add_parser(
+        "feedback",
+        parents=[common],
+        help="Settle post-answer credit assignment for a persisted `recall_id` (works across processes)",
+    )
+    p_feedback.add_argument("recall_id", type=str, help="The `recall_id` token returned by `ahs recall` or MCP `recall`")
+    p_feedback.add_argument(
+        "--adopted",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="Memory ID(s) or origin ID(s) actually used in the answer (space- or comma-separated)",
+    )
+    p_feedback.add_argument(
+        "--weight",
+        nargs="+",
+        action="extend",
+        default=None,
+        help="Continuous citation weights as MEMORY_ID=WEIGHT in [0.0, 2.0]",
+    )
+    p_feedback.add_argument(
+        "--none",
+        action="store_true",
+        help="Mark 0 memories as adopted (reject all candidates in this recall trace)",
+    )
+    p_feedback.add_argument(
+        "--rejection-penalty",
+        type=float,
+        default=None,
+        help="Optional override for unchosen-candidate energy penalty (>= 0.0)",
+    )
+    p_feedback.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_ingest = sub.add_parser(
+        "ingest",
+        parents=[common],
+        help="Chunk and release Markdown/text files into the swarm",
+    )
     p_ingest.add_argument("path", type=Path, help="File or directory to ingest")
 
-    p_ask = sub.add_parser("ask", help="Query the swarm with credit-assigned feedback settlement")
+    p_ask = sub.add_parser(
+        "ask",
+        parents=[common],
+        help="Query the swarm with credit-assigned feedback settlement",
+    )
     p_ask.add_argument("question", type=str, help="Natural-language query")
     p_ask.add_argument("--top-k", type=int, default=3, help="Maximum complementary hops (default: 3)")
 
-    p_sleep = sub.add_parser("sleep", help="Run metabolism, sporulation, and sleep bypass replay")
+    p_sleep = sub.add_parser(
+        "sleep",
+        parents=[common],
+        help="Run metabolism, sporulation, immune amnesty, and sleep bypass replay",
+    )
     p_sleep.add_argument("--dt", type=float, default=1.0, help="Metabolic time delta (default: 1.0)")
 
-    sub.add_parser("status", help="Display swarm health, active cells, spores, and mycelial tubes")
+    sub.add_parser(
+        "status",
+        parents=[common],
+        help="Display swarm health, active cells, spores, mycelial tubes, and pending recall traces",
+    )
 
     p_mcp = sub.add_parser(
         "mcp",
@@ -123,15 +441,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_mcp.add_argument(
         "--ingest-root",
-        type=Path,
+        type=str,
         default=None,
         help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
-    )
-    p_mcp.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Optional explicit .env file to load API keys from",
     )
 
     args = parser.parse_args(argv)
@@ -141,6 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     opt_embed_url = getattr(args, "embed_url", None)
     opt_mode = getattr(args, "mode", None)
     opt_dim = getattr(args, "dim", None)
+    opt_env_file = getattr(args, "env_file", None)
 
     if args.command == "mcp":
         from .mcp_server import main as mcp_main
@@ -162,31 +475,266 @@ def main(argv: Sequence[str] | None = None) -> int:
             mcp_argv.append(f"--auto-sleep-every={args.auto_sleep_every}")
         if args.ingest_root is not None:
             mcp_argv.append(f"--ingest-root={args.ingest_root}")
-        if args.env_file is not None:
-            mcp_argv.append(f"--env-file={args.env_file}")
+        if opt_env_file is not None:
+            mcp_argv.append(f"--env-file={opt_env_file}")
         return mcp_main(mcp_argv)
 
-    store_dir = opt_store or Path(".ahs_store")
-    provider = opt_provider or "local"
-    embedder, generator = _build_providers(
-        provider,
-        opt_dim,
-        store_dir,
-        embed_model=opt_embed_model,
-        embed_url=opt_embed_url,
-    )
-    pipeline = AHSRAGPipeline.open_or_create(
-        store_dir,
-        embedder=embedder,
-        generator=generator,
-        mode=opt_mode,
-    )
+    # Load explicit --env-file BEFORE resolving AHS_* env vars (never walk untrusted ancestor dirs)
+    if opt_env_file is not None:
+        if not opt_env_file.is_file():
+            print(f"Error: --env-file does not exist: {opt_env_file}", file=sys.stderr)
+            return 1
+        load_dotenv(opt_env_file)
+
+    need_provider = args.command not in {"status", "sleep", "feedback"}
+    try:
+        store_dir, provider, embed_model, embed_url, mode, dim = _resolve_common_options(
+            args,
+            need_provider=need_provider,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    # Fast-path commands that do NOT need to initialize heavy embedding models
+    if args.command == "status":
+        try:
+            mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
+            pending_error: str | None = None
+            try:
+                pending_count: int | None = mem.pending_trace_count()
+            except ValueError as exc:
+                pending_count = None
+                pending_error = str(exc)
+            payload: Dict[str, object] = {
+                "mode": mem.mode,
+                "store_path": str(store_dir),
+                "pending_recall_traces": pending_count,
+                **mem.status(),
+            }
+            if pending_error is not None:
+                payload["pending_traces_error"] = pending_error
+            rendered = _dumps_json(payload)
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(rendered)
+        return 0
+
+    if args.command == "sleep":
+        if not math.isfinite(args.dt) or not (0.0 <= args.dt <= _MAX_DT):
+            print(f"Error: --dt must be a finite number in [0.0, {_MAX_DT}].", file=sys.stderr)
+            return 1
+        try:
+            store = SwarmSnapshotStore(store_dir)
+            if not store.exists():
+                raise FileNotFoundError(f"No AHS store found at {store_dir}")
+            mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=True)
+            stats = mem.sleep(dt=args.dt)
+            rendered = _dumps_json(stats)
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(rendered)
+        return 0
+
+    if args.command == "feedback":
+        try:
+            if args.rejection_penalty is not None and (
+                not math.isfinite(args.rejection_penalty) or args.rejection_penalty < 0.0
+            ):
+                raise ValueError("--rejection-penalty must be a finite number >= 0.0.")
+            recall_id = args.recall_id.strip()
+            if not recall_id:
+                raise ValueError("recall_id must be a non-empty string.")
+            # Pre-validate basic flag presence before touching disk (without comma-splitting raw IDs yet)
+            if args.none and (bool(args.adopted) or bool(args.weight)):
+                raise ValueError("Cannot combine --none with --adopted or --weight.")
+            if not args.none and not args.adopted and not args.weight:
+                raise ValueError("Specify --adopted <id ...>, --weight <id=weight ...>, or --none.")
+
+            store = SwarmSnapshotStore(store_dir)
+            if not store.exists():
+                raise FileNotFoundError(f"No AHS store found at {store_dir}")
+            mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=True)
+            pending = mem.get_pending_trace(recall_id)
+            if pending is None:
+                raise KeyError(
+                    f"Unknown or already-settled recall_id {recall_id!r}. "
+                    "Run `ahs recall` first (without --read-only) to obtain a fresh recall_id."
+                )
+
+            valid_trace_ids: Set[str] = set()
+            for hit in pending.memories:
+                valid_trace_ids.add(hit.memory_id)
+                valid_trace_ids.add(hit.origin_id)
+            adopted = _parse_feedback_adopted(
+                args.adopted,
+                args.weight,
+                args.none,
+                valid_trace_ids=valid_trace_ids,
+            )
+            check_ids = list(adopted.keys()) if isinstance(adopted, dict) else list(adopted)
+            unknown = [item for item in check_ids if item not in valid_trace_ids]
+            if unknown:
+                raise ValueError(
+                    f"Adopted ID(s) not present in recall {recall_id!r}: {unknown}. "
+                    f"Valid IDs for this trace: {sorted(valid_trace_ids)}."
+                )
+
+            payouts = mem.feedback(
+                recall_id,
+                adopted=adopted,
+                rejection_penalty=args.rejection_penalty,
+            )
+            payload = {
+                "recall_id": recall_id,
+                "settled_payouts": {k: round(float(v), 6) for k, v in payouts.items()},
+                "status": mem.status(),
+            }
+            rendered = _dumps_json(payload)
+        except (KeyError, ValueError, FileNotFoundError, OSError) as exc:
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        else:
+            print(f"Settled feedback for {recall_id}:")
+            for cid, p in payload["settled_payouts"].items():  # type: ignore[union-attr]
+                tag = "ADOPTED" if p > 0.0 else "REJECTED"
+                print(f"  [{tag}] {cid} | payout={p:.4f}")
+            st = payload["status"]
+            print(
+                f"Status: active={st['active_cells']} spores={st['dormant_spores']} "  # type: ignore[index]
+                f"tubes={st['mycelial_tubes']} origins={st['unique_origins']}"  # type: ignore[index]
+            )
+        return 0
+
+    # Validate remember / recall arguments BEFORE initializing potentially heavy embedding models
+    if args.command == "remember":
+        try:
+            content = _read_bounded_stdin() if (args.content is None or args.content == "-") else args.content
+            if not content or not content.strip():
+                raise ValueError("Memory content must not be empty.")
+            if args.memory_id is not None:
+                _validate_memory_id(args.memory_id)
+                if "#clone" in args.memory_id:
+                    raise ValueError("--id must not contain reserved delimiter '#clone'.")
+            if not math.isfinite(args.initial_energy) or args.initial_energy < _MIN_INITIAL_ENERGY:
+                raise ValueError(f"--energy must be a finite number >= {_MIN_INITIAL_ENERGY}.")
+            embedder = _build_embedder(
+                provider,
+                dim,
+                store_dir,
+                embed_model=embed_model,
+                embed_url=embed_url,
+            )
+            mem = LivingMemory.open(store_dir, embedder=embedder, mode=mode, auto_save=True)
+            max_e = mem.swarm.max_energy
+            if args.initial_energy > max_e:
+                raise ValueError(f"--energy must be a finite number in [{_MIN_INITIAL_ENERGY}, {max_e}].")
+            mid = mem.remember(content, memory_id=args.memory_id, initial_energy=args.initial_energy)
+            payload = {
+                "memory_id": mid,
+                "mode": mem.mode,
+                "status": mem.status(),
+            }
+            rendered = _dumps_json(payload)
+        except (ValueError, RuntimeError, ImportError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        else:
+            st = payload["status"]
+            print(f"Remembered {mid} (active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})")  # type: ignore[index]
+        return 0
+
+    if args.command == "recall":
+        try:
+            if not args.query or not args.query.strip():
+                raise ValueError("Query must not be empty.")
+            if args.top_k < 1 or args.top_k > _MAX_TOP_K:
+                raise ValueError(f"--top-k must be between 1 and {_MAX_TOP_K}.")
+            embedder = _build_embedder(
+                provider,
+                dim,
+                store_dir,
+                embed_model=embed_model,
+                embed_url=embed_url,
+            )
+            mem = LivingMemory.open(store_dir, embedder=embedder, mode=mode, auto_save=True)
+            result = mem.recall(args.query, top_k=args.top_k, read_only=args.read_only)
+            memories = [
+                {
+                    "memory_id": hit.memory_id,
+                    "origin_id": hit.origin_id,
+                    "content": hit.content,
+                    "score": round(float(hit.score), 6),
+                    "energy": round(float(hit.energy), 6),
+                    "hop": hit.hop,
+                    "germinated_from_spore": hit.germinated_from_spore,
+                }
+                for hit in result
+            ]
+            payload = {
+                "recall_id": result.recall_id,
+                "query": args.query,
+                "read_only": args.read_only,
+                "count": len(memories),
+                "memories": memories,
+                "formatted_context": result.format_context(),
+            }
+            rendered = _dumps_json(payload)
+        except (ValueError, RuntimeError, ImportError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        else:
+            if not memories:
+                print("No memories recalled.")
+            else:
+                for m in memories:
+                    spore_tag = " [GERMINATED]" if m["germinated_from_spore"] else ""
+                    print(
+                        f"[{m['memory_id']}] (score={m['score']:.3f}, energy={m['energy']:.3f}, hop={m['hop']}){spore_tag}\n"
+                        f"  {m['content']}"
+                    )
+                if result.recall_id:
+                    first_id = shlex.quote(str(memories[0]["memory_id"]))
+                    print(f"\nrecall_id: {result.recall_id}")
+                    print(f"Next: ahs feedback {result.recall_id} --adopted {first_id}")
+        return 0
+
+    try:
+        embedder = _build_embedder(
+            provider,
+            dim,
+            store_dir,
+            embed_model=embed_model,
+            embed_url=embed_url,
+        )
+        generator = _build_generator(provider)
+        pipeline = AHSRAGPipeline.open_or_create(
+            store_dir,
+            embedder=embedder,
+            generator=generator,
+            mode=mode,
+        )
+    except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     if args.command == "ingest":
         created = pipeline.ingest_path(args.path)
         st = pipeline.status()
         print(f"Ingested {len(created)} chunks into {store_dir}")
-        print(json.dumps(st, indent=2, ensure_ascii=False))
+        print(_dumps_json(st))
         return 0
 
     if args.command == "ask":
@@ -201,15 +749,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  [{tag}] {cell.cell_id} | cite={w:.2f} | payout={p:.3f} | energy={cell.energy:.3f}")
         if resp.germinated_ids:
             print(f"\nSuperbloom germinated spores: {resp.germinated_ids}")
-        return 0
-
-    if args.command == "sleep":
-        stats = pipeline.sleep_and_metabolize(dt=args.dt)
-        print(json.dumps(stats, indent=2, ensure_ascii=False))
-        return 0
-
-    if args.command == "status":
-        print(json.dumps(pipeline.status(), indent=2, ensure_ascii=False))
         return 0
 
     return 1

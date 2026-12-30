@@ -14,7 +14,6 @@ import json
 import math
 import os
 from pathlib import Path
-import secrets
 import stat
 import sys
 import traceback
@@ -390,6 +389,10 @@ class AHSMCPServer:
             resolved_root = cand
 
         self.memory = memory
+        self.memory.max_pending_traces = max_pending_traces
+        while len(self.memory._pending_traces) > max_pending_traces:
+            evicted_id, _ = self.memory._pending_traces.popitem(last=False)
+            self.memory._persisted_trace_ids.discard(evicted_id)
         self.auto_sleep_every = auto_sleep_every
         self.max_pending_traces = max_pending_traces
         self.ingest_root = resolved_root
@@ -407,10 +410,8 @@ class AHSMCPServer:
             self.server_version = server_version
 
         self._negotiated_protocol: str = SUPPORTED_PROTOCOL_VERSIONS[0]
-        self._session_nonce: str = secrets.token_hex(3)
-        self._trace_seq: int = 0
         self._feedback_count: int = 0
-        self._pending_traces: "OrderedDict[str, RecallResult]" = OrderedDict()
+        self._pending_traces: "OrderedDict[str, RecallResult]" = self.memory._pending_traces
 
     def _tool_ok(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         res: Dict[str, Any] = {
@@ -421,14 +422,6 @@ class AHSMCPServer:
         if self._negotiated_protocol >= "2025-06-18":
             res["structuredContent"] = payload
         return res
-
-    def _register_trace(self, result: RecallResult) -> str:
-        self._trace_seq += 1
-        rid = f"rc_{self._session_nonce}_{self._trace_seq:04d}"
-        self._pending_traces[rid] = result
-        while len(self._pending_traces) > self.max_pending_traces:
-            self._pending_traces.popitem(last=False)
-        return rid
 
     def _tool_remember(self, args: Mapping[str, Any]) -> Dict[str, Any]:
         extra_err = _check_allowed_keys(args, {"content", "memory_id", "initial_energy"})
@@ -441,6 +434,10 @@ class AHSMCPServer:
         if memory_id is not None:
             if not isinstance(memory_id, str) or not memory_id.strip():
                 return _tool_error("`memory_id` must be a non-empty string when provided.")
+            if memory_id != memory_id.strip():
+                return _tool_error("`memory_id` must not have leading or trailing whitespace.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in memory_id):
+                return _tool_error("`memory_id` must not contain control characters or null bytes.")
             if "#clone" in memory_id:
                 return _tool_error("`memory_id` must not contain reserved delimiter '#clone'.")
         initial_energy = args.get("initial_energy", 0.85)
@@ -478,9 +475,7 @@ class AHSMCPServer:
             return _tool_error("`read_only` must be a boolean.")
 
         result = self.memory.recall(query, top_k=top_k, read_only=read_only)
-        recall_id: str | None = None
-        if not read_only and len(result) > 0:
-            recall_id = self._register_trace(result)
+        recall_id: str | None = result.recall_id if (not read_only and len(result) > 0) else None
 
         memories = [
             {
@@ -512,7 +507,8 @@ class AHSMCPServer:
         recall_id = args.get("recall_id")
         if not isinstance(recall_id, str) or not recall_id.strip():
             return _tool_error("`recall_id` must be a non-empty string.")
-        result = self._pending_traces.get(recall_id)
+        recall_id = recall_id.strip()
+        result = self.memory.get_pending_trace(recall_id)
         if result is None:
             return _tool_error(
                 f"Unknown or already-settled recall_id {recall_id!r}. "
@@ -562,13 +558,15 @@ class AHSMCPServer:
 
         try:
             payouts = self.memory.feedback(
-                result,
+                recall_id,
                 adopted=adopted,
                 rejection_penalty=None if penalty is None else float(penalty),
             )
-        finally:
-            if result.trace.settled:
-                self._pending_traces.pop(recall_id, None)
+        except KeyError:
+            return _tool_error(
+                f"Unknown or already-settled recall_id {recall_id!r}. "
+                "Call `recall` first (with read_only=false) to obtain a fresh `recall_id`."
+            )
 
         self._feedback_count += 1
         payload: Dict[str, Any] = {
@@ -603,21 +601,28 @@ class AHSMCPServer:
         known_dim = getattr(self.memory.embedder, "_dim", None)
         if known_dim is None:
             known_dim = self.memory.swarm._dim
-        return self._tool_ok(
-            {
-                "mode": self.memory.mode,
-                "embedder": type(self.memory.embedder).__name__,
-                "embed_model": getattr(self.memory.embedder, "model", None),
-                "dim": known_dim,
-                "store_path": str(self.memory.store.root_dir) if self.memory.store is not None else None,
-                "ingest_root": str(self.ingest_root) if self.ingest_root is not None else None,
-                "auto_save": self.memory.auto_save,
-                "auto_sleep_every": self.auto_sleep_every,
-                "pending_recall_traces": len(self._pending_traces),
-                "compression_pct": compression_pct,
-                **st,
-            }
-        )
+        pending_error: str | None = None
+        try:
+            pending_count: int | None = self.memory.pending_trace_count()
+        except ValueError as exc:
+            pending_count = None
+            pending_error = str(exc)
+        payload: Dict[str, Any] = {
+            "mode": self.memory.mode,
+            "embedder": type(self.memory.embedder).__name__,
+            "embed_model": getattr(self.memory.embedder, "model", None),
+            "dim": known_dim,
+            "store_path": str(self.memory.store.root_dir) if self.memory.store is not None else None,
+            "ingest_root": str(self.ingest_root) if self.ingest_root is not None else None,
+            "auto_save": self.memory.auto_save,
+            "auto_sleep_every": self.auto_sleep_every,
+            "pending_recall_traces": pending_count,
+            "compression_pct": compression_pct,
+            **st,
+        }
+        if pending_error is not None:
+            payload["pending_traces_error"] = pending_error
+        return self._tool_ok(payload)
 
     def _tool_ingest_file(self, args: Mapping[str, Any]) -> Dict[str, Any]:
         extra_err = _check_allowed_keys(args, {"path", "id_prefix", "extensions", "max_chars"})
@@ -910,7 +915,7 @@ def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--store",
-        type=Path,
+        type=str,
         default=None,
         help="Snapshot store directory (env: AHS_STORE, default: .ahs_store)",
     )
@@ -955,7 +960,7 @@ def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ingest-root",
-        type=Path,
+        type=str,
         default=None,
         help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
     )
@@ -980,18 +985,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         load_dotenv(args.env_file)
 
     try:
-        store_str = str(args.store).strip() if args.store is not None else (_get_env_str("AHS_STORE") or ".ahs_store")
-        if not store_str:
-            raise ValueError("Store path must not be empty")
+        if args.store is not None:
+            store_str = args.store.strip()
+            if not store_str:
+                raise ValueError("--store must not be empty")
+        else:
+            store_str = _get_env_str("AHS_STORE") or ".ahs_store"
         store_dir = Path(store_str)
 
         env_provider_raw = _get_env_str("AHS_PROVIDER")
-        env_provider = canonicalize_provider(env_provider_raw) if env_provider_raw is not None else None
-        provider = args.provider if args.provider is not None else (env_provider or "local")
-        # If CLI --provider switches away from AHS_PROVIDER, do not inherit stale provider-specific env vars
-        provider_switched = (
-            args.provider is not None and env_provider is not None and args.provider != env_provider
-        )
+        if args.provider is not None:
+            provider = args.provider
+            try:
+                env_provider = canonicalize_provider(env_provider_raw) if env_provider_raw is not None else None
+            except ValueError:
+                env_provider = None
+            provider_switched = env_provider_raw is not None and env_provider != provider
+        else:
+            env_provider = canonicalize_provider(env_provider_raw) if env_provider_raw is not None else None
+            provider = env_provider or "local"
+            provider_switched = False
         embed_model = (
             args.embed_model
             if args.embed_model is not None
@@ -1012,8 +1025,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.auto_sleep_every is not None
             else (_parse_int_env("AHS_AUTO_SLEEP_EVERY", 0) or 0)
         )
-        ingest_root_raw = args.ingest_root if args.ingest_root is not None else _get_env_str("AHS_INGEST_ROOT")
-        ingest_root = Path(ingest_root_raw) if ingest_root_raw is not None else None
+        if args.ingest_root is not None:
+            ingest_root_str = args.ingest_root.strip()
+            if not ingest_root_str:
+                raise ValueError("--ingest-root must not be empty")
+            ingest_root: Path | None = Path(ingest_root_str)
+        else:
+            ingest_root_raw = _get_env_str("AHS_INGEST_ROOT")
+            ingest_root = Path(ingest_root_raw) if ingest_root_raw is not None else None
 
         embedder = _resolve_server_embedder(
             provider,
