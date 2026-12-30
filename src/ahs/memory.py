@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Mapping, Sequence, Set
 import warnings
 
-from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .embeddings import Embedder, resolve_embedder
 from .index import SporeIndex
 from .models import CellState, QueryPulse, QueryTrace
 from .pipeline import _default_swarm_for_embedder
@@ -21,26 +21,15 @@ from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
 
-def _resolve_embedder(embedder: Embedder | str | None, *, dim: int | None = None) -> Embedder:
-    """Resolve an embedder instance or provider shorthand ('local', 'openai', 'gemini')."""
-    if dim is not None and dim < 1:
-        raise ValueError(f"dim must be >= 1, got {dim}")
-    if isinstance(embedder, Embedder):
-        if dim is not None and embedder.dim != dim:
-            raise ValueError(f"Explicit dim ({dim}) does not match embedder.dim ({embedder.dim})")
-        return embedder
-    if embedder is not None and not isinstance(embedder, str):
-        raise TypeError(
-            f"embedder must be an Embedder instance, provider name ('local', 'openai', 'gemini'), or None; got {type(embedder).__name__}"
-        )
-    provider = "local" if embedder is None else embedder.strip().lower()
-    if provider == "local":
-        return LocalHashingEmbedder(dim=256 if dim is None else dim)
-    if provider == "openai":
-        return OpenAIEmbedder(dim=1536 if dim is None else dim)
-    if provider == "gemini":
-        return GeminiEmbedder(dim=768 if dim is None else dim)
-    raise ValueError(f"Unknown embedder provider: {embedder!r}. Expected 'local', 'openai', 'gemini', or Embedder.")
+def _resolve_embedder(
+    embedder: Embedder | str | None,
+    *,
+    dim: int | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+) -> Embedder:
+    """Resolve an embedder instance or provider shorthand into an `Embedder`."""
+    return resolve_embedder(embedder, dim=dim, model=model, base_url=base_url)
 
 
 @dataclass(frozen=True)
@@ -113,6 +102,8 @@ class LivingMemory:
         self,
         *,
         embedder: Embedder | str | None = None,
+        embed_model: str | None = None,
+        embed_url: str | None = None,
         mode: MemoryMode | str | None = None,
         swarm: AlluvialHolobiontSwarm | None = None,
         spore_index: SporeIndex | None = None,
@@ -124,7 +115,12 @@ class LivingMemory:
             raise ValueError("Cannot specify both 'swarm' and 'mode'")
         if swarm is not None and spore_index is not None:
             raise ValueError("Cannot specify both 'swarm' and 'spore_index'; pass spore_index to AlluvialHolobiontSwarm")
-        self.embedder: Embedder = _resolve_embedder(embedder, dim=dim)
+        self.embedder: Embedder = _resolve_embedder(
+            embedder,
+            dim=dim,
+            model=embed_model,
+            base_url=embed_url,
+        )
         if swarm is not None:
             self.swarm: AlluvialHolobiontSwarm = swarm
             self._mode_profile = resolve_mode_profile(getattr(swarm, "mode", "agent"))
@@ -135,10 +131,19 @@ class LivingMemory:
                 mode=self._mode_profile.name,
                 spore_index=spore_index,
             )
-        if self.swarm._dim is not None and self.swarm._dim != self.embedder.dim:
-            raise ValueError(
-                f"Embedder dim ({self.embedder.dim}) does not match swarm dim ({self.swarm._dim})"
-            )
+        if self.swarm._dim is not None:
+            if hasattr(self.embedder, "_dim"):
+                known_dim = getattr(self.embedder, "_dim")
+                if known_dim is None:
+                    setattr(self.embedder, "_dim", self.swarm._dim)
+                elif int(known_dim) != self.swarm._dim:
+                    raise ValueError(
+                        f"Embedder dim ({known_dim}) does not match swarm dim ({self.swarm._dim})"
+                    )
+            elif self.embedder.dim != self.swarm._dim:
+                raise ValueError(
+                    f"Embedder dim ({self.embedder.dim}) does not match swarm dim ({self.swarm._dim})"
+                )
         if isinstance(store, (str, Path)):
             self.store: SwarmSnapshotStore | None = SwarmSnapshotStore(store)
         else:
@@ -407,6 +412,8 @@ class LivingMemory:
         path: str | Path,
         *,
         embedder: Embedder | str | None = None,
+        embed_model: str | None = None,
+        embed_url: str | None = None,
         spore_index: SporeIndex | None = None,
         auto_save: bool = False,
         dim: int | None = None,
@@ -414,8 +421,8 @@ class LivingMemory:
         """Load an existing two-tier AHS snapshot from disk.
 
         Note: snapshots store vectors and swarm state, not embedder credentials/provider names.
-        When reloading a store created with a cloud or custom embedder, pass the matching
-        `embedder` (e.g., `LivingMemory.load(path, embedder="openai")`).
+        When reloading a store created with a cloud or local neural embedder, pass the matching
+        `embedder` (e.g., `LivingMemory.load(path, embedder="ollama", embed_model="bge-m3")`).
         """
         if dim is not None and dim < 1:
             raise ValueError(f"dim must be >= 1, got {dim}")
@@ -436,12 +443,12 @@ class LivingMemory:
             warnings.warn(
                 "Loaded snapshot uses dense-neural thresholds (germination_threshold >= 0.40) "
                 "but no embedder was provided; defaulting to LocalHashingEmbedder. "
-                "Pass embedder='openai' / 'gemini' or your custom Embedder to match stored vectors.",
+                "Pass embedder='openai' / 'gemini' / 'ollama' / 'fastembed' / 'hf' or your custom Embedder.",
                 UserWarning,
                 stacklevel=2,
             )
         resolved_dim = inferred_dim if inferred_dim is not None else dim
-        emb = _resolve_embedder(embedder, dim=resolved_dim)
+        emb = _resolve_embedder(embedder, dim=resolved_dim, model=embed_model, base_url=embed_url)
         return cls(embedder=emb, swarm=swarm, store=store, auto_save=auto_save)
 
     @classmethod
@@ -450,6 +457,8 @@ class LivingMemory:
         path: str | Path,
         *,
         embedder: Embedder | str | None = None,
+        embed_model: str | None = None,
+        embed_url: str | None = None,
         mode: MemoryMode | str | None = None,
         spore_index: SporeIndex | None = None,
         auto_save: bool = True,
@@ -457,11 +466,19 @@ class LivingMemory:
     ) -> "LivingMemory":
         """Open an existing snapshot or initialize a new persistent memory store.
 
-        Pass the matching `embedder` when re-opening a cloud or custom-embedder store.
+        Pass the matching `embedder` when re-opening a cloud or local neural-embedder store.
         """
         store = SwarmSnapshotStore(path)
         if store.exists():
-            loaded = cls.load(path, embedder=embedder, spore_index=spore_index, auto_save=auto_save, dim=dim)
+            loaded = cls.load(
+                path,
+                embedder=embedder,
+                embed_model=embed_model,
+                embed_url=embed_url,
+                spore_index=spore_index,
+                auto_save=auto_save,
+                dim=dim,
+            )
             if mode is not None:
                 requested = resolve_mode_profile(mode).name
                 if requested != loaded.mode:
@@ -471,7 +488,16 @@ class LivingMemory:
                         stacklevel=2,
                     )
             return loaded
-        return cls(embedder=embedder, mode=mode, spore_index=spore_index, store=store, auto_save=auto_save, dim=dim)
+        return cls(
+            embedder=embedder,
+            embed_model=embed_model,
+            embed_url=embed_url,
+            mode=mode,
+            spore_index=spore_index,
+            store=store,
+            auto_save=auto_save,
+            dim=dim,
+        )
 
 
 # Public ergonomic alias requested for agentic frameworks

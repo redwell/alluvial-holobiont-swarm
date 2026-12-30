@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "alluvial-holobiont-swarm"
-version = "0.6.0"
+version = "0.7.0"
 description = "Self-evolving, zero-write-LLM agent memory and dynamic RAG engine powered by alluvial swarm intelligence and immune homeostasis."
 readme = "README.md"
 license = "MIT"
@@ -41,8 +41,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# OpenAI & Gemini REST adapters run on Python stdlib (urllib.request) with zero extra deps.
+# OpenAI, Gemini, Ollama, and OpenAI-compatible local HTTP servers run on Python stdlib with zero extra deps.
 openai = []
+local-embed = [
+    "fastembed>=0.6",
+]
+hf = [
+    "sentence-transformers>=3.0",
+]
 rerank = [
     "torch>=2.2",
     "transformers>=4.45",

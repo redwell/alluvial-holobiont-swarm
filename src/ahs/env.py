@@ -47,9 +47,14 @@ def load_dotenv(dotenv_path: str | Path | None = None, *, override: bool = False
     return target
 
 
-def resolve_openai_api_key(explicit_key: str | None = None) -> str:
-    """Resolve OpenAI key from explicit argument or `OPENAI_API_KEY` (auto-loading `.env`)."""
+def resolve_openai_api_key(
+    explicit_key: str | None = None,
+    *,
+    auto_load_dotenv: bool = True,
+) -> str:
+    """Resolve OpenAI key from explicit argument or `OPENAI_API_KEY` (optionally auto-loading `.env`)."""
     if explicit_key:
         return explicit_key
-    load_dotenv()
+    if auto_load_dotenv:
+        load_dotenv()
     return os.environ.get("OPENAI_API_KEY", "")

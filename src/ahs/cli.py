@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .embeddings import Embedder, canonicalize_provider, resolve_embedder
 from .env import load_dotenv
 from .llm import (
     ExtractiveCitationGenerator,
@@ -20,7 +20,14 @@ from .presets import VALID_MODES
 from .storage import SwarmSnapshotStore
 
 
-def _build_providers(provider: str, dim: int | None, store_dir: Path) -> tuple[Embedder, LLMGenerator]:
+def _build_providers(
+    provider: str,
+    dim: int | None,
+    store_dir: Path,
+    *,
+    embed_model: str | None = None,
+    embed_url: str | None = None,
+) -> tuple[Embedder, LLMGenerator]:
     load_dotenv()
     resolved_dim = dim
     if resolved_dim is None:
@@ -29,13 +36,13 @@ def _build_providers(provider: str, dim: int | None, store_dir: Path) -> tuple[E
             meta = json.loads(store.vault_meta_path.read_text(encoding="utf-8"))
             resolved_dim = int(meta.get("dim") or 0) or None
 
-    if provider == "local":
-        return LocalHashingEmbedder(dim=resolved_dim or 256), ExtractiveCitationGenerator()
-    if provider == "openai":
-        return OpenAIEmbedder(dim=resolved_dim or 1536), OpenAIChatGenerator()
-    if provider == "gemini":
-        return GeminiEmbedder(dim=resolved_dim or 768), GeminiChatGenerator()
-    raise ValueError(f"Unknown provider: {provider}")
+    emb = resolve_embedder(provider, dim=resolved_dim, model=embed_model, base_url=embed_url)
+    key = canonicalize_provider(provider)
+    if key == "openai":
+        return emb, OpenAIChatGenerator()
+    if key == "gemini":
+        return emb, GeminiChatGenerator()
+    return emb, ExtractiveCitationGenerator()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -48,15 +55,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     common.add_argument(
         "--provider",
-        choices=("local", "openai", "gemini"),
+        type=canonicalize_provider,
         default=argparse.SUPPRESS,
-        help="Embedding & LLM provider (default: local, or AHS_PROVIDER in `mcp` mode)",
+        help=(
+            "Embedding provider: local, openai, gemini, ollama, openai-compat, fastembed (onnx), or hf "
+            "(sentence-transformers) (default: local, or AHS_PROVIDER in `mcp` mode)"
+        ),
+    )
+    common.add_argument(
+        "--embed-model",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Optional embedding model name (e.g. bge-m3, intfloat/multilingual-e5-small, cl-nagoya/ruri-v3-70m)",
+    )
+    common.add_argument(
+        "--embed-url",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Optional HTTP endpoint URL for ollama or openai-compat providers",
     )
     common.add_argument(
         "--dim",
         type=int,
         default=argparse.SUPPRESS,
-        help="Embedding dimension (defaults to existing store dim, or 256 local / 1536 openai / 768 gemini)",
+        help=(
+            "Embedding dimension (defaults to existing store dim, 256 local / 1536 openai / 768 gemini, "
+            "or auto-inferred from ollama / openai-compat / fastembed / hf)"
+        ),
     )
     common.add_argument(
         "--mode",
@@ -112,6 +137,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     opt_store = getattr(args, "store", None)
     opt_provider = getattr(args, "provider", None)
+    opt_embed_model = getattr(args, "embed_model", None)
+    opt_embed_url = getattr(args, "embed_url", None)
     opt_mode = getattr(args, "mode", None)
     opt_dim = getattr(args, "dim", None)
 
@@ -123,6 +150,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             mcp_argv.append(f"--store={opt_store}")
         if opt_provider is not None:
             mcp_argv.append(f"--provider={opt_provider}")
+        if opt_embed_model is not None:
+            mcp_argv.append(f"--embed-model={opt_embed_model}")
+        if opt_embed_url is not None:
+            mcp_argv.append(f"--embed-url={opt_embed_url}")
         if opt_mode is not None:
             mcp_argv.append(f"--mode={opt_mode}")
         if opt_dim is not None:
@@ -137,7 +168,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     store_dir = opt_store or Path(".ahs_store")
     provider = opt_provider or "local"
-    embedder, generator = _build_providers(provider, opt_dim, store_dir)
+    embedder, generator = _build_providers(
+        provider,
+        opt_dim,
+        store_dir,
+        embed_model=opt_embed_model,
+        embed_url=opt_embed_url,
+    )
     pipeline = AHSRAGPipeline.open_or_create(
         store_dir,
         embedder=embedder,

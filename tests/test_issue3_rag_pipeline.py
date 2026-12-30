@@ -113,7 +113,8 @@ def test_openai_and_gemini_adapters_via_mock_transport() -> None:
     np.testing.assert_allclose(vecs[1], [0.0, 0.6, 0.8, 0.0], atol=1e-6)
 
     def mock_gemini_embed(url: str, headers: Dict[str, str], payload: bytes) -> Dict[str, object]:
-        assert "key=gm-test" in url
+        assert headers.get("x-goog-api-key") == "gm-test"
+        assert "gm-test" not in url
         req = json.loads(payload.decode("utf-8"))
         assert len(req["requests"]) == 1
         return {"embeddings": [{"values": [3.0, 0.0, 4.0, 0.0]}]}

@@ -94,6 +94,8 @@ def is_dense_neural_embedder(embedder: Embedder) -> bool:
     while hasattr(target, "inner") and id(target) not in seen:
         seen.add(id(target))
         target = getattr(target, "inner")
+    if bool(getattr(target, "is_dense_neural", False)):
+        return True
     return isinstance(target, (OpenAIEmbedder, GeminiEmbedder))
 
 
