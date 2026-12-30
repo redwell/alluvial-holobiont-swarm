@@ -44,6 +44,43 @@ claude mcp add-json ahs '{
 }' -s user
 ```
 
+**With local CPU neural embeddings via Ollama (zero API fees, zero extra Python deps):**
+
+```bash
+# Pull a CPU-friendly multilingual model once (e.g. bge-m3, embeddinggemma, or nomic-embed-text)
+ollama pull bge-m3
+
+claude mcp add-json ahs '{
+  "type": "stdio",
+  "command": "ahs-mcp",
+  "env": {
+    "AHS_STORE": "/absolute/path/to/.ahs_store",
+    "AHS_MODE": "wiki",
+    "AHS_PROVIDER": "ollama",
+    "AHS_EMBED_MODEL": "bge-m3",
+    "AHS_AUTO_SLEEP_EVERY": "20",
+    "AHS_INGEST_ROOT": "/absolute/path/to/your/project/docs"
+  }
+}' -s user
+```
+
+**With in-process CPU ONNX (`fastembed`, no PyTorch, no separate server):**
+
+```bash
+pip install "alluvial-holobiont-swarm[local-embed]"
+claude mcp add-json ahs '{
+  "type": "stdio",
+  "command": "ahs-mcp",
+  "env": {
+    "AHS_STORE": "/absolute/path/to/.ahs_store",
+    "AHS_MODE": "wiki",
+    "AHS_PROVIDER": "fastembed",
+    "AHS_EMBED_MODEL": "intfloat/multilingual-e5-small",
+    "AHS_AUTO_SLEEP_EVERY": "20"
+  }
+}' -s user
+```
+
 **With OpenAI embeddings (`text-embedding-3-small`, still `$0` write-time LLM calls):**
 
 ```bash
@@ -126,7 +163,10 @@ CLI flags take precedence over environment variables (both `ahs-mcp` and `ahs mc
 | CLI Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--store` | `AHS_STORE` | `.ahs_store` | Persistent two-tier Vault + State directory (file-locked against corruption; one active writer per store recommended) |
-| `--provider` | `AHS_PROVIDER` | `local` | `local` (zero-API-key hashing), `openai`, or `gemini` |
+| `--provider` | `AHS_PROVIDER` | `local` | `local` (zero-dep hashing), `ollama`, `openai-compat`, `fastembed` (`onnx`), `hf` (`sentence-transformers`), `openai`, or `gemini` |
+| `--embed-model` | `AHS_EMBED_MODEL` | *(provider default)* | Model name (e.g. `bge-m3`, `embeddinggemma`, `intfloat/multilingual-e5-small`, `cl-nagoya/ruri-v3-70m`) |
+| `--embed-url` | `AHS_EMBED_URL` | *(provider default)* | Endpoint URL for `ollama` or `openai-compat` (LM Studio, llama.cpp, vLLM) |
+| *(header)* | `AHS_EMBED_API_KEY` | *(none)* | Optional Bearer token for authenticated `openai-compat` servers |
 | `--mode` | `AHS_MODE` | `agent` *(new store)* | Preset mode: `agent`, `wiki`, or `strict` |
 | `--dim` | `AHS_DIM` | *(auto)* | Vector dimension (inferred from existing store or provider) |
 | `--auto-sleep-every` | `AHS_AUTO_SLEEP_EVERY` | `0` *(off)* | Auto-run `sleep()` every `N` feedback settlements |

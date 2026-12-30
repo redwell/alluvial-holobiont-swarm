@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import http.client
 import json
 import math
 import os
@@ -20,7 +21,7 @@ import traceback
 from typing import Any, Dict, List, Mapping, Sequence, Set, TextIO
 
 from .chunker import MarkdownChunker
-from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
+from .embeddings import Embedder, canonicalize_provider, resolve_embedder
 from .env import load_dotenv
 from .memory import LivingMemory, RecallResult
 from .presets import VALID_MODES, resolve_mode_profile
@@ -283,7 +284,14 @@ def _parse_int_env(name: str, default: int | None) -> int | None:
         raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
 
 
-def _resolve_server_embedder(provider: str, dim: int | None, store_dir: Path) -> Embedder:
+def _resolve_server_embedder(
+    provider: str,
+    dim: int | None,
+    store_dir: Path,
+    *,
+    embed_model: str | None = None,
+    embed_url: str | None = None,
+) -> Embedder:
     if dim is not None and (not _is_real_int(dim) or dim < 1):
         raise ValueError(f"dim must be an integer >= 1, got {dim!r}")
     resolved_dim = dim
@@ -297,14 +305,13 @@ def _resolve_server_embedder(provider: str, dim: int | None, store_dir: Path) ->
             except (OSError, ValueError, TypeError) as exc:
                 raise ValueError(f"Failed to read store metadata at {store.vault_meta_path}: {exc}") from exc
 
-    key = provider.strip().lower()
-    if key == "local":
-        return LocalHashingEmbedder(dim=resolved_dim or 256)
-    if key == "openai":
-        return OpenAIEmbedder(dim=resolved_dim or 1536)
-    if key == "gemini":
-        return GeminiEmbedder(dim=resolved_dim or 768)
-    raise ValueError(f"Unknown provider: {provider!r}. Expected 'local', 'openai', or 'gemini'.")
+    return resolve_embedder(
+        provider,
+        dim=resolved_dim,
+        model=embed_model,
+        base_url=embed_url,
+        auto_load_dotenv=False,
+    )
 
 
 def _has_hidden_segment(rel_path: Path) -> bool:
@@ -593,11 +600,15 @@ class AHSMCPServer:
         st = self.memory.status()
         total = st["total_cells"]
         compression_pct = round(100.0 * st["dormant_spores"] / total, 2) if total > 0 else 0.0
+        known_dim = getattr(self.memory.embedder, "_dim", None)
+        if known_dim is None:
+            known_dim = self.memory.swarm._dim
         return self._tool_ok(
             {
                 "mode": self.memory.mode,
                 "embedder": type(self.memory.embedder).__name__,
-                "dim": self.memory.embedder.dim,
+                "embed_model": getattr(self.memory.embedder, "model", None),
+                "dim": known_dim,
                 "store_path": str(self.memory.store.root_dir) if self.memory.store is not None else None,
                 "ingest_root": str(self.ingest_root) if self.ingest_root is not None else None,
                 "auto_save": self.memory.auto_save,
@@ -804,7 +815,16 @@ class AHSMCPServer:
 
             try:
                 tool_res = handler(tool_args)
-            except (ValueError, TypeError, OverflowError, FileNotFoundError, OSError) as exc:
+            except (
+                ValueError,
+                TypeError,
+                OverflowError,
+                FileNotFoundError,
+                OSError,
+                RuntimeError,
+                ImportError,
+                http.client.HTTPException,
+            ) as exc:
                 tool_res = _tool_error(str(exc))
             except Exception:  # pragma: no cover - defensive server boundary
                 traceback.print_exc(file=sys.stderr)
@@ -896,9 +916,24 @@ def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        choices=("local", "openai", "gemini"),
+        type=canonicalize_provider,
         default=None,
-        help="Embedding provider (env: AHS_PROVIDER, default: local)",
+        help=(
+            "Embedding provider: local, openai, gemini, ollama, openai-compat, fastembed (onnx), or hf "
+            "(sentence-transformers) (env: AHS_PROVIDER, default: local)"
+        ),
+    )
+    parser.add_argument(
+        "--embed-model",
+        type=str,
+        default=None,
+        help="Optional embedding model name (env: AHS_EMBED_MODEL; e.g. bge-m3, intfloat/multilingual-e5-small, cl-nagoya/ruri-v3-70m)",
+    )
+    parser.add_argument(
+        "--embed-url",
+        type=str,
+        default=None,
+        help="Optional HTTP endpoint URL for ollama or openai-compat providers (env: AHS_EMBED_URL)",
     )
     parser.add_argument(
         "--mode",
@@ -950,7 +985,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("Store path must not be empty")
         store_dir = Path(store_str)
 
-        provider = args.provider if args.provider is not None else (_get_env_str("AHS_PROVIDER") or "local")
+        env_provider_raw = _get_env_str("AHS_PROVIDER")
+        env_provider = canonicalize_provider(env_provider_raw) if env_provider_raw is not None else None
+        provider = args.provider if args.provider is not None else (env_provider or "local")
+        # If CLI --provider switches away from AHS_PROVIDER, do not inherit stale provider-specific env vars
+        provider_switched = (
+            args.provider is not None and env_provider is not None and args.provider != env_provider
+        )
+        embed_model = (
+            args.embed_model
+            if args.embed_model is not None
+            else (None if provider_switched else _get_env_str("AHS_EMBED_MODEL"))
+        )
+        embed_url = (
+            args.embed_url
+            if args.embed_url is not None
+            else (None if provider_switched else _get_env_str("AHS_EMBED_URL"))
+        )
         mode = args.mode if args.mode is not None else _get_env_str("AHS_MODE")
         if mode is not None:
             mode = resolve_mode_profile(mode).name
@@ -964,7 +1015,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         ingest_root_raw = args.ingest_root if args.ingest_root is not None else _get_env_str("AHS_INGEST_ROOT")
         ingest_root = Path(ingest_root_raw) if ingest_root_raw is not None else None
 
-        embedder = _resolve_server_embedder(provider, dim, store_dir)
+        embedder = _resolve_server_embedder(
+            provider,
+            dim,
+            store_dir,
+            embed_model=embed_model,
+            embed_url=embed_url,
+        )
         memory = LivingMemory.open(
             store_dir,
             embedder=embedder,

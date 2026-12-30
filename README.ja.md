@@ -46,7 +46,7 @@ API キー不要・ローカル完結で今すぐ試せます：
 ```python
 from ahs import LivingMemory  # 別名: AgentMemory
 
-mem = LivingMemory()  # 用途別モード: LivingMemory(mode="wiki" | "strict", embedder="openai")
+mem = LivingMemory()  # ローカルCPUモデルも対応: LivingMemory(mode="wiki", embedder="ollama" | "fastembed" | "hf" | "openai")
 mem.remember("API レート制限 v1: 毎分 60 リクエスト。", memory_id="rate_v1")
 mem.remember("API レート制限 v2（v1 を置換）: 毎分 300 リクエスト。", memory_id="rate_v2")
 hits = mem.recall("現在の API レート制限は？")
@@ -75,7 +75,7 @@ export OPENAI_API_KEY="sk-..."
 uv run python examples/agent_memory_openai.py
 ```
 
-オプション extras: `pip install -e ".[dev]"`（テスト・ビルド）、`".[rerank]"`（Cross-Encoder リランカー）、`".[bench]"`（オープンウェイト GPU ベンチマーク）。
+オプション extras: `pip install -e ".[local-embed]"`（PyTorch 不要の CPU ONNX 推論 `fastembed`）、`".[hf]"`（日本語 `cl-nagoya/ruri-v3-70m`/`310m` 等の `sentence-transformers`）、`".[dev]"`（テスト・ビルド）、`".[rerank]"`（Cross-Encoder リランカー）、`".[bench]"`（オープンウェイト GPU ベンチマーク）。`ollama`・`openai-compat`（LM Studio / llama.cpp / vLLM）・`openai`・`gemini` は **追加依存ゼロ（標準ライブラリのみ）** で動作します。
 
 ### CLI（`ahs`）＆ AI コーディングツール向けゼロ依存 MCP サーバー（`ahs-mcp`）
 

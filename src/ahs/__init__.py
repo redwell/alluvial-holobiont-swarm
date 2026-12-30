@@ -2,11 +2,18 @@
 
 from .chunker import MarkdownChunker, TextChunk
 from .embeddings import (
+    VALID_EMBEDDER_PROVIDERS,
     CallbackEmbedder,
     Embedder,
+    FastEmbedEmbedder,
     GeminiEmbedder,
     LocalHashingEmbedder,
+    OllamaEmbedder,
+    OpenAICompatEmbedder,
     OpenAIEmbedder,
+    SentenceTransformerEmbedder,
+    infer_model_prefixes,
+    resolve_embedder,
 )
 from .index import ExactNumPySporeIndex, SporeIndex
 from .llm import (
@@ -24,7 +31,7 @@ from .presets import MODE_PROFILES, VALID_MODES, MemoryMode, ModeProfile, resolv
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "AHSMCPServer",
@@ -37,6 +44,7 @@ __all__ = [
     "Embedder",
     "ExactNumPySporeIndex",
     "ExtractiveCitationGenerator",
+    "FastEmbedEmbedder",
     "GeminiChatGenerator",
     "GeminiEmbedder",
     "KnowledgeCell",
@@ -48,17 +56,23 @@ __all__ = [
     "MemoryHit",
     "MemoryMode",
     "ModeProfile",
+    "OllamaEmbedder",
     "OpenAIChatGenerator",
+    "OpenAICompatEmbedder",
     "OpenAIEmbedder",
     "QueryHopProposal",
     "QueryPulse",
     "QueryTrace",
     "RAGResponse",
     "RecallResult",
+    "SentenceTransformerEmbedder",
     "SporeIndex",
     "SwarmSnapshotStore",
     "TextChunk",
+    "VALID_EMBEDDER_PROVIDERS",
     "VALID_MODES",
+    "infer_model_prefixes",
+    "resolve_embedder",
     "resolve_mode_profile",
     "__version__",
 ]

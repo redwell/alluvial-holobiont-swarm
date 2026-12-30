@@ -43,7 +43,7 @@ Works completely offline out of the box (no API keys required):
 ```python
 from ahs import LivingMemory  # alias: AgentMemory
 
-mem = LivingMemory()  # or LivingMemory(mode="wiki" | "strict", embedder="openai")
+mem = LivingMemory()  # or LivingMemory(mode="wiki", embedder="ollama" | "fastembed" | "hf" | "openai")
 mem.remember("API rate limit v1: 60 req/min.", memory_id="rate_v1")
 mem.remember("API rate limit v2 (supersedes v1): 300 req/min.", memory_id="rate_v2")
 hits = mem.recall("What is the current API rate limit?")
@@ -72,7 +72,7 @@ export OPENAI_API_KEY="sk-..."
 uv run python examples/agent_memory_openai.py
 ```
 
-Optional extras: `pip install -e ".[dev]"` (tests & wheel build), `".[rerank]"` (cross-encoder rerankers), `".[bench]"` (open-weight GPU benchmarks).
+Optional extras: `pip install -e ".[local-embed]"` (PyTorch-free CPU ONNX via `fastembed`), `".[hf]"` (HuggingFace `sentence-transformers`, e.g. Japanese `cl-nagoya/ruri-v3-70m`/`310m`), `".[dev]"` (tests & wheel build), `".[rerank]"` (cross-encoder rerankers), `".[bench]"` (open-weight GPU benchmarks). `ollama`, `openai-compat` (LM Studio / llama.cpp / vLLM), `openai`, and `gemini` all work with **zero extra Python dependencies**.
 
 ### CLI (`ahs`) & Zero-Dependency MCP Server (`ahs-mcp`)
 
