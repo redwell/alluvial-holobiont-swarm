@@ -131,7 +131,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "adopted_ids": {
                     "description": (
                         "List of helpful `memory_id`s (or `origin_id`s) actually used in the answer, "
-                        "or an object mapping `{memory_id: weight}` in [0.0, 2.0]. Pass `[]` if none helped."
+                        "or an object mapping `{memory_id: weight}` in [0.0, 2.0]. Pass `[]` to reject "
+                        "all candidates (applies strikes), or set `dismiss: true` for no-signal cleanup."
                     ),
                     "anyOf": [
                         {"type": "array", "items": {"type": "string"}},
@@ -150,8 +151,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "Optional override for unchosen-candidate energy penalty (>= 0.0).",
                     "minimum": 0.0,
                 },
+                "dismiss": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, discard this pending `recall_id` with zero feedback signal "
+                        "(no reward, no penalty, no strikes). Useful for test/aborted recalls."
+                    ),
+                },
             },
-            "required": ["recall_id", "adopted_ids"],
+            "required": ["recall_id"],
             "additionalProperties": False,
         },
     },
@@ -177,8 +185,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "status",
         "description": (
-            "Return current AHS memory health: active preset mode, active cells, dormant archive spores, "
-            "compression percentage, specialized clones, mycelial shortcuts, and pending feedback traces."
+            "Return current AHS memory health: active preset mode, active cells, dormant & quarantined "
+            "archive spores, compression percentage, specialized clones, mycelial shortcuts, and pending feedback traces."
         ),
         "inputSchema": {
             "type": "object",
@@ -501,13 +509,41 @@ class AHSMCPServer:
         )
 
     def _tool_feedback(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"recall_id", "adopted_ids", "rejection_penalty"})
+        extra_err = _check_allowed_keys(args, {"recall_id", "adopted_ids", "rejection_penalty", "dismiss"})
         if extra_err:
             return _tool_error(extra_err)
         recall_id = args.get("recall_id")
         if not isinstance(recall_id, str) or not recall_id.strip():
             return _tool_error("`recall_id` must be a non-empty string.")
         recall_id = recall_id.strip()
+
+        dismiss = args.get("dismiss", False)
+        if not isinstance(dismiss, bool):
+            return _tool_error("`dismiss` must be a boolean.")
+        if dismiss:
+            if "adopted_ids" in args:
+                raw_adopted = args.get("adopted_ids")
+                if raw_adopted != [] and raw_adopted != {}:
+                    return _tool_error("`dismiss: true` cannot be combined with non-empty or null `adopted_ids`.")
+            if args.get("rejection_penalty") is not None:
+                return _tool_error("`dismiss: true` cannot be combined with `rejection_penalty`.")
+            if not self.memory.dismiss_trace(recall_id):
+                return _tool_error(
+                    f"Unknown or already-settled recall_id {recall_id!r}. "
+                    "Call `recall` first (with read_only=false) to obtain a fresh `recall_id`."
+                )
+            return self._tool_ok(
+                {
+                    "recall_id": recall_id,
+                    "dismissed": True,
+                    "pending_recall_traces": self.memory.pending_trace_count(),
+                    "status": self.memory.status(),
+                }
+            )
+
+        if "adopted_ids" not in args:
+            return _tool_error("`adopted_ids` is required unless `dismiss` is true.")
+
         result = self.memory.get_pending_trace(recall_id)
         if result is None:
             return _tool_error(

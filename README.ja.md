@@ -95,7 +95,7 @@ claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":
 
 Cursor / Codex / Antigravity 向けの `mcpServers` JSON、OpenAI Embedding 連携、`AHS_INGEST_ROOT` サンドボックス設定、`CLAUDE.md` / `AGENTS.md` 用ルール例は **[docs/mcp.md](docs/mcp.md)** を参照してください。
 
-### ワンショット CLI として使う（`v0.8.0` プロセス跨ぎ `recall_id` 永続化）
+### ワンショット CLI として使う（`v0.9.0` プロセス跨ぎ `recall_id` ＆ 運用コマンド）
 
 常駐 MCP サーバーだけでなく、自作エージェントやシェルスクリプト・cron からも 1 コマンドずつ使えます。未精算の `recall_id` はストア内（`state/pending_traces.npz`）にアトミック永続化されるため、**別プロセスからの `feedback` 精算や MCP サーバー再起動跨ぎ**にも対応します：
 
@@ -105,6 +105,8 @@ export AHS_STORE=./my_mem AHS_PROVIDER=fastembed
 ahs remember "API v2 のレート制限は 300 req/min。" --id rate_v2
 ahs recall "APIのレート制限は？" --json          # recall_id: rc_... を発行
 ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2   # 高速精算（モデル再ロード不要）
+ahs feedback rc_test123456 --dismiss             # 無信号でトレース破棄（ペナルティなし）
+ahs list --state quarantined && ahs revive mem_0001
 ahs sleep && ahs status
 ```
 

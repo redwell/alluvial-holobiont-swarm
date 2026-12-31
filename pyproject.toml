@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "alluvial-holobiont-swarm"
-version = "0.8.1"
+version = "0.9.0"
 description = "Self-evolving, zero-write-LLM agent memory and dynamic RAG engine powered by alluvial swarm intelligence and immune homeostasis."
 readme = "README.md"
 license = "MIT"
