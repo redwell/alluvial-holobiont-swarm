@@ -32,12 +32,13 @@ SERVER_NAME = "alluvial-holobiont-swarm"
 SERVER_INSTRUCTIONS = (
     "Alluvial Holobiont Swarm (AHS) is a self-cleaning long-term memory engine with zero write-time LLM cost. "
     "Workflow: (1) Call `recall` before answering project, preference, or evolving-fact questions "
-    "(use `read_only: true` for test/debug probes). "
+    "(use `read_only: true` for test/debug probes, and optional ISO-8601 `since`/`until` bounds for date windows). "
     "(2) After answering, call `feedback` with `recall_id` and the exact `memory_id`s you cited "
     "(pass `adopted_ids: []` ONLY when recalled candidates were genuinely wrong/outdated; "
     "pass `dismiss: true` to discard a trace with zero penalty). "
     "(3) Call `remember` to record new facts (pass `dedupe_threshold: 0.95` to avoid duplicates, or "
-    "`supersede_id` to atomically replace an outdated memory with a new revision)."
+    "`supersede_id` / `supersede_ids` to atomically replace outdated memories with a new revision). "
+    "(4) Use `list` to inspect stored memories by lifecycle state/date window and `retire` to archive obsolete duplicates."
 )
 
 # Standard JSON-RPC 2.0 error codes
@@ -55,6 +56,12 @@ DEFAULT_MAX_CHUNKS = 1_000
 DEFAULT_MAX_LINE_BYTES = 10_485_760  # 10 MiB max JSON-RPC line
 MAX_DT = 1_000_000.0
 MIN_INITIAL_ENERGY = 1e-5
+MAX_BATCH_IDS = 50
+DEFAULT_LIST_LIMIT = 50
+MAX_LIST_LIMIT = 200
+MAX_LIST_OFFSET = 1_000_000
+DEFAULT_LIST_CONTENT_CHARS = 500
+MAX_LIST_CONTENT_CHARS = 8_000
 SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
     {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".ahs_store"}
 )
@@ -110,6 +117,16 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "updated revision under a new `memory_id`."
                     ),
                 },
+                "supersede_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_IDS,
+                    "description": (
+                        "Optional list of 1..50 existing `memory_id`s to atomically retire/quarantine while "
+                        "consolidating them into this updated memory (mutually exclusive with `supersede_id` and `dedupe_threshold`)."
+                    ),
+                },
             },
             "required": ["content"],
             "additionalProperties": False,
@@ -138,6 +155,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "read_only": {
                     "type": "boolean",
                     "description": "If true, inspect memories without mutating swarm state (no feedback token).",
+                },
+                "since": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 lower bound on `created_at` (bare YYYY-MM-DD uses UTC 00:00:00Z).",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 upper bound on `created_at` (bare YYYY-MM-DD uses UTC 23:59:59.999999Z).",
                 },
             },
             "required": ["query"],
@@ -255,6 +280,87 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list",
+        "description": (
+            "Inspect stored memories filtered by lifecycle state (`all`, `active`, `spores`, `dormant`, "
+            "`quarantined`) and optional ISO-8601 `since`/`until` timestamps, with bounded pagination."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "enum": ["all", "active", "spores", "dormant", "quarantined"],
+                    "description": "Lifecycle filter (default 'all').",
+                },
+                "since": {
+                    "type": "string",
+                    "description": "Include memories with created_at >= ISO-8601 date/datetime (bare YYYY-MM-DD uses UTC 00:00:00Z).",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "Include memories with created_at <= ISO-8601 date/datetime (bare YYYY-MM-DD uses UTC 23:59:59.999999Z).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_LIST_LIMIT,
+                    "description": f"Maximum memories to return per page in [1, {MAX_LIST_LIMIT}] (default {DEFAULT_LIST_LIMIT}).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_LIST_OFFSET,
+                    "description": "0-based pagination offset (default 0).",
+                },
+                "max_content_chars": {
+                    "type": "integer",
+                    "minimum": 32,
+                    "maximum": MAX_LIST_CONTENT_CHARS,
+                    "description": (
+                        f"Truncate each memory's `content` preview at this character limit in [32, {MAX_LIST_CONTENT_CHARS}] "
+                        f"(default {DEFAULT_LIST_CONTENT_CHARS})."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "retire",
+        "description": (
+            "Atomically retire one or more obsolete or duplicate memories to the cold SPORE archive "
+            "(quarantined by default so they do not auto-wake; raw origins remain safely preserved in Vault)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {
+                    "type": "string",
+                    "description": "Single existing `memory_id` to retire (mutually exclusive with `memory_ids`).",
+                },
+                "memory_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_IDS,
+                    "description": (
+                        f"Non-empty list of 1..{MAX_BATCH_IDS} `memory_id`s to retire atomically "
+                        "(mutually exclusive with `memory_id`)."
+                    ),
+                },
+                "quarantine": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (default), quarantine retired cells (`rejection_count >= 3`) so they stay retired; "
+                        "if false, archive as wakeable dormant spores."
+                    ),
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -472,6 +578,7 @@ class AHSMCPServer:
                 "dedupe_threshold",
                 "dedupe_include_retired",
                 "supersede_id",
+                "supersede_ids",
             },
         )
         if extra_err:
@@ -510,6 +617,9 @@ class AHSMCPServer:
             return _tool_error("`dedupe_include_retired: true` requires `dedupe_threshold`.")
 
         supersede_id = args.get("supersede_id")
+        supersede_ids = args.get("supersede_ids")
+        if supersede_id is not None and supersede_ids is not None:
+            return _tool_error("`supersede_id` and `supersede_ids` are mutually exclusive.")
         if supersede_id is not None:
             if not isinstance(supersede_id, str) or not supersede_id.strip():
                 return _tool_error("`supersede_id` must be a non-empty string when provided.")
@@ -518,6 +628,34 @@ class AHSMCPServer:
             try:
                 sup_res = self.memory.supersede(
                     supersede_id,
+                    content,
+                    new_memory_id=memory_id,
+                    initial_energy=float(initial_energy),
+                    created_at=created_at,
+                )
+            except KeyError as exc:
+                return _tool_error(exc.args[0] if exc.args else str(exc))
+            return self._tool_ok(sup_res)
+
+        if supersede_ids is not None:
+            if not isinstance(supersede_ids, list) or not (1 <= len(supersede_ids) <= MAX_BATCH_IDS):
+                return _tool_error(
+                    f"`supersede_ids` must be a non-empty list of 1..{MAX_BATCH_IDS} memory_id strings."
+                )
+            for sid in supersede_ids:
+                if not isinstance(sid, str) or not sid.strip():
+                    return _tool_error("Every element of `supersede_ids` must be a non-empty string.")
+                if sid != sid.strip():
+                    return _tool_error("Elements of `supersede_ids` must not have leading or trailing whitespace.")
+                if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in sid):
+                    return _tool_error("Elements of `supersede_ids` must not contain control characters or null bytes.")
+            if dedupe_threshold is not None or dedupe_include_retired:
+                return _tool_error(
+                    "`supersede_ids` cannot be combined with `dedupe_threshold` / `dedupe_include_retired`."
+                )
+            try:
+                sup_res = self.memory.supersede(
+                    supersede_ids,
                     content,
                     new_memory_id=memory_id,
                     initial_energy=float(initial_energy),
@@ -552,7 +690,7 @@ class AHSMCPServer:
         return self._tool_ok(resp)
 
     def _tool_recall(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only"})
+        extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only", "since", "until"})
         if extra_err:
             return _tool_error(extra_err)
         query = args.get("query")
@@ -568,8 +706,14 @@ class AHSMCPServer:
         read_only = args.get("read_only", False)
         if not isinstance(read_only, bool):
             return _tool_error("`read_only` must be a boolean.")
+        since = args.get("since")
+        if since is not None and not isinstance(since, str):
+            return _tool_error("`since` must be a string when provided.")
+        until = args.get("until")
+        if until is not None and not isinstance(until, str):
+            return _tool_error("`until` must be a string when provided.")
 
-        result = self.memory.recall(query, top_k=top_k, read_only=read_only)
+        result = self.memory.recall(query, top_k=top_k, read_only=read_only, since=since, until=until)
         recall_id: str | None = result.recall_id if (not read_only and len(result) > 0) else None
 
         memories = [
@@ -590,6 +734,8 @@ class AHSMCPServer:
                 "recall_id": recall_id,
                 "query": query,
                 "read_only": read_only,
+                "since": result.since,
+                "until": result.until,
                 "count": len(memories),
                 "memories": memories,
                 "formatted_context": result.format_context(),
@@ -870,6 +1016,107 @@ class AHSMCPServer:
             }
         )
 
+    def _tool_list(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"state", "since", "until", "limit", "offset", "max_content_chars"})
+        if extra_err:
+            return _tool_error(extra_err)
+        state = args.get("state", "all")
+        if not isinstance(state, str) or state.strip().lower() not in (
+            "all",
+            "active",
+            "spores",
+            "dormant",
+            "quarantined",
+        ):
+            return _tool_error("`state` must be one of 'all', 'active', 'spores', 'dormant', 'quarantined'.")
+        since = args.get("since")
+        if since is not None and not isinstance(since, str):
+            return _tool_error("`since` must be a string when provided.")
+        until = args.get("until")
+        if until is not None and not isinstance(until, str):
+            return _tool_error("`until` must be a string when provided.")
+        limit = args.get("limit", DEFAULT_LIST_LIMIT)
+        if not _is_real_int(limit) or not (1 <= limit <= MAX_LIST_LIMIT):
+            return _tool_error(f"`limit` must be an integer in [1, {MAX_LIST_LIMIT}].")
+        offset = args.get("offset", 0)
+        if not _is_real_int(offset) or not (0 <= offset <= MAX_LIST_OFFSET):
+            return _tool_error(f"`offset` must be an integer in [0, {MAX_LIST_OFFSET}].")
+        max_content_chars = args.get("max_content_chars", DEFAULT_LIST_CONTENT_CHARS)
+        if not _is_real_int(max_content_chars) or not (32 <= max_content_chars <= MAX_LIST_CONTENT_CHARS):
+            return _tool_error(f"`max_content_chars` must be an integer in [32, {MAX_LIST_CONTENT_CHARS}].")
+
+        rows = self.memory.list_memories(state=state, since=since, until=until)
+        page = rows[offset : offset + limit]
+        memories_out: List[Dict[str, Any]] = []
+        for row in page:
+            item = dict(row)
+            raw_content = str(item.get("content", ""))
+            if len(raw_content) > max_content_chars:
+                item["content"] = raw_content[: max_content_chars - 3] + "..."
+                item["content_truncated"] = True
+            else:
+                item["content_truncated"] = False
+            memories_out.append(item)
+
+        return self._tool_ok(
+            {
+                "mode": self.memory.mode,
+                "state_filter": state.strip().lower(),
+                "since": since.strip() if isinstance(since, str) else None,
+                "until": until.strip() if isinstance(until, str) else None,
+                "total_matching": len(rows),
+                "offset": offset,
+                "limit": limit,
+                "has_more": (offset + len(memories_out)) < len(rows),
+                "count": len(memories_out),
+                "memories": memories_out,
+            }
+        )
+
+    def _tool_retire(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        extra_err = _check_allowed_keys(args, {"memory_id", "memory_ids", "quarantine"})
+        if extra_err:
+            return _tool_error(extra_err)
+        single_id = args.get("memory_id")
+        batch_ids = args.get("memory_ids")
+        if (single_id is None and batch_ids is None) or (single_id is not None and batch_ids is not None):
+            return _tool_error("Provide exactly one of `memory_id` or `memory_ids`.")
+
+        if single_id is not None:
+            if not isinstance(single_id, str) or not single_id.strip():
+                return _tool_error("`memory_id` must be a non-empty string.")
+            target_ids = [single_id]
+        else:
+            if not isinstance(batch_ids, list) or not (1 <= len(batch_ids) <= MAX_BATCH_IDS):
+                return _tool_error(f"`memory_ids` must be a non-empty list of 1..{MAX_BATCH_IDS} strings.")
+            target_ids = batch_ids
+
+        for tid in target_ids:
+            if not isinstance(tid, str) or not tid.strip():
+                return _tool_error("Every memory ID must be a non-empty string.")
+            if tid != tid.strip():
+                return _tool_error("Memory IDs must not have leading or trailing whitespace.")
+            if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in tid):
+                return _tool_error("Memory IDs must not contain control characters or null bytes.")
+
+        quarantine = args.get("quarantine", True)
+        if not isinstance(quarantine, bool):
+            return _tool_error("`quarantine` must be a boolean.")
+
+        try:
+            retired = self.memory.retire_many(target_ids, quarantine=quarantine)
+        except KeyError as exc:
+            return _tool_error(exc.args[0] if exc.args else str(exc))
+
+        return self._tool_ok(
+            {
+                "retired": retired,
+                "count": len(retired),
+                "mode": self.memory.mode,
+                "status": self.memory.status(),
+            }
+        )
+
     def _handle_single_message(self, message: Any) -> Dict[str, Any] | None:
         if not isinstance(message, Mapping):
             return _jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC message must be an object")
@@ -937,6 +1184,8 @@ class AHSMCPServer:
                 "sleep": self._tool_sleep,
                 "status": self._tool_status,
                 "ingest_file": self._tool_ingest_file,
+                "list": self._tool_list,
+                "retire": self._tool_retire,
             }
             handler = handlers.get(tool_name)
             if handler is None:

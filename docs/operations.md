@@ -39,16 +39,17 @@ Best for **Claude Code, Cursor, Codex, VS Code, Antigravity**.
 ```markdown
 ## Long-Term Memory Rules (AHS MCP)
 
-1. **Recall before answering**: Before answering questions about project architecture, conventions, past decisions, or user preferences, call `recall(query=...)`.
+1. **Recall before answering**: Before answering questions about project architecture, conventions, past decisions, or user preferences, call `recall(query=...)` (optionally narrow to a recent window with ISO-8601 `since`/`until`).
    - For debug/verification probes where you do NOT intend to answer the user, ALWAYS pass `read_only: true`.
 2. **Close the feedback loop accurately**:
    - After answering, call `feedback(recall_id=..., adopted_ids=[...])` with ONLY the exact `memory_id`s you actually relied on.
    - Pass `adopted_ids: []` **ONLY** when the recalled candidates were genuinely wrong, outdated, or unhelpful (this applies strikes and quarantines bad memories after 3 strikes).
    - If you aborted a task or ran a probe by mistake, call `feedback(recall_id=..., dismiss=true)` to discard the trace with **zero penalty**.
-3. **Writing & updating facts**:
+3. **Writing, updating & curating facts**:
    - Store one atomic fact/decision per `remember()` call (include dates/versions when relevant via `created_at` or in text).
    - Pass `dedupe_threshold: 0.95` when recording recurring observations to avoid duplicates.
-   - When a known rule or fact changes and you know the old `memory_id`, call `remember(content=..., supersede_id="<old_id>")` to atomically replace the old version instead of leaving duplicates.
+   - When a known rule or fact changes and you know the old ID(s), call `remember(content=..., supersede_id="<old_id>")` (or `supersede_ids: ["<id1>", "<id2>"]` to consolidate multiple duplicates) to atomically replace the old version(s).
+   - Use `list(state=..., since=..., until=...)` to inspect memories and `retire(memory_id=...)` / `retire(memory_ids=[...])` to archive obsolete duplicates without deleting Vault origins.
 ```
 
 ---
@@ -59,8 +60,9 @@ Best for **scheduled briefing bots, research assistants, personal portfolio agen
 
 ### Key Operational Rules
 - Export `AHS_STORE` and `AHS_PROVIDER` once in the agent environment.
-- Prefer **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines, skips near-identical duplicates, and prevents re-ingesting already-superseded old items.
-- Use **`ahs supersede <old_id> "<new fact>" --json`** whenever a follow-up or short addendum explicitly updates an existing memory (retires the old ID immediately without waiting for 6 feedback cycles; note that appending a short note to a long text has cosine `> 0.99` and would be skipped by `--dedupe`, so always use `supersede` for edits/addenda). If both old and new versions are already saved, simply call `ahs retire <old_id>`.
+- Prefer **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines, skips near-identical duplicates, prevents re-ingesting already-superseded old items, and reports per-line `items` (`dedupe_exact`, `dedupe_similarity`, `lifecycle`) plus near-dedupe `ahs supersede` hints.
+- Use **`ahs supersede <old_id> "<new fact>" --json`** (with repeatable **`--also-retire <dup_id>`** to retire duplicate copies in the same transaction) whenever a follow-up or short addendum explicitly updates an existing memory. If both old and new versions are already saved, simply call `ahs retire <old_id>`.
+- Use **`ahs recall "<query>" --since YYYY-MM-DD --until YYYY-MM-DD`** to deterministically restrict search (and spore germination) to a specific date window without distorting immune feedback.
 - Use **`ahs recall ... --read-only`** for automated tests/health checks.
 - **Never clean up leftover test traces with `--none`!** Use **`ahs feedback <rid> --dismiss`** or **`ahs trace clear`** (zero signal, zero strikes).
 - Run **`ahs sleep --json`** on a periodic schedule (e.g. daily/weekly cron). Note: `feedback`, `sleep`, `status`, `list`, `trace`, `revive`, and `retire` all run in fast-path (`~50–100 ms`) without loading the embedding model.

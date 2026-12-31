@@ -38,16 +38,17 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ```markdown
 ## 長期記憶の運用ルール（AHS MCP）
 
-1. **回答前に必ず検索する**：設計方針・規約・過去の決定・ユーザー設定を答える前に `recall(query=...)` を呼ぶこと。
+1. **回答前に必ず検索する**：設計方針・規約・過去の決定・ユーザー設定を答える前に `recall(query=...)` を呼ぶこと（直近の期間に絞りたい場合は ISO-8601 の `since` / `until` を併用可）。
    - 動作確認やテスト目的の検索では、必ず `read_only: true` を付けること。
 2. **フィードバックの使い分けを厳守する**：
    - 回答後、実際に根拠として使った `memory_id` だけを `feedback(recall_id=..., adopted_ids=[...])` で報告すること。
    - `adopted_ids: []` は **返ってきた候補が本当に間違い・古い情報だった時だけ** 使うこと（ペナルティが入り、3回で隔離される）。
    - テストや中断でトレースを片付けたい時は、必ず `feedback(recall_id=..., dismiss=true)` を使うこと（無信号・ペナルティなし）。
-3. **記憶の追加と更新**：
+3. **記憶の追加・更新・整理**：
    - 1 回の `remember()` には 1 つの独立した事実・ルールを入れること（日付やバージョンを明記し、必要なら `created_at` を渡す）。
    - 重複登録を防ぐため、定常的な記録には `dedupe_threshold: 0.95` を付けること。
-   - 既存の記憶（`<old_id>`）の内容が改訂された場合は、`remember(content=..., supersede_id="<old_id>")` で古い記憶を原子的に置き換えること。
+   - 既存の記憶（`<old_id>`）の内容が改訂された場合は、`remember(content=..., supersede_id="<old_id>")`（重複が複数ある場合は `supersede_ids: ["<id1>", "<id2>"]`）で原子的に置き換えること。
+   - ストアの確認には `list(state=..., since=..., until=...)`、不要な重複の整理には `retire(memory_id=...)` / `retire(memory_ids=[...])` を使うこと。
 ```
 
 ---
@@ -58,8 +59,9 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 
 ### 運用のコツ
 - 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す。
-- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** を使うと、ONNX モデルの起動が **1 回だけ** で済み、重複だけでなく「すでに置換・隔離済みの古い記事の再投入」も自動で弾けます。
-- 続報や短い追記で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`** を使います（長い本文に短い追記を足すとコサイン類似度が 0.99 超になり `--dedupe` で重複扱いになるため、改訂・追記は常に `supersede` を使用。新旧どちらも既に保存済みなら古い方を `ahs retire <old_id>` するだけで OK）。
+- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** を使うと、ONNX モデルの起動が **1 回だけ** で済み、重複・置換済み再投入の防止に加えて、行ごとの `items`（`dedupe_exact` / `dedupe_similarity` / `lifecycle`）や近似重複時の `ahs supersede` 案内も返ります。
+- 続報や短い追記で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`**（別 ID の複製も同時に退避したい時は **`--also-retire <dup_id>`** を併用）を使います。新旧どちらも既に保存済みなら古い方を `ahs retire <old_id>` するだけで OK です。
+- 期間を絞って最新記事だけ検索したい時は **`ahs recall "<質問>" --since YYYY-MM-DD --until YYYY-MM-DD`** を使います（Active 検索・Spore 発芽の両方を決定的に絞り込み、範囲外の記憶に Gause ペナルティを与えません）。
 - **テスト検索には必ず `--read-only` を付ける。**
 - **溜まったトレースの片付けに `--none` は絶対に使わない！** 必ず **`ahs feedback <rid> --dismiss`** または **`ahs trace clear`** を使う（無信号・ストライク 0）。
 - `feedback` / `sleep` / `status` / `list` / `trace` / `revive` / `retire` はすべて **モデル起動なしの高速パス（~50〜100 ms）** で動作します。

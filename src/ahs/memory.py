@@ -21,7 +21,18 @@ import numpy as np
 
 from .embeddings import Embedder, resolve_embedder
 from .index import SporeIndex
-from .models import CellState, QueryHopProposal, QueryPulse, QueryTrace
+from .models import (
+    CellState,
+    QueryHopProposal,
+    QueryPulse,
+    QueryTrace,
+    _ISO_DATE_OR_DATETIME_RE,
+    _cell_matches_temporal_bounds,
+    _has_control_chars,
+    _parse_iso_timestamp,
+    _parse_temporal_bounds,
+    _validate_iso_timestamp,
+)
 from .pipeline import _default_swarm_for_embedder
 from .presets import MemoryMode, has_inprocess_threadpool, resolve_mode_profile
 from .storage import SwarmSnapshotStore
@@ -54,14 +65,6 @@ class MemoryHit:
 
 
 _MIN_INITIAL_ENERGY: float = 1e-5
-_ISO_DATE_OR_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$"
-)
-
-
-def _has_control_chars(text: str) -> bool:
-    """Return True if `text` contains ASCII C0 (0x00-0x1F), DEL (0x7F), or C1 (0x80-0x9F) control chars."""
-    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
 
 
 def _has_meaningful_token(text: str) -> bool:
@@ -81,41 +84,6 @@ def _validate_content(content: object, *, label: str = "Memory content") -> str:
             f"{label} must contain at least one letter or digit (punctuation/symbol-only memories are rejected)"
         )
     return content
-
-
-def _parse_iso_timestamp(ts: str, *, end_of_day: bool = False) -> datetime:
-    """Parse a validated ISO-8601 date (`YYYY-MM-DD`) or datetime string into timezone-aware UTC datetime."""
-    try:
-        if len(ts) == 10:
-            dt = datetime.fromisoformat(ts)
-            if end_of_day:
-                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
-            return dt.replace(tzinfo=timezone.utc)
-        dt = datetime.fromisoformat(ts)
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (ValueError, OverflowError) as exc:
-        raise ValueError(f"Invalid or out-of-range ISO-8601 timestamp: {ts!r}") from exc
-
-
-def _validate_iso_timestamp(value: object, *, field_name: str = "created_at") -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"{field_name} must be a str, got {type(value).__name__}")
-    ts = value.strip()
-    if not ts or len(ts) > 64 or _has_control_chars(ts):
-        raise ValueError(f"{field_name} must be a non-empty ISO-8601 string (<= 64 chars) with no control characters")
-    if not _ISO_DATE_OR_DATETIME_RE.match(ts):
-        raise ValueError(
-            f"{field_name} must be a valid ISO-8601 date or datetime (e.g. '2026-12-31' or '2026-12-31T09:00:00Z'), got {value!r}"
-        )
-    try:
-        _parse_iso_timestamp(ts)
-    except (ValueError, OverflowError) as exc:
-        raise ValueError(
-            f"{field_name} is not a valid calendar ISO-8601 date/datetime: {value!r}"
-        ) from exc
-    return ts
 
 
 def _validate_created_at(created_at: object | None) -> str:
@@ -187,6 +155,8 @@ class RecallResult:
     trace: QueryTrace
     read_only: bool = False
     recall_id: str | None = None
+    since: str | None = None
+    until: str | None = None
     _persisted: bool = field(default=False, repr=False, compare=False)
     _dismissed: bool = field(default=False, repr=False, compare=False)
 
@@ -299,6 +269,7 @@ class LivingMemory:
         self.last_remember_dedupe_exact: bool = False
         self.last_remember_dedupe_similarity: float | None = None
         self.last_remember_deduplicated_count: int = 0
+        self.last_remember_many_details: List[Dict[str, Any]] = []
 
     @property
     def mode(self) -> str:
@@ -375,6 +346,14 @@ class LivingMemory:
                     germinated_from_spore=p.germinated_from_spore,
                 )
             )
+        rebound_allowed = trace.allowed_cell_ids
+        if trace.since is not None or trace.until is not None:
+            _, _, since_dt, until_dt = _parse_temporal_bounds(trace.since, trace.until)
+            rebound_allowed = frozenset(
+                cid
+                for cid, c in self.swarm.cells.items()
+                if _cell_matches_temporal_bounds(c, since_dt, until_dt)
+            )
         return QueryTrace(
             initial_pulse=trace.initial_pulse,
             proposals=rebound,
@@ -382,6 +361,9 @@ class LivingMemory:
             settled=trace.settled,
             hops_executed=trace.hops_executed,
             spore_bank_scans=trace.spore_bank_scans,
+            allowed_cell_ids=rebound_allowed,
+            since=trace.since,
+            until=trace.until,
         )
 
     def _next_memory_id(self, reserved: Set[str]) -> str:
@@ -612,6 +594,7 @@ class LivingMemory:
     ) -> List[str]:
         """Batch-store memories as `(memory_id, content)` tuples or plain `content` strings."""
         self.last_remember_deduplicated_count = 0
+        self.last_remember_many_details = []
         if isinstance(items, (str, bytes)):
             raise TypeError(
                 "items must be a sequence of memory strings or (memory_id, content) tuples, not a bare str"
@@ -680,6 +663,7 @@ class LivingMemory:
             )
             accepted_count = 0
             deduped_count = 0
+            details: List[Dict[str, Any]] = []
 
             if dedupe_th is not None:
                 norm_map, cand_ids, cand_cores = self._build_dedupe_index(include_retired=dedupe_include_retired)
@@ -697,19 +681,59 @@ class LivingMemory:
                 uv = unit_vecs[idx]
                 if dedupe_th is not None:
                     norm_text = " ".join(text.split())
-                    dup_id: str | None = norm_map.get(norm_text)
-                    if dup_id is None and all_sims is not None:
-                        row = all_sims[idx]
-                        best_i = int(np.argmax(row))
-                        if float(row[best_i]) >= dedupe_th:
-                            dup_id = cand_ids[best_i]
-                    if dup_id is None:
-                        dup_id = accepted_norm_map.get(norm_text)
-                    if dup_id is None and accepted_buf is not None and accepted_count > 0:
-                        b_sims = self.swarm._matvec(accepted_buf[:accepted_count], uv)
-                        best_b = int(np.argmax(b_sims))
-                        if float(b_sims[best_b]) >= dedupe_th:
-                            dup_id = accepted_ids[best_b]
+                    dup_id: str | None = None
+                    dup_exact = False
+                    dup_sim: float | None = None
+                    dup_intra_batch = False
+
+                    # Sequential-consistency priority: exact store -> exact intra-batch -> best cosine
+                    exact_store = norm_map.get(norm_text)
+                    if exact_store is not None:
+                        dup_id = exact_store
+                        dup_exact = True
+                        dup_sim = 1.0
+                        dup_intra_batch = False
+                    else:
+                        exact_batch = accepted_norm_map.get(norm_text)
+                        if exact_batch is not None:
+                            dup_id = exact_batch
+                            dup_exact = True
+                            dup_sim = 1.0
+                            dup_intra_batch = True
+                        else:
+                            store_cand_id: str | None = None
+                            store_cand_sim: float = -2.0
+                            if all_sims is not None:
+                                row = all_sims[idx]
+                                best_i = int(np.argmax(row))
+                                s_sim = min(1.0, max(-1.0, float(row[best_i])))
+                                if s_sim >= dedupe_th:
+                                    store_cand_id = cand_ids[best_i]
+                                    store_cand_sim = s_sim
+
+                            batch_cand_id: str | None = None
+                            batch_cand_sim: float = -2.0
+                            if accepted_buf is not None and accepted_count > 0:
+                                b_sims = self.swarm._matvec(accepted_buf[:accepted_count], uv)
+                                best_b = int(np.argmax(b_sims))
+                                b_sim = min(1.0, max(-1.0, float(b_sims[best_b])))
+                                if b_sim >= dedupe_th:
+                                    batch_cand_id = accepted_ids[best_b]
+                                    batch_cand_sim = b_sim
+
+                            if store_cand_id is not None and (
+                                batch_cand_id is None or store_cand_sim >= batch_cand_sim
+                            ):
+                                dup_id = store_cand_id
+                                dup_exact = False
+                                dup_sim = store_cand_sim
+                                dup_intra_batch = False
+                            elif batch_cand_id is not None:
+                                dup_id = batch_cand_id
+                                dup_exact = False
+                                dup_sim = batch_cand_sim
+                                dup_intra_batch = True
+
                     if dup_id is not None:
                         if mid is not None and mid in reserved and mid != dup_id:
                             raise ValueError(
@@ -717,6 +741,17 @@ class LivingMemory:
                             )
                         out_ids.append(dup_id)
                         deduped_count += 1
+                        details.append(
+                            {
+                                "index": idx,
+                                "memory_id": dup_id,
+                                "deduplicated": True,
+                                "dedupe_exact": dup_exact,
+                                "dedupe_similarity": round(float(dup_sim), 6) if dup_sim is not None else None,
+                                "intra_batch": dup_intra_batch,
+                                "lifecycle": "active",
+                            }
+                        )
                         continue
 
                 if mid is not None:
@@ -735,6 +770,17 @@ class LivingMemory:
                 auto_reserved.add(assigned)
                 out_ids.append(assigned)
                 to_release.append((assigned, text, uv))
+                details.append(
+                    {
+                        "index": idx,
+                        "memory_id": assigned,
+                        "deduplicated": False,
+                        "dedupe_exact": False,
+                        "dedupe_similarity": None,
+                        "intra_batch": False,
+                        "lifecycle": "active",
+                    }
+                )
                 if dedupe_th is not None:
                     norm_text = " ".join(text.split())
                     if norm_text not in accepted_norm_map:
@@ -748,8 +794,12 @@ class LivingMemory:
                 self.swarm.release_documents_batch(to_release, initial_energy=e_val)
                 for assigned, _, _ in to_release:
                     self.swarm.cells[assigned].created_at = ts
+            for entry in details:
+                cell = self.swarm.cells.get(str(entry["memory_id"]))
+                entry["lifecycle"] = _cell_lifecycle(cell) if cell is not None else "active"
             self._id_seq = next_seq
             self.last_remember_deduplicated_count = deduped_count
+            self.last_remember_many_details = details
             return out_ids
 
         should_save = self.auto_save if auto_save is None else auto_save
@@ -773,6 +823,7 @@ class LivingMemory:
                 except BaseException:
                     self._id_seq = prev_seq
                     self.last_remember_deduplicated_count = 0
+                    self.last_remember_many_details = []
                     if had_store:
                         self._safe_rollback_from_store_unlocked()
                     elif prev_cells is not None:
@@ -794,6 +845,7 @@ class LivingMemory:
         except BaseException:
             self._id_seq = prev_seq
             self.last_remember_deduplicated_count = 0
+            self.last_remember_many_details = []
             for cid in list(self.swarm.cells.keys()):
                 if cid not in prev_cells:
                     self.swarm.cells.pop(cid, None)
@@ -803,7 +855,7 @@ class LivingMemory:
 
     def supersede(
         self,
-        old_memory_id: str,
+        old_memory_id: str | Sequence[str],
         new_content: str,
         *,
         new_memory_id: str | None = None,
@@ -813,12 +865,35 @@ class LivingMemory:
         allow_retired_old: bool = False,
         auto_save: bool | None = None,
     ) -> Dict[str, Any]:
-        """Atomically store a revised memory and retire `old_memory_id` (and any active sibling clones)."""
-        old_mid = _validate_memory_id(old_memory_id)
+        """Atomically store a revised memory and retire one or more `old_memory_id`(s) (plus active sibling clones)."""
+        if isinstance(old_memory_id, str):
+            old_mids: List[str] = [_validate_memory_id(old_memory_id)]
+        elif isinstance(old_memory_id, (bytes, bytearray)) or not isinstance(old_memory_id, Sequence):
+            raise TypeError(
+                f"old_memory_id must be a str or non-empty Sequence[str], got {type(old_memory_id).__name__}"
+            )
+        else:
+            if len(old_memory_id) == 0:
+                raise ValueError("old_memory_id sequence must not be empty")
+            old_mids = []
+            seen_old: Set[str] = set()
+            for item in old_memory_id:
+                if not isinstance(item, str):
+                    raise TypeError(f"old_memory_id elements must be str, got {type(item).__name__}")
+                mid = _validate_memory_id(item)
+                if mid not in seen_old:
+                    seen_old.add(mid)
+                    old_mids.append(mid)
+
+        if not isinstance(quarantine_old, bool):
+            raise TypeError(f"quarantine_old must be a bool, got {type(quarantine_old).__name__}")
+        if not isinstance(allow_retired_old, bool):
+            raise TypeError(f"allow_retired_old must be a bool, got {type(allow_retired_old).__name__}")
+
         _validate_content(new_content, label="Replacement content")
         if new_memory_id is not None:
             new_memory_id = _validate_new_memory_id(new_memory_id)
-            if new_memory_id == old_mid:
+            if new_memory_id in set(old_mids):
                 raise ValueError(
                     f"new_memory_id ({new_memory_id!r}) must differ from old_memory_id; AHS origins are immutable"
                 )
@@ -833,19 +908,32 @@ class LivingMemory:
             raise ValueError(f"initial_energy must be finite and in [1e-5, {self.swarm.max_energy}], got {initial_energy!r}")
 
         def _collect_retire_targets() -> List[str]:
-            old_cell = self.swarm.cells.get(old_mid)
-            if old_cell is None:
-                raise KeyError(f"Unknown memory_id {old_mid!r}")
-            if not allow_retired_old and old_cell.state != CellState.ACTIVE:
-                raise ValueError(
-                    f"memory_id {old_mid!r} is already retired ({old_cell.state.value}); "
-                    "pass allow_retired_old=True to supersede an already-retired memory"
-                )
-            old_origin = old_cell.origin_id or old_cell.cell_id
-            targets = [old_mid]
+            missing = [mid for mid in old_mids if mid not in self.swarm.cells]
+            if missing:
+                if len(old_mids) == 1:
+                    raise KeyError(f"Unknown memory_id {missing[0]!r}")
+                raise KeyError(f"Unknown memory_id(s): {missing}")
+            if not allow_retired_old:
+                for mid in old_mids:
+                    old_cell = self.swarm.cells[mid]
+                    if old_cell.state != CellState.ACTIVE:
+                        raise ValueError(
+                            f"memory_id {mid!r} is already retired ({old_cell.state.value}); "
+                            "pass allow_retired_old=True to supersede an already-retired memory"
+                        )
+            target_origins: Set[str] = {
+                (self.swarm.cells[mid].origin_id or self.swarm.cells[mid].cell_id) for mid in old_mids
+            }
+            targets: List[str] = list(old_mids)
+            seen_targets: Set[str] = set(old_mids)
             for cid, c in self.swarm.cells.items():
-                if cid != old_mid and c.state == CellState.ACTIVE and (c.origin_id or c.cell_id) == old_origin:
+                if (
+                    cid not in seen_targets
+                    and c.state == CellState.ACTIVE
+                    and (c.origin_id or c.cell_id) in target_origins
+                ):
                     targets.append(cid)
+                    seen_targets.add(cid)
             return targets
 
         def _snapshot_cells(
@@ -914,6 +1002,25 @@ class LivingMemory:
         should_save = self.auto_save if auto_save is None else auto_save
         if should_save and self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
+            # Fast pre-embedder validation to avoid wasting embedding API/ONNX calls on invalid IDs
+            if self.store.exists():
+                with self.store._file_lock(exclusive=False):
+                    self._sync_from_store_unlocked()
+                    _collect_retire_targets()
+                    if e_val > self.swarm.max_energy:
+                        raise ValueError(
+                            f"initial_energy must be finite and in [1e-5, {self.swarm.max_energy}], got {initial_energy!r}"
+                        )
+                    if new_memory_id is not None and new_memory_id in self._known_ids_unlocked():
+                        raise ValueError(
+                            f"memory_id {new_memory_id!r} already exists; AHS memories are immutable origins"
+                        )
+            else:
+                _collect_retire_targets()
+                if new_memory_id is not None and new_memory_id in self._known_ids_unlocked():
+                    raise ValueError(
+                        f"memory_id {new_memory_id!r} already exists; AHS memories are immutable origins"
+                    )
             vec = self.embedder.embed_documents([new_content])[0]
             with self.store._file_lock(exclusive=True):
                 self._sync_from_store_unlocked()
@@ -945,7 +1052,8 @@ class LivingMemory:
                     _restore_cells(target_snaps)
                     raise
                 return {
-                    "superseded_id": old_mid,
+                    "superseded_id": old_mids[0],
+                    "superseded_ids": list(old_mids),
                     "retired_ids": retire_targets,
                     "memory_id": new_mid,
                     "created_at": ts,
@@ -976,7 +1084,8 @@ class LivingMemory:
             _restore_cells(target_snaps)
             raise
         return {
-            "superseded_id": old_mid,
+            "superseded_id": old_mids[0],
+            "superseded_ids": list(old_mids),
             "retired_ids": retire_targets,
             "memory_id": new_mid,
             "created_at": ts,
@@ -1016,6 +1125,8 @@ class LivingMemory:
             trace=trace,
             read_only=read_only,
             recall_id=recall_id,
+            since=trace.since,
+            until=trace.until,
             _persisted=persisted,
         )
 
@@ -1059,6 +1170,8 @@ class LivingMemory:
                             trace=cached.trace,
                             read_only=cached.read_only,
                             recall_id=cached.recall_id,
+                            since=cached.since,
+                            until=cached.until,
                             _persisted=cached._persisted,
                         )
                     loaded = (
@@ -1089,6 +1202,8 @@ class LivingMemory:
                 trace=cached.trace,
                 read_only=cached.read_only,
                 recall_id=cached.recall_id,
+                since=cached.since,
+                until=cached.until,
                 _persisted=cached._persisted,
             )
         return None
@@ -1122,6 +1237,8 @@ class LivingMemory:
         top_k: int = 3,
         budget: float = 1.15,
         read_only: bool = False,
+        since: str | None = None,
+        until: str | None = None,
         auto_save: bool | None = None,
     ) -> RecallResult:
         """Retrieve a complementary set of memories via residual multi-hop routing."""
@@ -1139,7 +1256,10 @@ class LivingMemory:
             raise ValueError(f"budget is out of range: {budget!r}") from exc
         if not math.isfinite(budget_val) or budget_val < 0.0:
             raise ValueError(f"budget must be finite and >= 0.0, got {budget!r}")
-        if not query.strip() or not _has_meaningful_token(query):
+        norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(since, until)
+        has_temporal_filter = since_dt is not None or until_dt is not None
+
+        def _empty_result(allowed: frozenset[str] | None = None) -> RecallResult:
             empty_dim = self.swarm._dim or getattr(self.embedder, "_dim", None) or 1
             empty_trace = QueryTrace(
                 initial_pulse=QueryPulse(np.zeros(empty_dim, dtype=np.float32), budget=budget_val),
@@ -1148,10 +1268,46 @@ class LivingMemory:
                 settled=False,
                 hops_executed=0,
                 spore_bank_scans=0,
+                allowed_cell_ids=allowed,
+                since=norm_since,
+                until=norm_until,
             )
-            return RecallResult(query=query, memories=[], trace=empty_trace, read_only=read_only, recall_id=None)
-        q_vec = self.embedder.embed_query(query)
+            return RecallResult(
+                query=query,
+                memories=[],
+                trace=empty_trace,
+                read_only=read_only,
+                recall_id=None,
+                since=norm_since,
+                until=norm_until,
+            )
+
+        if not query.strip() or not _has_meaningful_token(query):
+            return _empty_result()
+
+        def _compute_allowed_ids() -> frozenset[str] | None:
+            if not has_temporal_filter:
+                return None
+            return frozenset(
+                cid
+                for cid, c in self.swarm.cells.items()
+                if _cell_matches_temporal_bounds(c, since_dt, until_dt)
+            )
+
         should_save = self.auto_save if auto_save is None else auto_save
+
+        # Pre-embedder zero-match fast path when temporal bounds filter out all cells
+        if has_temporal_filter:
+            if (read_only or should_save) and self._store_supports_pending_traces():
+                assert isinstance(self.store, SwarmSnapshotStore)
+                if self.store.exists():
+                    with self.store._file_lock(exclusive=False):
+                        self._sync_from_store_unlocked()
+            pre_allowed = _compute_allowed_ids()
+            if pre_allowed is not None and len(pre_allowed) == 0:
+                return _empty_result(allowed=pre_allowed)
+
+        q_vec = self.embedder.embed_query(query)
 
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
@@ -1159,21 +1315,29 @@ class LivingMemory:
                 if self.store.exists():
                     with self.store._file_lock(exclusive=False):
                         self._sync_from_store_unlocked()
+                allowed_ids = _compute_allowed_ids()
                 trace = self.swarm.propose_chain(
-                    QueryPulse(q_vec, budget=budget),
+                    QueryPulse(q_vec, budget=budget_val),
                     max_hops=top_k,
                     read_only=True,
+                    allowed_cell_ids=allowed_ids,
                 )
+                trace.since = norm_since
+                trace.until = norm_until
                 return self._build_recall_result(query, trace, read_only=True, recall_id=None, persisted=False)
 
             if should_save:
                 with self.store._file_lock(exclusive=True):
                     self._sync_from_store_unlocked()
+                    allowed_ids = _compute_allowed_ids()
                     trace = self.swarm.propose_chain(
-                        QueryPulse(q_vec, budget=budget),
+                        QueryPulse(q_vec, budget=budget_val),
                         max_hops=top_k,
                         read_only=False,
+                        allowed_cell_ids=allowed_ids,
                     )
+                    trace.since = norm_since
+                    trace.until = norm_until
                     germinated = any(p.germinated_from_spore for p in trace.proposals)
                     has_hits = len(trace.proposals) > 0
                     rid = f"rc_{secrets.token_hex(6)}" if has_hits else None
@@ -1205,11 +1369,15 @@ class LivingMemory:
                     self._cache_pending_trace(rid, result, persisted=True)
                 return result
 
+        allowed_ids = _compute_allowed_ids()
         trace = self.swarm.propose_chain(
-            QueryPulse(q_vec, budget=budget),
+            QueryPulse(q_vec, budget=budget_val),
             max_hops=top_k,
             read_only=read_only,
+            allowed_cell_ids=allowed_ids,
         )
+        trace.since = norm_since
+        trace.until = norm_until
         if not read_only and any(p.germinated_from_spore for p in trace.proposals):
             self._maybe_persist(full=False, auto_save=auto_save)
         result = self._build_recall_result(query, trace, read_only=read_only, recall_id=None, persisted=False)
@@ -1579,18 +1747,7 @@ class LivingMemory:
             raise ValueError(f"state must be one of {valid_states}, got {state!r}")
         filt = state.strip().lower()
 
-        since_dt = (
-            _parse_iso_timestamp(_validate_iso_timestamp(since, field_name="since"), end_of_day=False)
-            if since is not None
-            else None
-        )
-        until_dt = (
-            _parse_iso_timestamp(_validate_iso_timestamp(until, field_name="until"), end_of_day=True)
-            if until is not None
-            else None
-        )
-        if since_dt is not None and until_dt is not None and since_dt > until_dt:
-            raise ValueError(f"since ({since!r}) must be <= until ({until!r})")
+        _, _, since_dt, until_dt = _parse_temporal_bounds(since, until)
 
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
@@ -1601,12 +1758,7 @@ class LivingMemory:
         rows: List[Dict[str, Any]] = []
         for cid in sorted(self.swarm.cells.keys()):
             c = self.swarm.cells[cid]
-            if c.state == CellState.ACTIVE:
-                lifecycle = "active"
-            elif c.rejection_count >= 2:
-                lifecycle = "quarantined"
-            else:
-                lifecycle = "dormant"
+            lifecycle = _cell_lifecycle(c)
 
             if filt == "active" and lifecycle != "active":
                 continue
@@ -1617,17 +1769,8 @@ class LivingMemory:
             if filt == "quarantined" and lifecycle != "quarantined":
                 continue
 
-            if since_dt is not None or until_dt is not None:
-                if not c.created_at or not _ISO_DATE_OR_DATETIME_RE.match(c.created_at):
-                    continue
-                try:
-                    cell_dt = _parse_iso_timestamp(c.created_at, end_of_day=False)
-                except (ValueError, OverflowError):
-                    continue
-                if since_dt is not None and cell_dt < since_dt:
-                    continue
-                if until_dt is not None and cell_dt > until_dt:
-                    continue
+            if not _cell_matches_temporal_bounds(c, since_dt, until_dt):
+                continue
 
             rows.append(
                 {

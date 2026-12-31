@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, Sequence, TypeAlias
+import re
+from typing import Dict, Sequence, Tuple, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
@@ -12,6 +14,88 @@ from numpy.typing import NDArray
 
 Vector: TypeAlias = NDArray[np.float32]
 VectorLike: TypeAlias = Sequence[float] | NDArray[np.floating]
+
+_ISO_DATE_OR_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$"
+)
+
+
+def _has_control_chars(text: str) -> bool:
+    """Return True if `text` contains ASCII C0 (0x00-0x1F), DEL (0x7F), or C1 (0x80-0x9F) control chars."""
+    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+
+
+def _parse_iso_timestamp(ts: str, *, end_of_day: bool = False) -> datetime:
+    """Parse a validated ISO-8601 date (`YYYY-MM-DD`) or datetime string into timezone-aware UTC datetime."""
+    try:
+        if len(ts) == 10:
+            dt = datetime.fromisoformat(ts)
+            if end_of_day:
+                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+            return dt.replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid or out-of-range ISO-8601 timestamp: {ts!r}") from exc
+
+
+def _validate_iso_timestamp(value: object, *, field_name: str = "created_at") -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a str, got {type(value).__name__}")
+    ts = value.strip()
+    if not ts or len(ts) > 64 or _has_control_chars(ts):
+        raise ValueError(f"{field_name} must be a non-empty ISO-8601 string (<= 64 chars) with no control characters")
+    if not _ISO_DATE_OR_DATETIME_RE.match(ts):
+        raise ValueError(
+            f"{field_name} must be a valid ISO-8601 date or datetime (e.g. '2026-12-31' or '2026-12-31T09:00:00Z'), got {value!r}"
+        )
+    try:
+        _parse_iso_timestamp(ts)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{field_name} is not a valid calendar ISO-8601 date/datetime: {value!r}"
+        ) from exc
+    return ts
+
+
+def _parse_temporal_bounds(
+    since: object | None,
+    until: object | None,
+) -> Tuple[str | None, str | None, datetime | None, datetime | None]:
+    """Validate optional ISO-8601 `since`/`until` bounds and return normalized strings and UTC datetimes."""
+    norm_since = _validate_iso_timestamp(since, field_name="since") if since is not None else None
+    norm_until = _validate_iso_timestamp(until, field_name="until") if until is not None else None
+    since_dt = _parse_iso_timestamp(norm_since, end_of_day=False) if norm_since is not None else None
+    until_dt = _parse_iso_timestamp(norm_until, end_of_day=True) if norm_until is not None else None
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise ValueError(f"since ({since!r}) must be <= until ({until!r})")
+    return norm_since, norm_until, since_dt, until_dt
+
+
+def _cell_matches_temporal_bounds(
+    cell: "KnowledgeCell",
+    since_dt: datetime | None,
+    until_dt: datetime | None,
+) -> bool:
+    """Return True if `cell.created_at` falls within `[since_dt, until_dt]` (UTC)."""
+    if since_dt is None and until_dt is None:
+        return True
+    if not isinstance(cell.created_at, str):
+        return False
+    ts = cell.created_at.strip()
+    if not ts or not _ISO_DATE_OR_DATETIME_RE.match(ts):
+        return False
+    try:
+        cell_dt = _parse_iso_timestamp(ts, end_of_day=False)
+    except (ValueError, OverflowError):
+        return False
+    if since_dt is not None and cell_dt < since_dt:
+        return False
+    if until_dt is not None and cell_dt > until_dt:
+        return False
+    return True
 
 
 def as_float_vector(v: VectorLike) -> Vector:
@@ -161,6 +245,9 @@ class QueryTrace:
     settled: bool = False
     hops_executed: int = 0
     spore_bank_scans: int = 0
+    allowed_cell_ids: frozenset[str] | None = None
+    since: str | None = None
+    until: str | None = None
 
     @property
     def cells(self) -> list[KnowledgeCell]:

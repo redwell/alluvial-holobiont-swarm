@@ -21,7 +21,15 @@ except ImportError:  # pragma: no cover - Windows fallback
 import numpy as np
 
 from .index import SporeIndex
-from .models import CellState, KnowledgeCell, QueryHopProposal, QueryPulse, QueryTrace
+from .models import (
+    CellState,
+    KnowledgeCell,
+    QueryHopProposal,
+    QueryPulse,
+    QueryTrace,
+    _cell_matches_temporal_bounds,
+    _parse_temporal_bounds,
+)
 from .presets import resolve_mode_profile
 from .swarm import AlluvialHolobiontSwarm
 
@@ -818,7 +826,7 @@ class SwarmSnapshotStore:
         if len(q_preview) > _MAX_PENDING_QUERY_CHARS:
             q_preview = q_preview[:_MAX_PENDING_QUERY_CHARS]
 
-        record = {
+        record: Dict[str, Any] = {
             "recall_id": recall_id,
             "query": q_preview,
             "budget": float(budget),
@@ -828,6 +836,12 @@ class SwarmSnapshotStore:
             "q0_idx": 0,
             "proposals": prop_records,
         }
+        if trace.since is not None or trace.until is not None:
+            norm_since, norm_until, _, _ = _parse_temporal_bounds(trace.since, trace.until)
+            if norm_since is not None:
+                record["since"] = norm_since
+            if norm_until is not None:
+                record["until"] = norm_until
         return record, q0, prop_hqs, prop_prs, dim
 
     def _save_pending_traces_batch_unlocked(
@@ -1009,6 +1023,22 @@ class SwarmSnapshotStore:
                 )
             )
 
+        raw_since = target.get("since")
+        raw_until = target.get("until")
+        norm_since: str | None = None
+        norm_until: str | None = None
+        allowed_ids: frozenset[str] | None = None
+        if raw_since is not None or raw_until is not None:
+            try:
+                norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(raw_since, raw_until)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Corrupted pending trace {recall_id!r}: invalid temporal bounds ({exc})"
+                ) from exc
+            allowed_ids = frozenset(
+                cid for cid, c in swarm.cells.items() if _cell_matches_temporal_bounds(c, since_dt, until_dt)
+            )
+
         trace = QueryTrace(
             initial_pulse=QueryPulse(q0_vec, budget=budget),
             proposals=proposals,
@@ -1016,6 +1046,9 @@ class SwarmSnapshotStore:
             settled=False,
             hops_executed=raw_hops,
             spore_bank_scans=raw_scans,
+            allowed_cell_ids=allowed_ids,
+            since=norm_since,
+            until=norm_until,
         )
         return raw_query, trace
 
