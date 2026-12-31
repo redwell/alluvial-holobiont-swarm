@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 import math
 from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
@@ -542,6 +543,29 @@ class AlluvialHolobiontSwarm:
     # Rule 1 & Rule 2: Vectorized Query Dispatch, Plasticity & Speciation
     # ------------------------------------------------------------------
 
+    def _build_disallowed_active_mask(self, allowed_ids: frozenset[str]) -> np.ndarray:
+        """Build a boolean mask over `self._active_cells` marking cells excluded by `allowed_ids`."""
+        n_act = len(self._active_cells)
+        if n_act == 0:
+            return np.empty((0,), dtype=bool)
+        if len(allowed_ids) < n_act:
+            keep = np.zeros(n_act, dtype=bool)
+            for cid in allowed_ids:
+                idx = self._active_index.get(cid)
+                if idx is not None:
+                    keep[idx] = True
+            return ~keep
+        return np.fromiter((c.cell_id not in allowed_ids for c in self._active_cells), dtype=bool, count=n_act)
+
+    def _has_allowed_spore(self, allowed_ids: frozenset[str] | None) -> bool:
+        if not self._spore_cells:
+            return False
+        if allowed_ids is None:
+            return True
+        if len(allowed_ids) <= len(self._spore_index):
+            return any(cid in self._spore_index for cid in allowed_ids)
+        return any(c.cell_id in allowed_ids for c in self._spore_cells)
+
     def propose_chain(
         self,
         pulse: QueryPulse,
@@ -549,16 +573,33 @@ class AlluvialHolobiontSwarm:
         *,
         read_only: bool = False,
         adaptive_stop: bool | None = None,
+        allowed_cell_ids: AbstractSet[str] | None = None,
     ) -> QueryTrace:
         """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards.
 
         When `read_only=True`, canopy-gap spore lookups never mutate spore `state` or `energy`,
         guaranteeing strict state immutability during frozen test evaluation.
+        When `allowed_cell_ids` is provided, routing and spore percolation consider only cells in
+        that allowlist without rebuilding cached SoA buffers.
         """
         q0: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
         q: Vector = q0.copy()
         if self._dim is not None and q.shape[0] != self._dim:
             raise ValueError(f"Query dimension {q.shape[0]} does not match swarm dimension {self._dim}")
+
+        allowed_frozen: frozenset[str] | None = (
+            frozenset(allowed_cell_ids) if allowed_cell_ids is not None else None
+        )
+        if allowed_frozen is not None and len(allowed_frozen) == 0:
+            return QueryTrace(
+                initial_pulse=pulse,
+                proposals=[],
+                read_only=read_only,
+                settled=False,
+                hops_executed=0,
+                spore_bank_scans=0,
+                allowed_cell_ids=allowed_frozen,
+            )
 
         budget = float(pulse.budget)
         proposals: List[QueryHopProposal] = []
@@ -567,6 +608,9 @@ class AlluvialHolobiontSwarm:
         visited_origins: set[str] = set()
 
         self._ensure_cache()
+        disallowed_active_mask: np.ndarray | None = (
+            self._build_disallowed_active_mask(allowed_frozen) if allowed_frozen is not None else None
+        )
         cone_axis: Vector | None = self._active_cone_axis if self.cone_preserving else None
         if cone_axis is not None:
             c0 = float(np.dot(q0, cone_axis))
@@ -601,12 +645,17 @@ class AlluvialHolobiontSwarm:
                 break
 
             self._ensure_cache()
+            if allowed_frozen is not None and (
+                disallowed_active_mask is None or disallowed_active_mask.shape[0] != len(self._active_cells)
+            ):
+                disallowed_active_mask = self._build_disallowed_active_mask(allowed_frozen)
             prev_cell = proposals[-1].cell if proposals else None
             best_cell, best_score = self._select_best_active_cell(
                 q=q,
                 prev=prev_cell,
                 visited_cells=visited_cells,
                 visited_origins=visited_origins,
+                disallowed_mask=disallowed_active_mask,
             )
 
             # Rule 1b: Adaptive Hop Early-Stopping (Mature Canopy Absorption Saturation)
@@ -646,28 +695,33 @@ class AlluvialHolobiontSwarm:
             )
 
             if should_percolate:
-                if self._spore_cells:
+                if self._has_allowed_spore(allowed_frozen):
                     spore_bank_scans += 1
-                if best_cell is None:
-                    min_resonance = self.germination_threshold
+                    if best_cell is None:
+                        min_resonance = self.germination_threshold
+                    else:
+                        margin = 0.0 if best_cell.rejection_count > 0 else self.spore_breakthrough_margin
+                        min_resonance = max(self.germination_threshold, best_score + margin)
+                    germinated = self._percolate_to_spores(
+                        q,
+                        budget,
+                        visited_origins=visited_origins,
+                        visited_cells=visited_cells,
+                        min_resonance=min_resonance,
+                        max_results=1,
+                        mutate=not read_only,
+                        allowed_cell_ids=allowed_frozen,
+                    )
                 else:
-                    margin = 0.0 if best_cell.rejection_count > 0 else self.spore_breakthrough_margin
-                    min_resonance = max(self.germination_threshold, best_score + margin)
-                germinated = self._percolate_to_spores(
-                    q,
-                    budget,
-                    visited_origins=visited_origins,
-                    visited_cells=visited_cells,
-                    min_resonance=min_resonance,
-                    max_results=1,
-                    mutate=not read_only,
-                )
+                    germinated = []
                 if germinated:
                     best_cell = germinated[0]
                     germinated_flag = True
                     gap_opened = True
                     if not read_only:
                         self._ensure_cache()
+                        if allowed_frozen is not None:
+                            disallowed_active_mask = self._build_disallowed_active_mask(allowed_frozen)
                 elif best_cell is None:
                     break
 
@@ -758,6 +812,7 @@ class AlluvialHolobiontSwarm:
             read_only=read_only,
             hops_executed=hops_executed,
             spore_bank_scans=spore_bank_scans,
+            allowed_cell_ids=allowed_frozen,
         )
 
     def _opaque_threshold(self) -> float:
@@ -1019,6 +1074,8 @@ class AlluvialHolobiontSwarm:
                     for rival, sim_val in rivals:
                         if rival.state != CellState.ACTIVE:
                             continue
+                        if trace.allowed_cell_ids is not None and rival.cell_id not in trace.allowed_cell_ids:
+                            continue
                         if (rival.origin_id or rival.cell_id) in adopted_origins:
                             continue
                         overlap_frac = (sim_val - self.displacement_threshold) / denom
@@ -1044,6 +1101,7 @@ class AlluvialHolobiontSwarm:
         prev: KnowledgeCell | None,
         visited_cells: set[str],
         visited_origins: set[str],
+        disallowed_mask: np.ndarray | None = None,
     ) -> Tuple[KnowledgeCell | None, float]:
         if not self._active_cells:
             return None, 0.0
@@ -1063,6 +1121,10 @@ class AlluvialHolobiontSwarm:
                     gain = self.tube_boost_scale * math.tanh(weight) if in_dense_cone else weight
                     scores[t_idx] *= 1.0 + gain
 
+        # Apply optional temporal/allowlist mask AFTER tube boosts so disallowed cells cannot bypass via tubes
+        if disallowed_mask is not None:
+            scores[disallowed_mask] = -1.0
+
         # O(hops) masking of already visited cells and sibling clones sharing the same origin document
         for cid in visited_cells:
             c_idx = self._active_index.get(cid)
@@ -1074,8 +1136,8 @@ class AlluvialHolobiontSwarm:
 
         best_idx = int(np.argmax(scores))
         best_score = float(scores[best_idx])
-        if best_score <= self.canopy_absorption_threshold:
-            return None, best_score
+        if best_score < 0.0 or best_score <= self.canopy_absorption_threshold:
+            return None, max(0.0, best_score)
         return self._active_cells[best_idx], best_score
 
     def _accumulate_bipolar_strain(
@@ -1248,6 +1310,7 @@ class AlluvialHolobiontSwarm:
             adoption_count=cell.adoption_count,
             home_query_vec=cell.home_query_vec.copy() if cell.home_query_vec is not None else None,
             home_core_affinity=cell.home_core_affinity,
+            created_at=cell.created_at,
         )
         self.cells[clone_id] = clone
         if not self._cache_dirty:
@@ -1302,10 +1365,13 @@ class AlluvialHolobiontSwarm:
         min_resonance: float | None = None,
         max_results: int | None = None,
         mutate: bool = True,
+        allowed_cell_ids: AbstractSet[str] | None = None,
     ) -> List[KnowledgeCell]:
         """Rule 3b: Vectorized canopy-gap superbloom germination of dormant spores."""
         self._ensure_cache()
         if not self._spore_cells:
+            return []
+        if allowed_cell_ids is not None and len(allowed_cell_ids) == 0:
             return []
 
         threshold = self.germination_threshold if min_resonance is None else float(min_resonance)
@@ -1322,6 +1388,8 @@ class AlluvialHolobiontSwarm:
             seen_ids: set[str] = set()
             local_by_origin = dict(active_by_origin)
             for sp, score in candidates:
+                if allowed_cell_ids is not None and sp.cell_id not in allowed_cell_ids:
+                    continue
                 if sp.cell_id in seen_ids:
                     continue
                 seen_ids.add(sp.cell_id)
@@ -1353,6 +1421,8 @@ class AlluvialHolobiontSwarm:
                 hits = self._spore_index_backend.search(residual_q, threshold=threshold, top_k=search_k)
                 candidates: List[Tuple[KnowledgeCell, float]] = []
                 for cid, score in hits:
+                    if allowed_cell_ids is not None and cid not in allowed_cell_ids:
+                        continue
                     sp = self.cells.get(cid)
                     if sp is not None and sp.state == CellState.SPORE and score >= threshold:
                         candidates.append((sp, float(score)))
@@ -1361,13 +1431,37 @@ class AlluvialHolobiontSwarm:
                     break
                 search_k = min(n_spores, search_k * 4)
         else:
-            resonances = self._matvec(self._spore_cores, residual_q)
-            hit_indices = np.flatnonzero(resonances >= threshold)
-            if hit_indices.size == 0:
-                return []
-            order = hit_indices[np.argsort(-resonances[hit_indices])]
-            candidates = [(self._spore_cells[int(idx)], float(resonances[int(idx)])) for idx in order]
-            awakened = _select_from_candidates(candidates)
+            if allowed_cell_ids is not None and len(allowed_cell_ids) < len(self._spore_cells) // 4:
+                cand_idxs = sorted(
+                    self._spore_index[cid] for cid in allowed_cell_ids if cid in self._spore_index
+                )
+                if not cand_idxs:
+                    return []
+                sub_res = self._matvec(self._spore_cores[cand_idxs], residual_q)
+                sub_hits = np.flatnonzero(sub_res >= threshold)
+                if sub_hits.size == 0:
+                    return []
+                order = sub_hits[np.argsort(-sub_res[sub_hits], kind="stable")]
+                candidates = [
+                    (self._spore_cells[cand_idxs[int(pos)]], float(sub_res[int(pos)]))
+                    for pos in order
+                ]
+                awakened = _select_from_candidates(candidates)
+            else:
+                resonances = self._matvec(self._spore_cores, residual_q)
+                hit_indices = np.flatnonzero(resonances >= threshold)
+                if hit_indices.size == 0:
+                    return []
+                if allowed_cell_ids is not None:
+                    hit_indices = np.array(
+                        [int(idx) for idx in hit_indices if self._spore_cells[int(idx)].cell_id in allowed_cell_ids],
+                        dtype=np.intp,
+                    )
+                    if hit_indices.size == 0:
+                        return []
+                order = hit_indices[np.argsort(-resonances[hit_indices], kind="stable")]
+                candidates = [(self._spore_cells[int(idx)], float(resonances[int(idx)])) for idx in order]
+                awakened = _select_from_candidates(candidates)
 
         if not awakened:
             return []

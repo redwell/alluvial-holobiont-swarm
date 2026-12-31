@@ -7,7 +7,7 @@ authors:
 repository-code: "https://github.com/redwell/alluvial-holobiont-swarm"
 url: "https://github.com/redwell/alluvial-holobiont-swarm"
 doi: "10.5281/zenodo.25640413"
-version: "0.10.2"
+version: "0.11.0"
 date-released: "2026-12-31"
 license: MIT
 keywords:

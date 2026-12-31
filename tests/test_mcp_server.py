@@ -100,7 +100,7 @@ def test_mcp_handshake_protocol_versions_batching_and_strict_jsonrpc() -> None:
         == ERR_INVALID_PARAMS
     )
 
-    # tools/list exposes all 6 tools
+    # tools/list exposes all 8 tools
     tools = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     assert isinstance(tools, dict)
     assert [t["name"] for t in tools["result"]["tools"]] == [
@@ -110,6 +110,8 @@ def test_mcp_handshake_protocol_versions_batching_and_strict_jsonrpc() -> None:
         "sleep",
         "status",
         "ingest_file",
+        "list",
+        "retire",
     ]
 
     # Parse error on NaN & malformed JSON, plus ensure_ascii escaping of Unicode & U+2028 line separator
