@@ -14,7 +14,7 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ### Embedding プロバイダの選び方
 | 用途 | おすすめプロバイダ | 速度の目安 |
 | :--- | :--- | :--- |
-| **日本語・固有名詞・実運用（推奨）** | `fastembed`（`google/embeddinggemma-300m`、CPU ONNX）または `hf`（`cl-nagoya/ruri-v3-70m`）または `ollama`（`bge-m3`）または `openai` | AHS 検索エンジン本体は **`~0.1〜1.5 ms`**（2万件でも ~1.5 ms）。`recall` 全体時間は **クエリ埋め込み時間**（`embeddinggemma-300m` CPU で約 `9〜15 ms`）＋ エンジン時間です。 |
+| **日本語・固有名詞・実運用（推奨）** | `fastembed`（`google/embeddinggemma-300m`、CPU ONNX）または `hf`（`cl-nagoya/ruri-v3-70m`）または `ollama`（`bge-m3`）または `openai` | AHS 検索エンジン本体は **`~0.1〜1.5 ms`**（2万件でも ~1.5 ms）。`recall` 全体時間は **クエリ埋め込み時間**（`embeddinggemma-300m` CPU で約 `9〜15 ms`）＋ エンジン時間です。**Linux での注意：** `fastembed` で 1,000 件以上を扱う場合、OpenBLAS と ONNX Runtime のスレッドプール競合（~10 倍の遅延）を防ぐため `export OPENBLAS_NUM_THREADS=1` を推奨します。 |
 | **ゼロ依存 CI・テスト・オフライン試作** | `local`（`LocalHashingEmbedder`） | 全体 `~0.3 ms`・追加依存ゼロ。ただし日本語カタカナ固有名詞やバージョン番号差（`v3.1` vs `v3.2`）の識別には不向きです。 |
 
 ### プリセットモード（`--mode` / `AHS_MODE`）の選び方
@@ -58,8 +58,8 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 
 ### 運用のコツ
 - 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す。
-- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --json`** を使うと、ONNX モデルの起動が **1 回だけ** で済み、重複も自動で弾けます。
-- 続報や仕様変更で古い記憶を即座に置き換えたい時は **`ahs supersede <old_id> "<新しい事実>" --json`** を使う（フィードバック 6 回を待たずに 1 コマンドで差し替え完了）。
+- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** を使うと、ONNX モデルの起動が **1 回だけ** で済み、重複だけでなく「すでに置換・隔離済みの古い記事の再投入」も自動で弾けます。
+- 続報や短い追記で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`** を使います（長い本文に短い追記を足すとコサイン類似度が 0.99 超になり `--dedupe` で重複扱いになるため、改訂・追記は常に `supersede` を使用。新旧どちらも既に保存済みなら古い方を `ahs retire <old_id>` するだけで OK）。
 - **テスト検索には必ず `--read-only` を付ける。**
 - **溜まったトレースの片付けに `--none` は絶対に使わない！** 必ず **`ahs feedback <rid> --dismiss`** または **`ahs trace clear`** を使う（無信号・ストライク 0）。
 - `feedback` / `sleep` / `status` / `list` / `trace` / `revive` / `retire` はすべて **モデル起動なしの高速パス（~50〜100 ms）** で動作します。
@@ -98,9 +98,10 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 # 1. ストア全体の健康状態を確認（隔離件数 quarantined_spores・未精算件数）
 ahs status --json
 
-# 2. 記憶の一覧表示（all | active | spores | dormant | quarantined）
+# 2. 記憶の一覧表示（状態フィルタ・ISO-8601 日付範囲フィルタ対応）
 ahs list
 ahs list --state quarantined
+ahs list --since 2026-12-20 --until 2026-12-31
 
 # 3. 誤って隔離された記憶を一軍へ復帰（rejection_count=0 にリセット）
 ahs revive mem_0001 mem_0002

@@ -388,3 +388,88 @@ def test_v010_audit_fixes_c1_controls_dedupe_vectors_single_char_and_supersede_c
     assert LivingMemory.load(s_rb, embedder=LocalHashingEmbedder(dim=32)).swarm.cells["retryable_id"].content == "Succeeded after recovery."
 
 
+def test_v0101_nul_rejection_strict_iso_dates_dedupe_retired_and_list_date_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for var in ("AHS_STORE", "AHS_PROVIDER", "AHS_EMBED_MODEL", "AHS_EMBED_URL", "AHS_MODE", "AHS_DIM"):
+        monkeypatch.delenv(var, raising=False)
+
+    mem = LivingMemory()
+
+    # 1. NUL byte in content MUST be rejected across remember, remember_many, supersede, and CLI
+    with pytest.raises(ValueError, match="null"):
+        mem.remember("hello\x00world")
+    with pytest.raises(ValueError, match="null"):
+        mem.remember_many(["ok text", "bad\x00text"])
+    mem.remember("Initial valid text.", memory_id="v1")
+    with pytest.raises(ValueError, match="null"):
+        mem.supersede("v1", "updated\x00text")
+
+    # 2. Strict ISO-8601 validation for created_at
+    for bad_ts in ("2026-13-45", "not-a-date", "2026-02-30", "20261231", "2026/12/31"):
+        with pytest.raises(ValueError, match="ISO-8601"):
+            mem.remember("Valid text", created_at=bad_ts)
+    for good_ts in ("2026-12-20", "2026-12-25T09:00:00Z", "2026-12-31T18:00:00+09:00"):
+        mid = mem.remember(f"Entry at {good_ts}", created_at=good_ts)
+        assert mem.swarm.cells[mid].created_at == good_ts
+
+    # 3. dedupe_include_retired prevents superseded old article from resurrecting on re-ingest
+    store_dir = tmp_path / "v0101_store"
+    assert cli_main(["remember", "GLN Lean proof stalled at lemma 4.", "--id", "gln_old", "--created-at", "2026-12-20", "--store", str(store_dir)]) == 0
+    assert cli_main(["supersede", "gln_old", "GLN Lean proof completed all lemmas.", "--id", "gln_new", "--created-at", "2026-12-31", "--store", str(store_dir)]) == 0
+    capsys.readouterr()
+
+    # Re-ingesting old article with --dedupe-include-retired MUST NOT resurrect it!
+    assert (
+        cli_main(
+            [
+                "remember",
+                "GLN Lean proof stalled at lemma 4.",
+                "--dedupe-include-retired",
+                "--store",
+                str(store_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    re_out = json.loads(capsys.readouterr().out)
+    assert re_out["deduplicated"] is True
+    assert re_out["memory_id"] == "gln_old"
+    assert re_out["status"]["active_cells"] == 1
+    assert re_out["status"]["quarantined_spores"] == 1
+
+    # Also verify MCP remember with dedupe_include_retired + NUL rejection
+    srv = AHSMCPServer(LivingMemory.open(store_dir, auto_save=True))
+    assert _mcp_call(srv, "remember", {"content": "bad\x00nul"})["isError"] is True
+    assert _mcp_call(srv, "remember", {"content": "ok", "dedupe_include_retired": True})["isError"] is True  # missing threshold
+    mcp_re = _mcp_call(
+        srv,
+        "remember",
+        {
+            "content": "GLN Lean proof stalled at lemma 4.",
+            "dedupe_threshold": 0.95,
+            "dedupe_include_retired": True,
+        },
+    )
+    assert mcp_re["isError"] is False and _mcp_payload(mcp_re)["deduplicated"] is True
+    assert _mcp_payload(mcp_re)["memory_id"] == "gln_old"
+
+    # 4. list_memories / `ahs list --since ... --until ...` date range filtering
+    assert cli_main(["list", "--since", "2026-12-25", "--store", str(store_dir), "--json"]) == 0
+    since_out = json.loads(capsys.readouterr().out)
+    assert [m["memory_id"] for m in since_out["memories"]] == ["gln_new"]
+
+    assert cli_main(["list", "--until", "2026-12-25", "--store", str(store_dir), "--json"]) == 0
+    until_out = json.loads(capsys.readouterr().out)
+    assert [m["memory_id"] for m in until_out["memories"]] == ["gln_old"]
+
+    # Invalid range (since > until) or bad date returns exit 1
+    assert cli_main(["list", "--since", "2026-12-31", "--until", "2026-12-01", "--store", str(store_dir)]) == 1
+    assert cli_main(["list", "--since", "2026-13-45", "--store", str(store_dir)]) == 1
+    capsys.readouterr()
+
+
+
