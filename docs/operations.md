@@ -14,7 +14,7 @@ This guide defines the recommended setup, safety rules, and **copy-pasteable age
 ### Embedder Selection
 | Environment | Recommended Provider | Latency Note |
 | :--- | :--- | :--- |
-| **Production / Multilingual / Japanese / Proper Nouns** | `fastembed` (`google/embeddinggemma-300m`, CPU ONNX) or `hf` (`cl-nagoya/ruri-v3-70m`) or `ollama` (`bge-m3`) or `openai` | AHS engine routing is **`~0.1–1.5 ms`** (even at 20k docs). Total `recall` latency = **query embedding time** (`~9–15 ms` on CPU for `embeddinggemma-300m`) + engine routing. **Linux tip:** set `export OPENBLAS_NUM_THREADS=1` when using `fastembed` with `1,000+` docs to avoid OpenBLAS ↔ ONNX Runtime thread-pool spin contention (~10× latency spike). |
+| **Production / Multilingual / Japanese / Proper Nouns** | `fastembed` (`google/embeddinggemma-300m`, CPU ONNX) or `hf` (`cl-nagoya/ruri-v3-70m`) or `ollama` (`bge-m3`) or `openai` | AHS engine routing is **`~0.1–1.5 ms`** (even at 20k docs). Total `recall` latency = **query embedding time** (`~9–15 ms` on CPU for `embeddinggemma-300m`) + engine routing. **Linux note:** Since `v0.10.2`, AHS automatically slices `SGEMV` rows when paired with in-process threaded neural embedders (`fastembed` / `hf`) to prevent OpenBLAS ↔ ONNX Runtime thread-pool spin contention (~10× spike at 1,000+ docs) out of the box, and `fastembed` honors `AHS_EMBED_THREADS` for container CPU limits. You only need `export OPENBLAS_NUM_THREADS=1` as an optional fallback for `10,000+`-doc batch `SGEMM` jobs — **do not** set it globally for large-scale `local` hashing (20k docs), which benefits from multi-threaded OpenBLAS (`1.6 ms` vs `7.7 ms`). |
 | **Zero-dependency CI / Offline Unit Tests / Quick Prototypes** | `local` (`LocalHashingEmbedder`) | `~0.3 ms` total, 0 external deps. Not recommended for Japanese proper nouns, katakana, or version-number discrimination (`v3.1` vs `v3.2`). |
 
 ### Preset Mode Selection (`--mode` / `AHS_MODE`)
@@ -100,9 +100,11 @@ Humans rarely need to call `feedback` manually—instead, use the fast-path insp
 ahs status --json
 
 # 2. Inspect memories by lifecycle state & optional ISO-8601 date window
+#    (bare YYYY-MM-DD uses UTC 00:00:00Z..23:59:59.999999Z; pass explicit offsets for local day bounds)
 ahs list
 ahs list --state quarantined
 ahs list --since 2026-12-20 --until 2026-12-31
+ahs list --since 2026-12-31T00:00:00+09:00 --until 2026-12-31T23:59:59.999999+09:00
 
 # 3. Recover accidentally quarantined memories back to ACTIVE (rejection_count=0)
 ahs revive mem_0001 mem_0002

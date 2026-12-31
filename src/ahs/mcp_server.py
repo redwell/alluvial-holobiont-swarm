@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Set, TextIO
 from .chunker import MarkdownChunker
 from .embeddings import Embedder, canonicalize_provider, resolve_embedder
 from .env import load_dotenv
-from .memory import LivingMemory, RecallResult
+from .memory import LivingMemory, _cell_lifecycle, RecallResult
 from .presets import VALID_MODES, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 
@@ -81,7 +81,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "initial_energy": {
                     "type": "number",
                     "description": "Optional initial vitality in [1e-5, max_energy], default 0.85.",
-                    "exclusiveMinimum": 0.0,
+                    "minimum": 1e-5,
                 },
                 "created_at": {
                     "type": "string",
@@ -490,10 +490,9 @@ class AHSMCPServer:
             if "#clone" in memory_id:
                 return _tool_error("`memory_id` must not contain reserved delimiter '#clone'.")
         initial_energy = args.get("initial_energy", 0.85)
-        max_e = self.memory.swarm.max_energy
-        if not _is_finite_number(initial_energy) or not (MIN_INITIAL_ENERGY <= float(initial_energy) <= max_e):
+        if not _is_finite_number(initial_energy) or float(initial_energy) < MIN_INITIAL_ENERGY:
             return _tool_error(
-                f"`initial_energy` must be a finite number in [{MIN_INITIAL_ENERGY}, {max_e}]."
+                f"`initial_energy` must be a finite number in [{MIN_INITIAL_ENERGY}, {self.memory.swarm.max_energy}]."
             )
 
         created_at = args.get("created_at")
@@ -537,22 +536,31 @@ class AHSMCPServer:
             dedupe_include_retired=dedupe_include_retired,
         )
         cell = self.memory.swarm.cells.get(mid)
-        return self._tool_ok(
-            {
-                "memory_id": mid,
-                "deduplicated": bool(self.memory.last_remember_deduplicated),
-                "created_at": cell.created_at if cell is not None else None,
-                "mode": self.memory.mode,
-                "status": self.memory.status(),
-            }
-        )
+        deduped = bool(self.memory.last_remember_deduplicated)
+        resp: Dict[str, Any] = {
+            "memory_id": mid,
+            "deduplicated": deduped,
+            "lifecycle": _cell_lifecycle(cell) if cell is not None else "active",
+            "created_at": cell.created_at if cell is not None else None,
+            "mode": self.memory.mode,
+            "status": self.memory.status(),
+        }
+        if deduped:
+            resp["dedupe_exact"] = bool(self.memory.last_remember_dedupe_exact)
+            if self.memory.last_remember_dedupe_similarity is not None:
+                resp["dedupe_similarity"] = round(float(self.memory.last_remember_dedupe_similarity), 6)
+        return self._tool_ok(resp)
 
     def _tool_recall(self, args: Mapping[str, Any]) -> Dict[str, Any]:
         extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only"})
         if extra_err:
             return _tool_error(extra_err)
         query = args.get("query")
-        if not isinstance(query, str) or not query.strip():
+        if not isinstance(query, str):
+            return _tool_error("`query` must be a non-empty string.")
+        if "\x00" in query:
+            return _tool_error("`query` must not contain null bytes ('\\x00').")
+        if not query.strip():
             return _tool_error("`query` must be a non-empty string.")
         top_k = args.get("top_k", 3)
         if not _is_real_int(top_k) or top_k < 1 or top_k > 20:

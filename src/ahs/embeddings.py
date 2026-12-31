@@ -308,10 +308,19 @@ def _parse_openai_style_data(resp: Any, expected_count: int, redacted_url: str) 
     return [row for row in ordered if row is not None]
 
 
+def _validate_embed_texts(texts: Sequence[str], *, label: str = "Text") -> None:
+    for item in texts:
+        if not isinstance(item, str):
+            raise TypeError(f"{label} must be a str, got {type(item).__name__}")
+        if "\x00" in item:
+            raise ValueError(f"{label} must not contain null bytes ('\\x00')")
+
+
 class Embedder(ABC):
     """Abstract embedding interface mapping text to unit vectors."""
 
     is_dense_neural: bool = False
+    has_inprocess_threads: bool = False
 
     @property
     @abstractmethod
@@ -332,13 +341,19 @@ class Embedder(ABC):
 
     def embed_queries(self, texts: Sequence[str]) -> np.ndarray:
         """Embed a batch of queries using query-side formatting if configured."""
+        _validate_embed_texts(texts, label="Query text")
         return self.embed_texts([self.format_query(t) for t in texts])
 
     def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
         """Embed a batch of documents using document-side formatting if configured."""
+        _validate_embed_texts(texts, label="Document text")
         return self.embed_texts([self.format_document(t) for t in texts])
 
     def embed_query(self, text: str) -> Vector:
+        if not isinstance(text, str):
+            raise TypeError(f"Query text must be a str, got {type(text).__name__}")
+        if "\x00" in text:
+            raise ValueError("Query text must not contain null bytes ('\\x00')")
         if not text.strip():
             raise ValueError("Query text must not be empty")
         mat = self.embed_queries([text])
@@ -780,6 +795,7 @@ class FastEmbedEmbedder(Embedder):
     """
 
     is_dense_neural: bool = True
+    has_inprocess_threads: bool = True
 
     def __init__(
         self,
@@ -796,7 +812,23 @@ class FastEmbedEmbedder(Embedder):
             raise ValueError("FastEmbed model name must not be empty")
         self.model = model.strip()
         self._dim: int | None = _validate_dim_opt(dim)
-        self._threads = threads
+        if threads is None:
+            raw_threads = os.environ.get("AHS_EMBED_THREADS", "").strip()
+            if raw_threads:
+                try:
+                    parsed_threads = int(raw_threads)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"AHS_EMBED_THREADS must be an integer >= 1, got {raw_threads!r}"
+                    ) from exc
+                if parsed_threads < 1:
+                    raise ValueError(
+                        f"AHS_EMBED_THREADS must be an integer >= 1, got {raw_threads!r}"
+                    )
+                threads = parsed_threads
+        if threads is not None and (isinstance(threads, bool) or not isinstance(threads, int) or threads < 1):
+            raise ValueError(f"threads must be an integer >= 1 or None, got {threads!r}")
+        self._threads: int | None = threads
         resolved_cache, cache_is_explicit = _resolve_fastembed_cache_dir(cache_dir)
         self._cache_dir: str = str(resolved_cache)
         self._cache_is_explicit: bool = cache_is_explicit
@@ -861,6 +893,7 @@ class FastEmbedEmbedder(Embedder):
         return self._run_gen(backend.embed(list(texts)), len(texts))
 
     def embed_queries(self, texts: Sequence[str]) -> np.ndarray:
+        _validate_embed_texts(texts, label="Query text")
         if not texts:
             return np.empty((0, self._dim or 0), dtype=np.float32)
         if self._query_prefix is not None:
@@ -871,6 +904,7 @@ class FastEmbedEmbedder(Embedder):
         return self.embed_texts(texts)
 
     def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
+        _validate_embed_texts(texts, label="Document text")
         if not texts:
             return np.empty((0, self._dim or 0), dtype=np.float32)
         if self._document_prefix is not None:
@@ -889,6 +923,7 @@ class SentenceTransformerEmbedder(Embedder):
     """
 
     is_dense_neural: bool = True
+    has_inprocess_threads: bool = True
 
     def __init__(
         self,

@@ -12,7 +12,13 @@ from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEm
 from .index import SporeIndex
 from .llm import ExtractiveCitationGenerator, LLMGenerator
 from .models import CellState, KnowledgeCell, QueryPulse
-from .presets import MemoryMode, build_swarm_for_mode, is_dense_neural_embedder, resolve_mode_profile
+from .presets import (
+    MemoryMode,
+    build_swarm_for_mode,
+    has_inprocess_threadpool,
+    is_dense_neural_embedder,
+    resolve_mode_profile,
+)
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
@@ -51,6 +57,26 @@ class RAGResponse:
         return [cid for cid, w in self.citations.items() if w <= 0.05]
 
 
+def _validate_doc_id(doc_id: object) -> str:
+    if not isinstance(doc_id, str) or not doc_id.strip():
+        raise ValueError("doc_id must be a non-empty string")
+    if doc_id != doc_id.strip():
+        raise ValueError("doc_id must not have leading or trailing whitespace")
+    if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in doc_id):
+        raise ValueError("doc_id must not contain control characters or null bytes")
+    if "#clone" in doc_id:
+        raise ValueError("doc_id must not contain reserved delimiter '#clone'")
+    return doc_id
+
+
+def _validate_doc_text(text: object) -> str:
+    if not isinstance(text, str):
+        raise TypeError(f"Document text must be a str, got {type(text).__name__}")
+    if "\x00" in text:
+        raise ValueError("Document text must not contain null bytes ('\\x00')")
+    return text
+
+
 class AHSRAGPipeline:
     """High-level Swarm Knowledge Management RAG pipeline."""
 
@@ -75,6 +101,7 @@ class AHSRAGPipeline:
             mode=mode,
             spore_index=spore_index,
         )
+        self.swarm._avoid_blas_threads = has_inprocess_threadpool(self.embedder)
         self.generator = generator or ExtractiveCitationGenerator()
         self.chunker = chunker or MarkdownChunker(max_chars=500, overlap_chars=60)
         self.store = store
@@ -114,10 +141,12 @@ class AHSRAGPipeline:
         initial_energy: float = 0.85,
         persist: bool = True,
     ) -> List[KnowledgeCell]:
+        doc_id = _validate_doc_id(doc_id)
+        text = _validate_doc_text(text)
         chunks = self.chunker.chunk_document(doc_id, text)
         if not chunks:
             return []
-        vecs = self.embedder.embed_texts([c.content for c in chunks])
+        vecs = self.embedder.embed_documents([c.content for c in chunks])
         items = [(c.chunk_id, c.content, vecs[idx]) for idx, c in enumerate(chunks)]
         created = self.swarm.release_documents_batch(items, initial_energy=initial_energy)
         if persist and self.store is not None:
@@ -144,11 +173,15 @@ class AHSRAGPipeline:
                 if p.is_file() and p.suffix.lower() in extensions:
                     files.append(p)
 
-        all_created: List[KnowledgeCell] = []
         base = target if target.is_dir() else target.parent
+        loaded_docs: List[tuple[str, str]] = []
         for f in files:
-            rel_id = str(f.relative_to(base)) if f != target else f.name
-            text = f.read_text(encoding="utf-8")
+            rel_id = _validate_doc_id(str(f.relative_to(base)) if f != target else f.name)
+            text = _validate_doc_text(f.read_text(encoding="utf-8"))
+            loaded_docs.append((rel_id, text))
+
+        all_created: List[KnowledgeCell] = []
+        for rel_id, text in loaded_docs:
             created = self.ingest_document(rel_id, text, initial_energy=initial_energy, persist=False)
             all_created.extend(created)
 
@@ -166,6 +199,10 @@ class AHSRAGPipeline:
         rejection_penalty: float | None = None,
         persist_state: bool = True,
     ) -> RAGResponse:
+        if not isinstance(question, str):
+            raise TypeError(f"question must be a str, got {type(question).__name__}")
+        if "\x00" in question:
+            raise ValueError("Question must not contain null bytes ('\\x00')")
         q_vec = self.embedder.embed_query(question)
         trace = self.swarm.propose_chain(QueryPulse(q_vec, budget=budget), max_hops=top_k)
         germinated_ids = [p.cell.cell_id for p in trace.proposals if p.germinated_from_spore]

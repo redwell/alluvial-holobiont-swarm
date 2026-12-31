@@ -23,6 +23,7 @@ from .llm import (
 )
 from .memory import (
     LivingMemory,
+    _cell_lifecycle,
     _has_meaningful_token,
     _validate_content,
     _validate_created_at,
@@ -503,8 +504,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="all",
         help="Filter by lifecycle state (default: all)",
     )
-    p_list.add_argument("--since", type=str, default=None, help="Include memories with created_at >= ISO date/datetime")
-    p_list.add_argument("--until", type=str, default=None, help="Include memories with created_at <= ISO date/datetime")
+    p_list.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help="Include memories with created_at >= ISO date/datetime (bare YYYY-MM-DD uses UTC 00:00:00Z)",
+    )
+    p_list.add_argument(
+        "--until",
+        type=str,
+        default=None,
+        help="Include memories with created_at <= ISO date/datetime (bare YYYY-MM-DD uses UTC 23:59:59.999999Z)",
+    )
     p_list.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_revive = sub.add_parser(
@@ -697,8 +708,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         q_snip = " ".join(_CTRL_CHARS_RE.sub(" ", str(t["query"])).split())
                         if len(q_snip) > 64:
                             q_snip = q_snip[:61] + "..."
-                        mids = ",".join(t["memory_ids"]) if t["memory_ids"] else "-"
-                        print(f"{t['recall_id']} | candidates=[{mids}] | query={q_snip!r}")
+                        mids = (
+                            ",".join(_CTRL_CHARS_RE.sub("", str(m)) for m in t["memory_ids"])
+                            if t["memory_ids"]
+                            else "-"
+                        )
+                        safe_rid = _CTRL_CHARS_RE.sub("", str(t["recall_id"]))
+                        print(f"{safe_rid} | candidates=[{mids}] | query={q_snip!r}")
                 return 0
 
             if args.trace_command == "clear":
@@ -913,10 +929,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.as_json:
             print(rendered)
         else:
-            print(f"Settled feedback for {recall_id}:")
+            print(f"Settled feedback for {_CTRL_CHARS_RE.sub('', str(recall_id))}:")
             for cid, p in payload["settled_payouts"].items():  # type: ignore[union-attr]
                 tag = "ADOPTED" if p > 0.0 else "REJECTED"
-                print(f"  [{tag}] {cid} | payout={p:.4f}")
+                safe_cid = _CTRL_CHARS_RE.sub("", str(cid))
+                print(f"  [{tag}] {safe_cid} | payout={p:.4f}")
             st = payload["status"]
             print(
                 f"Status: active={st['active_cells']} spores={st['dormant_spores']} "  # type: ignore[index]
@@ -991,13 +1008,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     dedupe_include_retired=args.dedupe_include_retired,
                 )
                 cell = mem.swarm.cells.get(mid)
+                deduped = bool(mem.last_remember_deduplicated)
                 payload = {
                     "memory_id": mid,
-                    "deduplicated": bool(mem.last_remember_deduplicated),
+                    "deduplicated": deduped,
+                    "lifecycle": _cell_lifecycle(cell) if cell is not None else "active",
                     "created_at": cell.created_at if cell is not None else None,
                     "mode": mem.mode,
                     "status": mem.status(),
                 }
+                if deduped:
+                    payload["dedupe_exact"] = bool(mem.last_remember_dedupe_exact)
+                    if mem.last_remember_dedupe_similarity is not None:
+                        payload["dedupe_similarity"] = round(float(mem.last_remember_dedupe_similarity), 6)
             rendered = _dumps_json(payload)
         except (TypeError, ValueError, RuntimeError, ImportError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -1009,7 +1032,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             st = payload["status"]
             if args.lines:
                 mids_list = payload["memory_ids"]
-                preview = ", ".join(mids_list[:5]) + (", ..." if len(mids_list) > 5 else "")  # type: ignore[index,arg-type]
+                safe_preview_ids = [_CTRL_CHARS_RE.sub("", str(m)) for m in mids_list[:5]]  # type: ignore[index]
+                preview = ", ".join(safe_preview_ids) + (", ..." if len(mids_list) > 5 else "")  # type: ignore[arg-type]
                 dedup_note = (
                     f", deduplicated={payload['deduplicated_count']}"
                     if payload["deduplicated_count"]
@@ -1020,9 +1044,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"(active={st['active_cells']}, origins={st['unique_origins']}{dedup_note}, mode={payload['mode']})"  # type: ignore[index]
                 )
             else:
-                dedup_tag = " [DEDUPLICATED]" if payload["deduplicated"] else ""
+                safe_mid = _CTRL_CHARS_RE.sub("", str(payload["memory_id"]))
+                if payload["deduplicated"]:
+                    if payload.get("dedupe_exact"):
+                        dedup_tag = f" [DEDUPLICATED exact, lifecycle={payload['lifecycle']}]"
+                    else:
+                        sim_val = payload.get("dedupe_similarity")
+                        sim_txt = f" cos={sim_val:.3f}" if isinstance(sim_val, (int, float)) else ""
+                        dedup_tag = (
+                            f" [DEDUPLICATED near{sim_txt}, lifecycle={payload['lifecycle']}; "
+                            f"use: ahs supersede {shlex.quote(safe_mid)}]"
+                        )
+                else:
+                    dedup_tag = ""
                 print(
-                    f"Remembered {payload['memory_id']}{dedup_tag} "
+                    f"Remembered {safe_mid}{dedup_tag} "
                     f"(active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})"  # type: ignore[index]
                 )
         return 0
@@ -1103,6 +1139,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "recall":
         try:
+            if not isinstance(args.query, str) or "\x00" in args.query:
+                raise ValueError("Query must not contain null bytes ('\\x00').")
             if not args.query or not args.query.strip():
                 raise ValueError("Query must not be empty.")
             if args.top_k < 1 or args.top_k > _MAX_TOP_K:
@@ -1179,6 +1217,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"Next: ahs feedback {result.recall_id} --adopted {first_id}")
         return 0
 
+    if args.command == "ingest":
+        if not Path(args.path).exists():
+            print(f"Error: Path does not exist: {args.path}", file=sys.stderr)
+            return 1
+
+    if args.command == "ask":
+        if not isinstance(args.question, str) or "\x00" in args.question:
+            print("Error: Question must not contain null bytes ('\\x00').", file=sys.stderr)
+            return 1
+        if not args.question.strip():
+            print("Error: Question must not be empty.", file=sys.stderr)
+            return 1
+
     try:
         embedder = _build_embedder(
             provider,
@@ -1194,30 +1245,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             generator=generator,
             mode=mode,
         )
-    except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        if args.command == "ingest":
+            created = pipeline.ingest_path(args.path)
+            st = pipeline.status()
+            print(f"Ingested {len(created)} chunks into {store_dir}")
+            print(_dumps_json(st))
+            return 0
+
+        if args.command == "ask":
+            resp = pipeline.ask(args.question, top_k=args.top_k)
+            print("=== Answer ===")
+            print(resp.answer)
+            print("\n=== Swarm Credit Settlement ===")
+            for cell in resp.candidate_cells:
+                w = resp.citations.get(cell.cell_id, 0.0)
+                p = resp.settled_payouts.get(cell.cell_id, 0.0)
+                tag = "ADOPTED" if w > 0.05 else "REJECTED (Free-Rider Penalty)"
+                safe_cid = _CTRL_CHARS_RE.sub("", str(cell.cell_id))
+                print(f"  [{tag}] {safe_cid} | cite={w:.2f} | payout={p:.3f} | energy={cell.energy:.3f}")
+            if resp.germinated_ids:
+                safe_germ = [_CTRL_CHARS_RE.sub("", str(gid)) for gid in resp.germinated_ids]
+                print(f"\nSuperbloom germinated spores: {safe_germ}")
+            return 0
+    except (TypeError, ValueError, FileNotFoundError, RuntimeError, ImportError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-
-    if args.command == "ingest":
-        created = pipeline.ingest_path(args.path)
-        st = pipeline.status()
-        print(f"Ingested {len(created)} chunks into {store_dir}")
-        print(_dumps_json(st))
-        return 0
-
-    if args.command == "ask":
-        resp = pipeline.ask(args.question, top_k=args.top_k)
-        print("=== Answer ===")
-        print(resp.answer)
-        print("\n=== Swarm Credit Settlement ===")
-        for cell in resp.candidate_cells:
-            w = resp.citations.get(cell.cell_id, 0.0)
-            p = resp.settled_payouts.get(cell.cell_id, 0.0)
-            tag = "ADOPTED" if w > 0.05 else "REJECTED (Free-Rider Penalty)"
-            print(f"  [{tag}] {cell.cell_id} | cite={w:.2f} | payout={p:.3f} | energy={cell.energy:.3f}")
-        if resp.germinated_ids:
-            print(f"\nSuperbloom germinated spores: {resp.germinated_ids}")
-        return 0
 
     return 1
 

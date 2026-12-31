@@ -14,7 +14,7 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ### Embedding プロバイダの選び方
 | 用途 | おすすめプロバイダ | 速度の目安 |
 | :--- | :--- | :--- |
-| **日本語・固有名詞・実運用（推奨）** | `fastembed`（`google/embeddinggemma-300m`、CPU ONNX）または `hf`（`cl-nagoya/ruri-v3-70m`）または `ollama`（`bge-m3`）または `openai` | AHS 検索エンジン本体は **`~0.1〜1.5 ms`**（2万件でも ~1.5 ms）。`recall` 全体時間は **クエリ埋め込み時間**（`embeddinggemma-300m` CPU で約 `9〜15 ms`）＋ エンジン時間です。**Linux での注意：** `fastembed` で 1,000 件以上を扱う場合、OpenBLAS と ONNX Runtime のスレッドプール競合（~10 倍の遅延）を防ぐため `export OPENBLAS_NUM_THREADS=1` を推奨します。 |
+| **日本語・固有名詞・実運用（推奨）** | `fastembed`（`google/embeddinggemma-300m`、CPU ONNX）または `hf`（`cl-nagoya/ruri-v3-70m`）または `ollama`（`bge-m3`）または `openai` | AHS 検索エンジン本体は **`~0.1〜1.5 ms`**（2万件でも ~1.5 ms）。`recall` 全体時間は **クエリ埋め込み時間**（`embeddinggemma-300m` CPU で約 `9〜15 ms`）＋ エンジン時間です。**Linux での注意：** `v0.10.2` 以降、`fastembed` / `hf` 併用時は AHS 側で自動的に `SGEMV` を行分割して OpenBLAS ↔ ONNX Runtime のスレッド競合（1,000 件超での ~10 倍遅延）を回避し、`fastembed` では `AHS_EMBED_THREADS` でのスレッド上限指定にも対応しています。`export OPENBLAS_NUM_THREADS=1` は 1 万件超のバッチ登録時など特別な場合のみ使い、大規模 `local`（2 万件など）には付けないでください（OpenBLAS 並列が効かなくなり `1.6 ms` → `7.7 ms` と遅くなります）。 |
 | **ゼロ依存 CI・テスト・オフライン試作** | `local`（`LocalHashingEmbedder`） | 全体 `~0.3 ms`・追加依存ゼロ。ただし日本語カタカナ固有名詞やバージョン番号差（`v3.1` vs `v3.2`）の識別には不向きです。 |
 
 ### プリセットモード（`--mode` / `AHS_MODE`）の選び方
@@ -99,9 +99,12 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ahs status --json
 
 # 2. 記憶の一覧表示（状態フィルタ・ISO-8601 日付範囲フィルタ対応）
+#    ※ 日付のみ (YYYY-MM-DD) は UTC 基準 (00:00:00Z〜23:59:59.999999Z) です。
+#      日本時間 (JST) の 1 日分で絞る場合は +09:00 オフセット付きで指定してください。
 ahs list
 ahs list --state quarantined
 ahs list --since 2026-12-20 --until 2026-12-31
+ahs list --since 2026-12-31T00:00:00+09:00 --until 2026-12-31T23:59:59.999999+09:00
 
 # 3. 誤って隔離された記憶を一軍へ復帰（rejection_count=0 にリセット）
 ahs revive mem_0001 mem_0002

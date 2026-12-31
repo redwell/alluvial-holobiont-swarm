@@ -99,6 +99,16 @@ def is_dense_neural_embedder(embedder: Embedder) -> bool:
     return isinstance(target, (OpenAIEmbedder, GeminiEmbedder))
 
 
+def has_inprocess_threadpool(embedder: Embedder) -> bool:
+    """Detect in-process threaded neural embedders (e.g., ONNX Runtime / PyTorch) that can contend with OpenBLAS."""
+    target: object = embedder
+    seen: set[int] = set()
+    while hasattr(target, "inner") and id(target) not in seen:
+        seen.add(id(target))
+        target = getattr(target, "inner")
+    return bool(getattr(target, "has_inprocess_threads", False))
+
+
 def build_swarm_for_mode(
     embedder: Embedder,
     mode: str | None = "agent",
@@ -129,4 +139,5 @@ def build_swarm_for_mode(
         kwargs["spore_index"] = spore_index
     swarm = AlluvialHolobiontSwarm(**kwargs)
     swarm.mode = profile.name
+    swarm._avoid_blas_threads = has_inprocess_threadpool(embedder)
     return swarm
