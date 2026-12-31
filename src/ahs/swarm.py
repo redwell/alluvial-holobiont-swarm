@@ -205,6 +205,7 @@ class AlluvialHolobiontSwarm:
         self.last_sleep_pruned: int = 0
         self.last_sleep_amnestied: int = 0
         self.mode: str = "agent"
+        self._avoid_blas_threads: bool = False
 
         # Vectorized Structure-of-Arrays (SoA) cache with O(1) incremental swap-remove buffers
         self._cache_dirty: bool = True
@@ -293,6 +294,23 @@ class AlluvialHolobiontSwarm:
             self._cache_dirty = True
         return created
 
+    _BLAS_SINGLE_THREAD_FLOATS: int = 24_576
+
+    def _matvec(self, mat: np.ndarray, vec: Vector) -> np.ndarray:
+        """Compute `mat @ vec`, slicing rows below OpenBLAS's multithreading cutoff (x86_64 & ARM64) when paired with an in-process neural threadpool."""
+        out_dtype = np.result_type(mat.dtype, vec.dtype)
+        if mat.shape[0] == 0:
+            return np.empty((0,), dtype=out_dtype)
+        if not self._avoid_blas_threads or mat.size <= self._BLAS_SINGLE_THREAD_FLOATS:
+            return mat @ vec
+        n_rows, n_cols = mat.shape
+        step = max(1, self._BLAS_SINGLE_THREAD_FLOATS // max(1, n_cols))
+        out = np.empty((n_rows,), dtype=out_dtype)
+        for start in range(0, n_rows, step):
+            end = min(start + step, n_rows)
+            out[start:end] = mat[start:end] @ vec
+        return out
+
     def _validate_dim(self, dim: int) -> None:
         if self._dim is None:
             self._dim = dim
@@ -332,7 +350,7 @@ class AlluvialHolobiontSwarm:
                     self._active_cone_axis = cand_axis
                 else:
                     # Verify it is a true global cone (even bottom-10% docs share strong positive projection)
-                    p10_proj = float(np.percentile(self._active_cores @ cand_axis, 10))
+                    p10_proj = float(np.percentile(self._matvec(self._active_cores, cand_axis), 10))
                     self._active_cone_axis = cand_axis if p10_proj > 0.20 else None
                     self._cone_verified_n = n_act
                     self._cone_verified_axis = cand_axis if self._active_cone_axis is not None else None
@@ -991,7 +1009,7 @@ class AlluvialHolobiontSwarm:
                 for winner, payout in adopted_records:
                     if payout <= 0.0 or not self._active_cells:
                         continue
-                    core_sims = self._active_cores @ winner.core_vec
+                    core_sims = self._matvec(self._active_cores, winner.core_vec)
                     rival_indices = np.flatnonzero(core_sims > self.displacement_threshold)
                     # Snapshot (rival, sim) before mutating active SoA via _sporulate_cell
                     rivals = [
@@ -1030,9 +1048,9 @@ class AlluvialHolobiontSwarm:
         if not self._active_cells:
             return None, 0.0
 
-        # Single BLAS SGEMV pass over all active receptors and cores
-        receptor_matches = np.maximum(0.0, self._active_receptors @ q)
-        core_matches = np.maximum(0.0, self._active_cores @ q)
+        # Single BLAS SGEMV pass over all active receptors and cores (row-sliced when avoiding BLAS/ONNX thread contention)
+        receptor_matches = np.maximum(0.0, self._matvec(self._active_receptors, q))
+        core_matches = np.maximum(0.0, self._matvec(self._active_cores, q))
         scores = 0.6 * receptor_matches + 0.4 * core_matches
 
         # Sparse O(degree) mycelial tube boost from previous hop
@@ -1140,7 +1158,7 @@ class AlluvialHolobiontSwarm:
 
         repulsion = np.zeros_like(cell.receptor_vec)
         if self._active_receptors.shape[0] > 1:
-            overlaps = self._active_receptors @ cell.receptor_vec
+            overlaps = self._matvec(self._active_receptors, cell.receptor_vec)
             if cell_idx is not None:
                 overlaps[cell_idx] = -1.0
             mask = overlaps > self.gause_threshold
@@ -1343,7 +1361,7 @@ class AlluvialHolobiontSwarm:
                     break
                 search_k = min(n_spores, search_k * 4)
         else:
-            resonances = self._spore_cores @ residual_q
+            resonances = self._matvec(self._spore_cores, residual_q)
             hit_indices = np.flatnonzero(resonances >= threshold)
             if hit_indices.size == 0:
                 return []
