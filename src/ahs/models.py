@@ -73,6 +73,7 @@ class KnowledgeCell:
     dormant_sleep_cycles: int = 0
     mean_shear_vec: Vector | None = None
     strain_dipole: Vector | None = None
+    created_at: str | None = None
 
     def __post_init__(self) -> None:
         core = normalize(self.core_vec).copy()

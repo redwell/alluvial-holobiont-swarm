@@ -379,6 +379,11 @@ def extract_multilingual_features(text: str) -> Dict[str, float]:
             if " " not in gram:
                 add(f"c2:{gram}", 0.25)
 
+    if not weights:
+        for ch in lowered:
+            if ch.isalnum():
+                add(f"u1:{ch}", 1.0)
+
     return weights
 
 

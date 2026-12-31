@@ -75,7 +75,7 @@ export OPENAI_API_KEY="sk-..."
 uv run python examples/agent_memory_openai.py
 ```
 
-オプション extras: `pip install -e ".[local-embed]"`（PyTorch 不要の CPU ONNX 推論 `fastembed`）、`".[hf]"`（日本語 `cl-nagoya/ruri-v3-70m`/`310m` 等の `sentence-transformers`）、`".[dev]"`（テスト・ビルド）、`".[rerank]"`（Cross-Encoder リランカー）、`".[bench]"`（オープンウェイト GPU ベンチマーク）。`ollama`・`openai-compat`（LM Studio / llama.cpp / vLLM）・`openai`・`gemini` は **追加依存ゼロ（標準ライブラリのみ）** で動作します。
+オプション extras: `pip install -e ".[local-embed]"`（PyTorch 不要の CPU ONNX 推論 `fastembed` — **日本語・固有名詞・実運用におすすめ**）、`".[hf]"`（日本語 `cl-nagoya/ruri-v3-70m`/`310m` 等の `sentence-transformers`）、`".[dev]"`（テスト・ビルド）、`".[rerank]"`（Cross-Encoder リランカー）、`".[bench]"`（オープンウェイト GPU ベンチマーク）。`ollama`・`openai-compat`（LM Studio / llama.cpp / vLLM）・`openai`・`gemini` は **追加依存ゼロ（標準ライブラリのみ）** で動作します。既定の `local` ハッシュ埋め込みはゼロ依存テスト・CI・オフライン試作用です。
 
 ### CLI（`ahs`）＆ AI コーディングツール向けゼロ依存 MCP サーバー（`ahs-mcp`）
 
@@ -93,18 +93,19 @@ uv run ahs --store .ahs_store status
 claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":"/path/to/.ahs_store","AHS_MODE":"wiki","AHS_AUTO_SLEEP_EVERY":"20"}}' -s user
 ```
 
-Cursor / Codex / Antigravity 向けの `mcpServers` JSON、OpenAI Embedding 連携、`AHS_INGEST_ROOT` サンドボックス設定、`CLAUDE.md` / `AGENTS.md` 用ルール例は **[docs/mcp.md](docs/mcp.md)** を参照してください。
+Cursor / Codex / Antigravity 向けの `mcpServers` JSON や設定リファレンスは **[docs/mcp.md](docs/mcp.md)** を参照してください。**AI コーディングツール／自律エージェント・cron／人間別の運用ルール＆コピペ用プロンプト例**は **[docs/operations.ja.md](docs/operations.ja.md)**（[English](docs/operations.md)）にまとめています。
 
-### ワンショット CLI として使う（`v0.9.0` プロセス跨ぎ `recall_id` ＆ 運用コマンド）
+### ワンショット CLI として使う（`v0.10.0` プロセス跨ぎ `recall_id`・`supersede`・`--dedupe`）
 
 常駐 MCP サーバーだけでなく、自作エージェントやシェルスクリプト・cron からも 1 コマンドずつ使えます。未精算の `recall_id` はストア内（`state/pending_traces.npz`）にアトミック永続化されるため、**別プロセスからの `feedback` 精算や MCP サーバー再起動跨ぎ**にも対応します：
 
 ```bash
 export AHS_STORE=./my_mem AHS_PROVIDER=fastembed
 
-ahs remember "API v2 のレート制限は 300 req/min。" --id rate_v2
-ahs recall "APIのレート制限は？" --json          # recall_id: rc_... を発行
-ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2   # 高速精算（モデル再ロード不要）
+ahs remember "API v2 のレート制限は 300 req/min。" --id rate_v2 --dedupe
+ahs supersede rate_v2 "API v3 のレート制限は 600 req/min。" --created-at 2026-12-31
+ahs recall "APIのレート制限は？" --json          # recall_id: rc_... ＋ created_at を発行
+ahs feedback rc_a1b2c3d4e5f6 --adopted mem_0002  # 高速精算（モデル再ロード不要）
 ahs feedback rc_test123456 --dismiss             # 無信号でトレース破棄（ペナルティなし）
 ahs list --state quarantined && ahs revive mem_0001
 ahs sleep && ahs status
@@ -117,7 +118,7 @@ ahs sleep && ahs status
 AHS は **「よく使う本だけ並んだ手元の本棚（一軍）」と「奥の書庫（休眠アーカイブ）」** のように動きます。
 
 1. **一軍（1〜2%）だけを超高速検索（`recall`）**
-   普段の質問は手元の小さな本棚だけを見るので 1〜3 ms で終わります。しかも似た文書を 3 件並べるのではなく、「1 件目で足りなかった情報」を補うように 2 件目・3 件目を選びます。
+   普段の質問は手元の小さな本棚だけを見るので、**検索エンジン本体は 0.1〜1.5 ms**（2 万件でも ~1.5 ms）で終わります（※クエリの埋め込み時間は別途：`embeddinggemma-300m` CPU で約 9〜15 ms）。しかも似た文書を 3 件並べるのではなく、「1 件目で足りなかった情報」を補うように 2 件目・3 件目を選びます。
 2. **LLM が実際に引用したかどうかで学習（`feedback`）**
    回答生成に使われた記憶の ID を `mem.feedback(hits, adopted=[...])` で渡すだけ。
    - **役に立った記憶**：エネルギーが増えて一軍に残り、ユーザーの言い回しへ少しずつ近づきます（原文から離れすぎないよう復元バネで固定）。

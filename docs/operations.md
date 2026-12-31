@@ -1,0 +1,129 @@
+# AHS Operations & Agent Prompt Guide
+
+Alluvial Holobiont Swarm (AHS) works differently depending on **who** is operating it:
+1. **AI Coding Tools** (Claude Code, Cursor, Codex, Antigravity via MCP)
+2. **Autonomous AI Agents & Cron Bots** (one-shot CLI scripts, daily briefing bots)
+3. **Human Operators** (inspecting, curating, recovering, and debugging stores)
+
+This guide defines the recommended setup, safety rules, and **copy-pasteable agent instructions** for each track.
+
+---
+
+## 0. Choosing an Embedder & Mode
+
+### Embedder Selection
+| Environment | Recommended Provider | Latency Note |
+| :--- | :--- | :--- |
+| **Production / Multilingual / Japanese / Proper Nouns** | `fastembed` (`google/embeddinggemma-300m`, CPU ONNX) or `hf` (`cl-nagoya/ruri-v3-70m`) or `ollama` (`bge-m3`) or `openai` | AHS engine routing is **`~0.1–1.5 ms`** (even at 20k docs). Total `recall` latency = **query embedding time** (`~9–15 ms` on CPU for `embeddinggemma-300m`) + engine routing. |
+| **Zero-dependency CI / Offline Unit Tests / Quick Prototypes** | `local` (`LocalHashingEmbedder`) | `~0.3 ms` total, 0 external deps. Not recommended for Japanese proper nouns, katakana, or version-number discrimination (`v3.1` vs `v3.2`). |
+
+### Preset Mode Selection (`--mode` / `AHS_MODE`)
+- **`agent`** *(default)*: Aggressive clutter eviction, no automatic amnesty (`amnesty_sleep_cycles=0`). Best when an agent actively gives accurate `feedback` every turn.
+- **`wiki`** *(recommended for portfolios, team conventions, daily news/knowledge bases)*: Higher source fidelity (`honesty_spring=0.16`), gentler decay, and **time-decayed amnesty** (`10` sleeps → probation), preventing accidental permanent quarantine of important facts.
+- **`strict`**: Recall-first for audit/legal/incident runbooks (`adaptive_hop_stopping=False`, fast amnesty `5` sleeps).
+
+---
+
+## 1. Track A: AI Coding Tools (MCP Server — `ahs-mcp`)
+
+Best for **Claude Code, Cursor, Codex, VS Code, Antigravity**.
+
+### Setup Checklist
+- Set `AHS_MODE=wiki` (for project conventions/architecture) or `agent`.
+- Set `AHS_AUTO_SLEEP_EVERY=20` so maintenance runs automatically without manual `sleep` calls.
+- Use `AHS_PROVIDER=fastembed` (or `ollama` / `openai`) for semantic & multilingual accuracy.
+- Omit `AHS_INGEST_ROOT` unless you explicitly want the agent to ingest local files.
+
+### Copy-Paste Prompt for `CLAUDE.md` / `.cursorrules` / `AGENTS.md`
+
+```markdown
+## Long-Term Memory Rules (AHS MCP)
+
+1. **Recall before answering**: Before answering questions about project architecture, conventions, past decisions, or user preferences, call `recall(query=...)`.
+   - For debug/verification probes where you do NOT intend to answer the user, ALWAYS pass `read_only: true`.
+2. **Close the feedback loop accurately**:
+   - After answering, call `feedback(recall_id=..., adopted_ids=[...])` with ONLY the exact `memory_id`s you actually relied on.
+   - Pass `adopted_ids: []` **ONLY** when the recalled candidates were genuinely wrong, outdated, or unhelpful (this applies strikes and quarantines bad memories after 3 strikes).
+   - If you aborted a task or ran a probe by mistake, call `feedback(recall_id=..., dismiss=true)` to discard the trace with **zero penalty**.
+3. **Writing & updating facts**:
+   - Store one atomic fact/decision per `remember()` call (include dates/versions when relevant via `created_at` or in text).
+   - Pass `dedupe_threshold: 0.95` when recording recurring observations to avoid duplicates.
+   - When a known rule or fact changes and you know the old `memory_id`, call `remember(content=..., supersede_id="<old_id>")` to atomically replace the old version instead of leaving duplicates.
+```
+
+---
+
+## 2. Track B: Autonomous AI Agents & Cron Bots (One-Shot CLI)
+
+Best for **scheduled briefing bots, research assistants, personal portfolio agents, OpenClaw/custom agents** that invoke `ahs` as separate short-lived shell commands.
+
+### Key Operational Rules
+- Export `AHS_STORE` and `AHS_PROVIDER` once in the agent environment.
+- Prefer **`ahs remember --lines - --dedupe --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines and skips near-identical duplicates.
+- Use **`ahs supersede <old_id> "<new fact>" --json`** whenever a follow-up explicitly updates an existing memory (retires the old ID immediately without waiting for 6 feedback cycles).
+- Use **`ahs recall ... --read-only`** for automated tests/health checks.
+- **Never clean up leftover test traces with `--none`!** Use **`ahs feedback <rid> --dismiss`** or **`ahs trace clear`** (zero signal, zero strikes).
+- Run **`ahs sleep --json`** on a periodic schedule (e.g. daily/weekly cron). Note: `feedback`, `sleep`, `status`, `list`, `trace`, `revive`, and `retire` all run in fast-path (`~50–100 ms`) without loading the embedding model.
+
+### Copy-Paste System Prompt for Autonomous CLI Agents
+
+```markdown
+## AHS Memory CLI Operating Rules
+
+Environment: `AHS_STORE` and `AHS_PROVIDER` are pre-configured. Always pass `--json`.
+
+1. **Answering questions (2-step loop)**:
+   - Step 1: Run `ahs recall "<query>" --top-k 3 --json`. Inspect `memories` (including `created_at` timestamps) and `recall_id`.
+   - Step 2: After drafting your answer, settle the trace:
+     - If specific memories helped: `ahs feedback <recall_id> --adopted <id1> <id2> --json`
+     - If all candidates were genuinely wrong/outdated: `ahs feedback <recall_id> --none --json` (warning: applies strikes; 3 strikes quarantines a memory!)
+     - If this was a test/cancelled lookup: `ahs feedback <recall_id> --dismiss --json` (zero penalty)
+2. **Testing / Verification**:
+   - ALWAYS pass `--read-only` to `ahs recall` during tests so no pending trace is created.
+   - To clean up leftover pending traces without penalizing any memory, run `ahs trace clear --json` (NEVER loop `feedback --none`).
+3. **Adding & Updating Facts (Daily Cron / Follow-ups)**:
+   - Batch new facts in one process: `printf "Fact 1\nFact 2\n" | ahs remember --lines - --dedupe --json`
+   - When a follow-up supersedes an existing memory `<old_id>`: `ahs supersede <old_id> "<updated fact>" --created-at YYYY-MM-DD --json`
+   - Do not store punctuation-only or empty snippets; include concrete entity names, dates, or versions.
+4. **Maintenance**:
+   - Periodically run `ahs sleep --json` and check `ahs status --json` (watch `quarantined_spores` and `pending_recall_traces`).
+```
+
+---
+
+## 3. Track C: Human Operators (Inspection, Curation & Recovery)
+
+Humans rarely need to call `feedback` manually—instead, use the fast-path inspection and lifecycle commands to audit and maintain the store:
+
+```bash
+# 1. Health overview (active cells, dormant & quarantined spores, pending traces)
+ahs status --json
+
+# 2. Inspect memories by lifecycle state (all | active | spores | dormant | quarantined)
+ahs list
+ahs list --state quarantined
+
+# 3. Recover accidentally quarantined memories back to ACTIVE (rejection_count=0)
+ahs revive mem_0001 mem_0002
+# Add --keep-receptor if you want to preserve learned phrasing drift
+
+# 4. Retire duplicates or obsolete facts safely (preserves all TLA+ invariants)
+ahs retire mem_0016              # quarantined SPORE (will not wake automatically)
+ahs retire mem_0009 --dormant    # plain dormant SPORE (can still auto-wake on strong match)
+
+# 5. Replace an outdated memory in one atomic command
+ahs supersede mem_0003 "Updated fact text with latest 2027 details." --created-at 2026-12-31
+
+# 6. Inspect or clear unsettled traces with zero penalty
+ahs trace list
+ahs trace clear
+```
+
+### Quick Troubleshooting Cheat Sheet
+| Symptom | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| Important memory stopped appearing in `recall` | Hit 3 strikes (`rejection_count >= 3`) from accidental `--none` or repeated unchosen lookups | Run `ahs list --state quarantined`, then `ahs revive <id>` |
+| Duplicate memories competing for Rank #1 | Re-added via `remember` while old version was active or quarantined | Run `ahs list`, keep the richer one, and `ahs retire <dup_id>` (use `--dedupe` or `supersede` going forward) |
+| Stale news article ranks above a newer follow-up | No `feedback` or `supersede` was applied yet | Call `ahs supersede <old_id> "<new fact>"` (or give positive `feedback` to the new memory) |
+| Katakana / Japanese proper nouns miss | Running with default `local` hashing embedder | Switch to `AHS_PROVIDER=fastembed` (`google/embeddinggemma-300m`) or `hf` (`cl-nagoya/ruri-v3-70m`) |
+| `Unknown or already-settled recall_id` | Trace already settled, dismissed, or evicted past the 64-trace FIFO cap | Run `ahs trace list` or issue a fresh `ahs recall` |

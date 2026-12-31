@@ -21,7 +21,14 @@ from .llm import (
     LLMGenerator,
     OpenAIChatGenerator,
 )
-from .memory import LivingMemory, _validate_memory_id
+from .memory import (
+    LivingMemory,
+    _has_meaningful_token,
+    _validate_content,
+    _validate_created_at,
+    _validate_dedupe_threshold,
+    _validate_memory_id,
+)
 from .models import Vector
 from .pipeline import AHSRAGPipeline
 from .presets import VALID_MODES, resolve_mode_profile
@@ -353,7 +360,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Split input by non-empty lines and batch-store each line as its own atomic memory (single model load)",
     )
+    p_remember.add_argument(
+        "--created-at",
+        type=str,
+        default=None,
+        help="Optional ISO-8601 timestamp (e.g. 2026-12-31T09:00:00Z; defaults to current UTC time)",
+    )
+    p_remember.add_argument(
+        "--dedupe",
+        action="store_true",
+        help="Skip creating duplicates if an active memory matches by normalized text or cosine >= 0.95",
+    )
+    p_remember.add_argument(
+        "--dedupe-threshold",
+        type=float,
+        default=None,
+        help="Custom cosine similarity deduplication threshold in (0.0, 1.0] (cannot combine with --dedupe)",
+    )
     p_remember.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_supersede = sub.add_parser(
+        "supersede",
+        parents=[common],
+        help="Atomically store a revised memory and retire/quarantine an outdated memory ID",
+    )
+    p_supersede.add_argument("old_memory_id", type=str, help="Existing memory ID to retire")
+    p_supersede.add_argument("content", nargs="?", default=None, help="Replacement text (omit or '-' to read stdin)")
+    p_supersede.add_argument("--id", "--memory-id", dest="memory_id", type=str, default=None, help="Optional new memory ID")
+    p_supersede.add_argument(
+        "--energy",
+        "--initial-energy",
+        dest="initial_energy",
+        type=float,
+        default=0.85,
+        help="Initial vitality for the new memory in [1e-5, max_energy] (default: 0.85)",
+    )
+    p_supersede.add_argument(
+        "--created-at",
+        type=str,
+        default=None,
+        help="Optional ISO-8601 timestamp for the replacement memory (defaults to current UTC time)",
+    )
+    p_supersede.add_argument(
+        "--dormant",
+        action="store_true",
+        help="Archive the old memory as plain dormant SPORE (rejection_count=0) instead of quarantined",
+    )
+    p_supersede.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_recall = sub.add_parser(
         "recall",
@@ -679,9 +732,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if len(snippet) > 84:
                     snippet = snippet[:81] + "..."
                 tag = str(r["lifecycle"]).upper()
+                safe_mid = _CTRL_CHARS_RE.sub("", str(r["memory_id"]))
+                safe_ts = _CTRL_CHARS_RE.sub("", str(r["created_at"]))[:10] if r.get("created_at") else ""
+                ts_part = f" | {safe_ts}" if safe_ts else ""
                 print(
-                    f"[{tag:<11}] {r['memory_id']} | E={r['energy']:.3f} | "
-                    f"rej={r['rejection_count']} | adopt={r['adoption_count']} | {snippet}"
+                    f"[{tag:<11}] {safe_mid} | E={r['energy']:.3f} | "
+                    f"rej={r['rejection_count']} | adopt={r['adoption_count']}{ts_part} | {snippet}"
                 )
         return 0
 
@@ -859,15 +915,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return 0
 
-    # Validate remember / recall arguments BEFORE initializing potentially heavy embedding models
+    # Validate remember / supersede / recall arguments BEFORE initializing potentially heavy embedding models
     if args.command == "remember":
         try:
             if args.lines and args.memory_id is not None:
                 raise ValueError("Cannot combine --lines with --id.")
+            if args.dedupe and args.dedupe_threshold is not None:
+                raise ValueError("Cannot combine --dedupe with --dedupe-threshold.")
+            dedupe_th = 0.95 if args.dedupe else _validate_dedupe_threshold(args.dedupe_threshold)
             if args.memory_id is not None:
                 _validate_memory_id(args.memory_id)
                 if "#clone" in args.memory_id:
                     raise ValueError("--id must not contain reserved delimiter '#clone'.")
+            if args.created_at is not None:
+                _validate_created_at(args.created_at)
             if not math.isfinite(args.initial_energy) or args.initial_energy < _MIN_INITIAL_ENERGY:
                 raise ValueError(f"--energy must be a finite number >= {_MIN_INITIAL_ENERGY}.")
             content = _read_bounded_stdin() if (args.content is None or args.content == "-") else args.content
@@ -875,10 +936,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lines = [line.strip() for line in content.splitlines() if line.strip()]
                 if not lines:
                     raise ValueError("No non-empty memory lines provided.")
+                for line in lines:
+                    _validate_content(line)
             else:
                 lines = []
-                if not content or not content.strip():
-                    raise ValueError("Memory content must not be empty.")
+                _validate_content(content)
             embedder = _build_embedder(
                 provider,
                 dim,
@@ -891,22 +953,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.initial_energy > max_e:
                 raise ValueError(f"--energy must be a finite number in [{_MIN_INITIAL_ENERGY}, {max_e}].")
             if args.lines:
-                mids = mem.remember_many(lines, initial_energy=args.initial_energy)
+                mids = mem.remember_many(
+                    lines,
+                    initial_energy=args.initial_energy,
+                    created_at=args.created_at,
+                    dedupe_threshold=dedupe_th,
+                )
                 payload = {
                     "memory_ids": mids,
                     "count": len(mids),
+                    "deduplicated_count": mem.last_remember_deduplicated_count,
                     "mode": mem.mode,
                     "status": mem.status(),
                 }
             else:
-                mid = mem.remember(content, memory_id=args.memory_id, initial_energy=args.initial_energy)
+                mid = mem.remember(
+                    content,
+                    memory_id=args.memory_id,
+                    initial_energy=args.initial_energy,
+                    created_at=args.created_at,
+                    dedupe_threshold=dedupe_th,
+                )
+                cell = mem.swarm.cells.get(mid)
                 payload = {
                     "memory_id": mid,
+                    "deduplicated": bool(mem.last_remember_deduplicated),
+                    "created_at": cell.created_at if cell is not None else None,
                     "mode": mem.mode,
                     "status": mem.status(),
                 }
             rendered = _dumps_json(payload)
-        except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        except (TypeError, ValueError, RuntimeError, ImportError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
@@ -917,15 +994,95 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.lines:
                 mids_list = payload["memory_ids"]
                 preview = ", ".join(mids_list[:5]) + (", ..." if len(mids_list) > 5 else "")  # type: ignore[index,arg-type]
+                dedup_note = (
+                    f", deduplicated={payload['deduplicated_count']}"
+                    if payload["deduplicated_count"]
+                    else ""
+                )
                 print(
                     f"Remembered {len(mids_list)} memories: {preview} "  # type: ignore[arg-type]
-                    f"(active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})"  # type: ignore[index]
+                    f"(active={st['active_cells']}, origins={st['unique_origins']}{dedup_note}, mode={payload['mode']})"  # type: ignore[index]
                 )
             else:
+                dedup_tag = " [DEDUPLICATED]" if payload["deduplicated"] else ""
                 print(
-                    f"Remembered {payload['memory_id']} "
+                    f"Remembered {payload['memory_id']}{dedup_tag} "
                     f"(active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})"  # type: ignore[index]
                 )
+        return 0
+
+    if args.command == "supersede":
+        try:
+            old_mid = _validate_memory_id(args.old_memory_id)
+            if args.memory_id is not None:
+                _validate_memory_id(args.memory_id)
+                if "#clone" in args.memory_id:
+                    raise ValueError("--id must not contain reserved delimiter '#clone'.")
+                if args.memory_id == old_mid:
+                    raise ValueError("--id must differ from old_memory_id; AHS origins are immutable.")
+            if args.created_at is not None:
+                _validate_created_at(args.created_at)
+            if not math.isfinite(args.initial_energy) or args.initial_energy < _MIN_INITIAL_ENERGY:
+                raise ValueError(f"--energy must be a finite number >= {_MIN_INITIAL_ENERGY}.")
+            content = _read_bounded_stdin() if (args.content is None or args.content == "-") else args.content
+            _validate_content(content, label="Replacement content")
+
+            store = SwarmSnapshotStore(store_dir)
+            if not store.exists():
+                raise FileNotFoundError(f"No AHS store found at {store_dir}")
+            # Pre-check old_mid existence / active state & explicit ID collision BEFORE loading heavy embedder
+            pre_mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
+            if old_mid not in pre_mem.swarm.cells:
+                raise KeyError(f"Unknown memory_id {old_mid!r}")
+            if pre_mem.swarm.cells[old_mid].state.value != "ACTIVE":
+                raise ValueError(
+                    f"memory_id {old_mid!r} is already retired ({pre_mem.swarm.cells[old_mid].state.value})."
+                )
+            if args.initial_energy > pre_mem.swarm.max_energy:
+                raise ValueError(
+                    f"--energy must be a finite number in [{_MIN_INITIAL_ENERGY}, {pre_mem.swarm.max_energy}]."
+                )
+            if args.memory_id is not None and args.memory_id in pre_mem._known_ids():
+                raise ValueError(
+                    f"memory_id {args.memory_id!r} already exists; AHS memories are immutable origins."
+                )
+
+            embedder = _build_embedder(
+                provider,
+                dim,
+                store_dir,
+                embed_model=embed_model,
+                embed_url=embed_url,
+            )
+            mem = LivingMemory.open(store_dir, embedder=embedder, mode=mode, auto_save=True)
+            max_e = mem.swarm.max_energy
+            if args.initial_energy > max_e:
+                raise ValueError(f"--energy must be a finite number in [{_MIN_INITIAL_ENERGY}, {max_e}].")
+            payload = mem.supersede(
+                old_mid,
+                content,
+                new_memory_id=args.memory_id,
+                initial_energy=args.initial_energy,
+                created_at=args.created_at,
+                quarantine_old=not args.dormant,
+            )
+            rendered = _dumps_json(payload)
+        except (KeyError, TypeError, ValueError, FileNotFoundError, RuntimeError, ImportError, OSError) as exc:
+            msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+            print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        if args.as_json:
+            print(rendered)
+        else:
+            st = payload["status"]
+            old_kind = "quarantined" if payload["quarantined_old"] else "dormant"
+            safe_old = _CTRL_CHARS_RE.sub("", str(payload["superseded_id"]))
+            safe_new = _CTRL_CHARS_RE.sub("", str(payload["memory_id"]))
+            print(
+                f"Superseded {safe_old} ({old_kind}) -> {safe_new} "
+                f"(active={st['active_cells']}, quarantined={st['quarantined_spores']}, mode={payload['mode']})"  # type: ignore[index]
+            )
         return 0
 
     if args.command == "recall":
@@ -934,6 +1091,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("Query must not be empty.")
             if args.top_k < 1 or args.top_k > _MAX_TOP_K:
                 raise ValueError(f"--top-k must be between 1 and {_MAX_TOP_K}.")
+            if not _has_meaningful_token(args.query):
+                payload = {
+                    "recall_id": None,
+                    "query": args.query,
+                    "read_only": args.read_only,
+                    "count": 0,
+                    "memories": [],
+                    "formatted_context": "",
+                }
+                rendered = _dumps_json(payload)
+                if args.as_json:
+                    print(rendered)
+                else:
+                    print("No memories recalled.")
+                return 0
             embedder = _build_embedder(
                 provider,
                 dim,
@@ -952,6 +1124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "energy": round(float(hit.energy), 6),
                     "hop": hit.hop,
                     "germinated_from_spore": hit.germinated_from_spore,
+                    "created_at": hit.created_at,
                 }
                 for hit in result
             ]
@@ -976,12 +1149,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 for m in memories:
                     spore_tag = " [GERMINATED]" if m["germinated_from_spore"] else ""
+                    safe_mid = _CTRL_CHARS_RE.sub("", str(m["memory_id"]))
+                    safe_ts = _CTRL_CHARS_RE.sub("", str(m["created_at"])) if m.get("created_at") else ""
+                    ts_tag = f", {safe_ts}" if safe_ts else ""
+                    safe_content = _CTRL_CHARS_RE.sub(" ", str(m["content"]))
                     print(
-                        f"[{m['memory_id']}] (score={m['score']:.3f}, energy={m['energy']:.3f}, hop={m['hop']}){spore_tag}\n"
-                        f"  {m['content']}"
+                        f"[{safe_mid}] (score={m['score']:.3f}, energy={m['energy']:.3f}, hop={m['hop']}{ts_tag}){spore_tag}\n"
+                        f"  {safe_content}"
                     )
                 if result.recall_id:
-                    first_id = shlex.quote(str(memories[0]["memory_id"]))
+                    first_id = shlex.quote(_CTRL_CHARS_RE.sub("", str(memories[0]["memory_id"])))
                     print(f"\nrecall_id: {result.recall_id}")
                     print(f"Next: ahs feedback {result.recall_id} --adopted {first_id}")
         return 0

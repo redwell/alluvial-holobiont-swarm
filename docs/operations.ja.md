@@ -1,0 +1,128 @@
+# AHS 運用＆エージェント指示（プロンプト）ガイド
+
+Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な運用方法が異なります：
+1. **AI コーディングツール**（Claude Code / Cursor / Codex / Antigravity — MCP 常駐）
+2. **自律 AI エージェント・cron ボット**（ワンショット CLI — MUSE / OpenClaw / 自作スクリプト）
+3. **人間による直接運用・メンテナンス**（状態確認・重複整理・誤隔離からの復旧）
+
+このガイドでは、それぞれの推奨設定と **そのままコピペして使えるエージェント向け指示文** をまとめています。
+
+---
+
+## 0. Embedding とモードの選び方
+
+### Embedding プロバイダの選び方
+| 用途 | おすすめプロバイダ | 速度の目安 |
+| :--- | :--- | :--- |
+| **日本語・固有名詞・実運用（推奨）** | `fastembed`（`google/embeddinggemma-300m`、CPU ONNX）または `hf`（`cl-nagoya/ruri-v3-70m`）または `ollama`（`bge-m3`）または `openai` | AHS 検索エンジン本体は **`~0.1〜1.5 ms`**（2万件でも ~1.5 ms）。`recall` 全体時間は **クエリ埋め込み時間**（`embeddinggemma-300m` CPU で約 `9〜15 ms`）＋ エンジン時間です。 |
+| **ゼロ依存 CI・テスト・オフライン試作** | `local`（`LocalHashingEmbedder`） | 全体 `~0.3 ms`・追加依存ゼロ。ただし日本語カタカナ固有名詞やバージョン番号差（`v3.1` vs `v3.2`）の識別には不向きです。 |
+
+### プリセットモード（`--mode` / `AHS_MODE`）の選び方
+- **`agent`** *(デフォルト)*：ノイズを積極的に自動隔離（恩赦なし：`amnesty_sleep_cycles=0`）。毎ターン正確な `feedback` が返るエージェント向け。
+- **`wiki`** *(保有株ノート・朝刊まとめ・社内ルールに推奨)*：原文忠実度が高く、**時間減衰の恩赦**（10 sleep ごとにストライク減刑）があるため、重要記憶の永久隔離を防ぎやすい。
+- **`strict`**：監査・法務・障害手順書向けの取りこぼし厳禁モード（早期打ち切りオフ・5 sleep で高速恩赦）。
+
+---
+
+## 1. パターン A：AI コーディングツール（MCP サーバー `ahs-mcp`）
+
+**Claude Code / Cursor / Codex / VS Code / Antigravity** 向け。
+
+### 推奨設定
+- プロジェクト規約・設計判断には `AHS_MODE=wiki` を推奨。
+- `AHS_AUTO_SLEEP_EVERY=20` を設定しておくと、手動 `sleep` なしで定期整理が回ります。
+- 日本語を扱う場合は `AHS_PROVIDER=fastembed`（または `ollama` / `openai`）を指定。
+
+### `CLAUDE.md` / `.cursorrules` / `AGENTS.md` 用コピペ指示文
+
+```markdown
+## 長期記憶の運用ルール（AHS MCP）
+
+1. **回答前に必ず検索する**：設計方針・規約・過去の決定・ユーザー設定を答える前に `recall(query=...)` を呼ぶこと。
+   - 動作確認やテスト目的の検索では、必ず `read_only: true` を付けること。
+2. **フィードバックの使い分けを厳守する**：
+   - 回答後、実際に根拠として使った `memory_id` だけを `feedback(recall_id=..., adopted_ids=[...])` で報告すること。
+   - `adopted_ids: []` は **返ってきた候補が本当に間違い・古い情報だった時だけ** 使うこと（ペナルティが入り、3回で隔離される）。
+   - テストや中断でトレースを片付けたい時は、必ず `feedback(recall_id=..., dismiss=true)` を使うこと（無信号・ペナルティなし）。
+3. **記憶の追加と更新**：
+   - 1 回の `remember()` には 1 つの独立した事実・ルールを入れること（日付やバージョンを明記し、必要なら `created_at` を渡す）。
+   - 重複登録を防ぐため、定常的な記録には `dedupe_threshold: 0.95` を付けること。
+   - 既存の記憶（`<old_id>`）の内容が改訂された場合は、`remember(content=..., supersede_id="<old_id>")` で古い記憶を原子的に置き換えること。
+```
+
+---
+
+## 2. パターン B：自律 AI エージェント・cron ボット（ワンショット CLI）
+
+**毎朝のニュース/市況まとめボット・個人アシスタント・OpenClaw / 自作スクリプト** 向け。
+
+### 運用のコツ
+- 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す。
+- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --json`** を使うと、ONNX モデルの起動が **1 回だけ** で済み、重複も自動で弾けます。
+- 続報や仕様変更で古い記憶を即座に置き換えたい時は **`ahs supersede <old_id> "<新しい事実>" --json`** を使う（フィードバック 6 回を待たずに 1 コマンドで差し替え完了）。
+- **テスト検索には必ず `--read-only` を付ける。**
+- **溜まったトレースの片付けに `--none` は絶対に使わない！** 必ず **`ahs feedback <rid> --dismiss`** または **`ahs trace clear`** を使う（無信号・ストライク 0）。
+- `feedback` / `sleep` / `status` / `list` / `trace` / `revive` / `retire` はすべて **モデル起動なしの高速パス（~50〜100 ms）** で動作します。
+
+### 自律 CLI エージェント向けコピペシステムプロンプト
+
+```markdown
+## AHS メモリ CLI 運用ルール
+
+前提：環境変数 `AHS_STORE` / `AHS_PROVIDER` 設定済み。コマンドには常に `--json` を付けること。
+
+1. **質問への回答（2ステップ）**：
+   - Step 1：`ahs recall "<質問>" --top-k 3 --json` を実行し、`memories`（`created_at` 日時含む）と `recall_id` を確認する。
+   - Step 2：回答を作ったあと、結果に応じて精算する：
+     - 記憶が役に立った：`ahs feedback <recall_id> --adopted <id1> <id2> --json`
+     - 候補がすべて本当に的外れ／古い情報だった：`ahs feedback <recall_id> --none --json`（※ペナルティ＆3回で隔離）
+     - テストや中断で精算を中止したい：`ahs feedback <recall_id> --dismiss --json`（無信号・安全）
+2. **テスト・確認時のルール**：
+   - 検証目的の検索には必ず `ahs recall ... --read-only --json` を使うこと。
+   - 未精算トレースを一括で片付けたい時は `ahs trace clear --json` を使うこと（`--none` で片付けてはいけない）。
+3. **日次 cron での追加・続報の置き換え**：
+   - 複数ファクトのまとめ登録：`printf "事実1\n事実2\n" | ahs remember --lines - --dedupe --json`
+   - 既存記憶 `<old_id>` の続報・改訂：`ahs supersede <old_id> "<最新内容>" --created-at YYYY-MM-DD --json`
+   - 記号だけのメモや空行は登録せず、固有名詞・日付・バージョンを含めること。
+4. **定期メンテナンス**：
+   - 定期的に `ahs sleep --json` を実行し、`ahs status --json` で `quarantined_spores` と `pending_recall_traces` を監視すること。
+```
+
+---
+
+## 3. パターン C：人間による確認・整理・復旧
+
+人間が直接ストアをメンテするときは、モデル起動不要の高速コマンド群を使います：
+
+```bash
+# 1. ストア全体の健康状態を確認（隔離件数 quarantined_spores・未精算件数）
+ahs status --json
+
+# 2. 記憶の一覧表示（all | active | spores | dormant | quarantined）
+ahs list
+ahs list --state quarantined
+
+# 3. 誤って隔離された記憶を一軍へ復帰（rejection_count=0 にリセット）
+ahs revive mem_0001 mem_0002
+# 学習済みの受容体ドリフトを維持したい場合は --keep-receptor を付与
+
+# 4. 重複や廃止ファクトを安全に休眠隔離（TLA+ 不変条件を厳守）
+ahs retire mem_0016              # 隔離 SPORE（検索に自動復帰しない）
+ahs retire mem_0009 --dormant    # 通常休眠 SPORE（強い一致があれば自動発芽可能）
+
+# 5. 古い記憶を 1 コマンドで最新版に差し替え
+ahs supersede mem_0003 "最新版の事実（2027年1月施行・詳細）" --created-at 2026-12-31
+
+# 6. 未精算トレースを無信号で確認・一括クリア
+ahs trace list
+ahs trace clear
+```
+
+### トラブルシュート早見表
+| 症状 | 主な原因 | 対処法 |
+| :--- | :--- | :--- |
+| 大事な記憶が急に検索に出なくなった | 誤った `--none` 等で 3 ストライク隔離された | `ahs list --state quarantined` で確認し、`ahs revive <id>` で復帰 |
+| 同じ話題の記憶が重複して順位がブレる | 既存記憶がある状態で `remember` を重ねた | `ahs list` で確認し、不要な方を `ahs retire <id>`（今後は `--dedupe` や `supersede` を使用） |
+| 続報より古い記事が上に出る | フィードバック未実施または `supersede` 未使用 | `ahs supersede <old_id> "<続報>"` で明示置換、または新記事へ `feedback --adopted` |
+| 日本語のカタカナ固有名詞が外れる | 既定の `local` ハッシュ埋め込みを使っている | `AHS_PROVIDER=fastembed`（`google/embeddinggemma-300m`）または `hf`（`cl-nagoya/ruri-v3-70m`）へ切替 |
+| `Unknown or already-settled recall_id` | 精算済み・破棄済み・または直近 64 件の上限から押し出された | `ahs trace list` で確認し、必要なら再度 `ahs recall` を実行 |
