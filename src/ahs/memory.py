@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import re
 import secrets
 from typing import Any, Dict, Iterator, List, Mapping, Sequence, Set, Tuple
 import warnings
@@ -52,6 +53,11 @@ class MemoryHit:
     created_at: str | None = None
 
 
+_ISO_DATE_OR_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+
+
 def _has_control_chars(text: str) -> bool:
     """Return True if `text` contains ASCII C0 (0x00-0x1F), DEL (0x7F), or C1 (0x80-0x9F) control chars."""
     return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
@@ -65,6 +71,8 @@ def _has_meaningful_token(text: str) -> bool:
 def _validate_content(content: object, *, label: str = "Memory content") -> str:
     if not isinstance(content, str):
         raise TypeError(f"{label} must be a str, got {type(content).__name__}")
+    if "\x00" in content:
+        raise ValueError(f"{label} must not contain null bytes ('\\x00')")
     if not content or not content.strip():
         raise ValueError(f"{label} must not be empty")
     if not _has_meaningful_token(content):
@@ -74,6 +82,19 @@ def _validate_content(content: object, *, label: str = "Memory content") -> str:
     return content
 
 
+def _parse_iso_timestamp(ts: str, *, end_of_day: bool = False) -> datetime:
+    """Parse a validated ISO-8601 date (`YYYY-MM-DD`) or datetime string into timezone-aware UTC datetime."""
+    if len(ts) == 10:
+        dt = datetime.fromisoformat(ts)
+        if end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return dt.replace(tzinfo=timezone.utc)
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _validate_created_at(created_at: object | None) -> str:
     if created_at is None:
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -81,7 +102,17 @@ def _validate_created_at(created_at: object | None) -> str:
         raise TypeError(f"created_at must be a str or None, got {type(created_at).__name__}")
     ts = created_at.strip()
     if not ts or len(ts) > 64 or _has_control_chars(ts):
-        raise ValueError("created_at must be a non-empty string (<= 64 chars) with no control characters")
+        raise ValueError("created_at must be a non-empty ISO-8601 string (<= 64 chars) with no control characters")
+    if not _ISO_DATE_OR_DATETIME_RE.match(ts):
+        raise ValueError(
+            f"created_at must be a valid ISO-8601 date or datetime (e.g. '2026-12-31' or '2026-12-31T09:00:00Z'), got {created_at!r}"
+        )
+    try:
+        _parse_iso_timestamp(ts)
+    except ValueError as exc:
+        raise ValueError(
+            f"created_at is not a valid calendar ISO-8601 date/datetime: {created_at!r}"
+        ) from exc
     return ts
 
 
@@ -344,41 +375,64 @@ class LivingMemory:
         else:
             self.store.save_state_only(self.swarm)
 
-    def _build_active_dedupe_index(self) -> Tuple[Dict[str, str], List[str], np.ndarray]:
-        """Build an O(1) normalized-text map and contiguous core matrix over ACTIVE cells."""
+    def _build_dedupe_index(
+        self,
+        *,
+        include_retired: bool = False,
+    ) -> Tuple[Dict[str, str], List[str], np.ndarray]:
+        """Build an O(1) normalized-text map and contiguous core matrix over candidate cells."""
         self.swarm._ensure_cache()
-        active_cells = self.swarm._active_cells
         norm_map: Dict[str, str] = {}
         ids: List[str] = []
-        for c in active_cells:
+        if not include_retired:
+            for c in self.swarm._active_cells:
+                norm_key = " ".join(c.content.split())
+                if norm_key not in norm_map:
+                    norm_map[norm_key] = c.cell_id
+                ids.append(c.cell_id)
+            return norm_map, ids, self.swarm._active_cores
+
+        # Include ACTIVE first (so exact ties prefer active over retired), then SPORE cells
+        all_cells = list(self.swarm._active_cells) + list(self.swarm._spore_cells)
+        for c in all_cells:
             norm_key = " ".join(c.content.split())
             if norm_key not in norm_map:
                 norm_map[norm_key] = c.cell_id
             ids.append(c.cell_id)
-        return norm_map, ids, self.swarm._active_cores
+        if not all_cells:
+            dim = self.swarm._dim or 0
+            return norm_map, ids, np.empty((0, dim), dtype=np.float32)
+        if self.swarm._spore_cores.shape[0] == 0:
+            return norm_map, ids, self.swarm._active_cores
+        if self.swarm._active_cores.shape[0] == 0:
+            return norm_map, ids, self.swarm._spore_cores
+        return norm_map, ids, np.vstack([self.swarm._active_cores, self.swarm._spore_cores])
 
-    def _find_duplicate_active_cell(
+    def _find_duplicate_cell(
         self,
         content: str,
         unit_vec: np.ndarray,
         threshold: float,
         *,
+        include_retired: bool = False,
         dedupe_index: Tuple[Dict[str, str], List[str], np.ndarray] | None = None,
     ) -> str | None:
-        """Find an existing ACTIVE cell matching by exact normalized text or core cosine >= threshold."""
-        norm_map, active_ids, active_cores = (
-            self._build_active_dedupe_index() if dedupe_index is None else dedupe_index
+        """Find an existing cell matching by exact normalized text or core cosine >= threshold."""
+        norm_map, cand_ids, cand_cores = (
+            self._build_dedupe_index(include_retired=include_retired)
+            if dedupe_index is None
+            else dedupe_index
         )
         norm_text = " ".join(content.split())
         exact_hit = norm_map.get(norm_text)
         if exact_hit is not None:
             return exact_hit
-        if not active_ids or active_cores.shape[0] == 0:
+        if not cand_ids or cand_cores.shape[0] == 0:
             return None
-        sims = active_cores @ unit_vec
+        sims = cand_cores @ unit_vec
         best_idx = int(np.argmax(sims))
         if float(sims[best_idx]) >= threshold:
-            return active_ids[best_idx]
+            return cand_ids[best_idx]
         return None
 
     def remember(
@@ -389,14 +443,16 @@ class LivingMemory:
         initial_energy: float = 0.85,
         created_at: str | None = None,
         dedupe_threshold: float | None = None,
+        dedupe_include_retired: bool = False,
         auto_save: bool | None = None,
     ) -> str:
         """Store a new atomic memory with zero write-time LLM calls.
 
         AHS origins are immutable: to revise an existing fact, store the updated
         version under a new `memory_id` (or use `supersede()` to replace an old ID atomically).
-        Pass `dedupe_threshold` (e.g. `0.95`) to return an existing ACTIVE `memory_id` instead of
-        creating a duplicate when an exact or near-identical active memory already exists.
+        Pass `dedupe_threshold` (e.g. `0.95`) to return an existing `memory_id` instead of
+        creating a duplicate when an exact or near-identical memory already exists.
+        Set `dedupe_include_retired=True` to also block re-ingesting already-superseded/retired memories.
         Returns the assigned (or deduplicated existing) `memory_id`.
         """
         self.last_remember_deduplicated = False
@@ -405,6 +461,10 @@ class LivingMemory:
             memory_id = _validate_memory_id(memory_id)
         ts = _validate_created_at(created_at)
         dedupe_th = _validate_dedupe_threshold(dedupe_threshold)
+        if not isinstance(dedupe_include_retired, bool):
+            raise TypeError(f"dedupe_include_retired must be a bool, got {type(dedupe_include_retired).__name__}")
+        if dedupe_include_retired and dedupe_th is None:
+            raise ValueError("dedupe_include_retired=True requires dedupe_threshold to be set")
         if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
             raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
         try:
@@ -423,7 +483,12 @@ class LivingMemory:
                 unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
                 reserved = self._known_ids_unlocked()
                 if dedupe_th is not None:
-                    dup_id = self._find_duplicate_active_cell(content, unit_vec, dedupe_th)
+                    dup_id = self._find_duplicate_cell(
+                        content,
+                        unit_vec,
+                        dedupe_th,
+                        include_retired=dedupe_include_retired,
+                    )
                     if dup_id is not None:
                         if memory_id is not None and memory_id in reserved and memory_id != dup_id:
                             raise ValueError(
@@ -459,7 +524,12 @@ class LivingMemory:
         unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
         reserved = self._known_ids()
         if dedupe_th is not None:
-            dup_id = self._find_duplicate_active_cell(content, unit_vec, dedupe_th)
+            dup_id = self._find_duplicate_cell(
+                content,
+                unit_vec,
+                dedupe_th,
+                include_retired=dedupe_include_retired,
+            )
             if dup_id is not None:
                 if memory_id is not None and memory_id in reserved and memory_id != dup_id:
                     raise ValueError(
@@ -488,6 +558,7 @@ class LivingMemory:
         initial_energy: float = 0.85,
         created_at: str | None = None,
         dedupe_threshold: float | None = None,
+        dedupe_include_retired: bool = False,
         auto_save: bool | None = None,
     ) -> List[str]:
         """Batch-store memories as `(memory_id, content)` tuples or plain `content` strings."""
@@ -498,6 +569,10 @@ class LivingMemory:
             )
         ts = _validate_created_at(created_at)
         dedupe_th = _validate_dedupe_threshold(dedupe_threshold)
+        if not isinstance(dedupe_include_retired, bool):
+            raise TypeError(f"dedupe_include_retired must be a bool, got {type(dedupe_include_retired).__name__}")
+        if dedupe_include_retired and dedupe_th is None:
+            raise ValueError("dedupe_include_retired=True requires dedupe_threshold to be set")
         if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
             raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
         try:
@@ -556,13 +631,13 @@ class LivingMemory:
             deduped_count = 0
 
             if dedupe_th is not None:
-                norm_map, active_ids, active_cores = self._build_active_dedupe_index()
-                if active_ids and active_cores.shape[0] > 0:
-                    all_sims = np.vstack(unit_vecs) @ active_cores.T
+                norm_map, cand_ids, cand_cores = self._build_dedupe_index(include_retired=dedupe_include_retired)
+                if cand_ids and cand_cores.shape[0] > 0:
+                    all_sims = np.vstack(unit_vecs) @ cand_cores.T
                 else:
                     all_sims = None
             else:
-                norm_map, active_ids, all_sims = {}, [], None
+                norm_map, cand_ids, all_sims = {}, [], None
 
             for idx, (mid, text) in enumerate(parsed_entries):
                 uv = unit_vecs[idx]
@@ -573,7 +648,7 @@ class LivingMemory:
                         row = all_sims[idx]
                         best_i = int(np.argmax(row))
                         if float(row[best_i]) >= dedupe_th:
-                            dup_id = active_ids[best_i]
+                            dup_id = cand_ids[best_i]
                     if dup_id is None:
                         dup_id = accepted_norm_map.get(norm_text)
                     if dup_id is None and accepted_buf is not None and accepted_count > 0:
@@ -1354,12 +1429,23 @@ class LivingMemory:
             seen.add(rid)
         return summaries
 
-    def list_memories(self, *, state: str = "all") -> List[Dict[str, Any]]:
-        """Inspect memories filtered by lifecycle state (`all`, `active`, `spores`, `dormant`, `quarantined`)."""
+    def list_memories(
+        self,
+        *,
+        state: str = "all",
+        since: str | None = None,
+        until: str | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Inspect memories filtered by lifecycle state and optional ISO-8601 `since`/`until` bounds."""
         valid_states = ("all", "active", "spores", "dormant", "quarantined")
         if not isinstance(state, str) or state.strip().lower() not in valid_states:
             raise ValueError(f"state must be one of {valid_states}, got {state!r}")
         filt = state.strip().lower()
+
+        since_dt = _parse_iso_timestamp(_validate_created_at(since), end_of_day=False) if since is not None else None
+        until_dt = _parse_iso_timestamp(_validate_created_at(until), end_of_day=True) if until is not None else None
+        if since_dt is not None and until_dt is not None and since_dt > until_dt:
+            raise ValueError(f"since ({since!r}) must be <= until ({until!r})")
 
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
@@ -1385,6 +1471,18 @@ class LivingMemory:
                 continue
             if filt == "quarantined" and lifecycle != "quarantined":
                 continue
+
+            if since_dt is not None or until_dt is not None:
+                if not c.created_at or not _ISO_DATE_OR_DATETIME_RE.match(c.created_at):
+                    continue
+                try:
+                    cell_dt = _parse_iso_timestamp(c.created_at, end_of_day=False)
+                except ValueError:
+                    continue
+                if since_dt is not None and cell_dt < since_dt:
+                    continue
+                if until_dt is not None and cell_dt > until_dt:
+                    continue
 
             rows.append(
                 {

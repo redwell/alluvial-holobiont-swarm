@@ -14,7 +14,7 @@ This guide defines the recommended setup, safety rules, and **copy-pasteable age
 ### Embedder Selection
 | Environment | Recommended Provider | Latency Note |
 | :--- | :--- | :--- |
-| **Production / Multilingual / Japanese / Proper Nouns** | `fastembed` (`google/embeddinggemma-300m`, CPU ONNX) or `hf` (`cl-nagoya/ruri-v3-70m`) or `ollama` (`bge-m3`) or `openai` | AHS engine routing is **`~0.1–1.5 ms`** (even at 20k docs). Total `recall` latency = **query embedding time** (`~9–15 ms` on CPU for `embeddinggemma-300m`) + engine routing. |
+| **Production / Multilingual / Japanese / Proper Nouns** | `fastembed` (`google/embeddinggemma-300m`, CPU ONNX) or `hf` (`cl-nagoya/ruri-v3-70m`) or `ollama` (`bge-m3`) or `openai` | AHS engine routing is **`~0.1–1.5 ms`** (even at 20k docs). Total `recall` latency = **query embedding time** (`~9–15 ms` on CPU for `embeddinggemma-300m`) + engine routing. **Linux tip:** set `export OPENBLAS_NUM_THREADS=1` when using `fastembed` with `1,000+` docs to avoid OpenBLAS ↔ ONNX Runtime thread-pool spin contention (~10× latency spike). |
 | **Zero-dependency CI / Offline Unit Tests / Quick Prototypes** | `local` (`LocalHashingEmbedder`) | `~0.3 ms` total, 0 external deps. Not recommended for Japanese proper nouns, katakana, or version-number discrimination (`v3.1` vs `v3.2`). |
 
 ### Preset Mode Selection (`--mode` / `AHS_MODE`)
@@ -59,8 +59,8 @@ Best for **scheduled briefing bots, research assistants, personal portfolio agen
 
 ### Key Operational Rules
 - Export `AHS_STORE` and `AHS_PROVIDER` once in the agent environment.
-- Prefer **`ahs remember --lines - --dedupe --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines and skips near-identical duplicates.
-- Use **`ahs supersede <old_id> "<new fact>" --json`** whenever a follow-up explicitly updates an existing memory (retires the old ID immediately without waiting for 6 feedback cycles).
+- Prefer **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines, skips near-identical duplicates, and prevents re-ingesting already-superseded old items.
+- Use **`ahs supersede <old_id> "<new fact>" --json`** whenever a follow-up or short addendum explicitly updates an existing memory (retires the old ID immediately without waiting for 6 feedback cycles; note that appending a short note to a long text has cosine `> 0.99` and would be skipped by `--dedupe`, so always use `supersede` for edits/addenda). If both old and new versions are already saved, simply call `ahs retire <old_id>`.
 - Use **`ahs recall ... --read-only`** for automated tests/health checks.
 - **Never clean up leftover test traces with `--none`!** Use **`ahs feedback <rid> --dismiss`** or **`ahs trace clear`** (zero signal, zero strikes).
 - Run **`ahs sleep --json`** on a periodic schedule (e.g. daily/weekly cron). Note: `feedback`, `sleep`, `status`, `list`, `trace`, `revive`, and `retire` all run in fast-path (`~50–100 ms`) without loading the embedding model.
@@ -99,9 +99,10 @@ Humans rarely need to call `feedback` manually—instead, use the fast-path insp
 # 1. Health overview (active cells, dormant & quarantined spores, pending traces)
 ahs status --json
 
-# 2. Inspect memories by lifecycle state (all | active | spores | dormant | quarantined)
+# 2. Inspect memories by lifecycle state & optional ISO-8601 date window
 ahs list
 ahs list --state quarantined
+ahs list --since 2026-12-20 --until 2026-12-31
 
 # 3. Recover accidentally quarantined memories back to ACTIVE (rejection_count=0)
 ahs revive mem_0001 mem_0002

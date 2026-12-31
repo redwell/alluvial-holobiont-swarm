@@ -90,11 +90,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "dedupe_threshold": {
                     "type": "number",
                     "description": (
-                        "Optional cosine similarity threshold in (0.0, 1.0] (e.g. 0.95). If an active memory "
+                        "Optional cosine similarity threshold in (0.0, 1.0] (e.g. 0.95). If a memory "
                         "matches by normalized text or >= threshold, returns its existing ID without duplicating."
                     ),
                     "exclusiveMinimum": 0.0,
                     "maximum": 1.0,
+                },
+                "dedupe_include_retired": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (requires `dedupe_threshold`), also deduplicate against retired/quarantined "
+                        "spores so re-ingesting superseded items does not resurrect them."
+                    ),
                 },
                 "supersede_id": {
                     "type": "string",
@@ -457,7 +464,15 @@ class AHSMCPServer:
     def _tool_remember(self, args: Mapping[str, Any]) -> Dict[str, Any]:
         extra_err = _check_allowed_keys(
             args,
-            {"content", "memory_id", "initial_energy", "created_at", "dedupe_threshold", "supersede_id"},
+            {
+                "content",
+                "memory_id",
+                "initial_energy",
+                "created_at",
+                "dedupe_threshold",
+                "dedupe_include_retired",
+                "supersede_id",
+            },
         )
         if extra_err:
             return _tool_error(extra_err)
@@ -489,13 +504,18 @@ class AHSMCPServer:
         if dedupe_threshold is not None:
             if not _is_finite_number(dedupe_threshold) or not (0.0 < float(dedupe_threshold) <= 1.0):
                 return _tool_error("`dedupe_threshold` must be a finite number in (0.0, 1.0].")
+        dedupe_include_retired = args.get("dedupe_include_retired", False)
+        if not isinstance(dedupe_include_retired, bool):
+            return _tool_error("`dedupe_include_retired` must be a boolean.")
+        if dedupe_include_retired and dedupe_threshold is None:
+            return _tool_error("`dedupe_include_retired: true` requires `dedupe_threshold`.")
 
         supersede_id = args.get("supersede_id")
         if supersede_id is not None:
             if not isinstance(supersede_id, str) or not supersede_id.strip():
                 return _tool_error("`supersede_id` must be a non-empty string when provided.")
-            if dedupe_threshold is not None:
-                return _tool_error("`supersede_id` cannot be combined with `dedupe_threshold`.")
+            if dedupe_threshold is not None or dedupe_include_retired:
+                return _tool_error("`supersede_id` cannot be combined with `dedupe_threshold` / `dedupe_include_retired`.")
             try:
                 sup_res = self.memory.supersede(
                     supersede_id,
@@ -514,6 +534,7 @@ class AHSMCPServer:
             initial_energy=float(initial_energy),
             created_at=created_at,
             dedupe_threshold=None if dedupe_threshold is None else float(dedupe_threshold),
+            dedupe_include_retired=dedupe_include_retired,
         )
         cell = self.memory.swarm.cells.get(mid)
         return self._tool_ok(

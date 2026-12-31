@@ -377,6 +377,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Custom cosine similarity deduplication threshold in (0.0, 1.0] (cannot combine with --dedupe)",
     )
+    p_remember.add_argument(
+        "--dedupe-include-retired",
+        action="store_true",
+        help="Also deduplicate against retired/quarantined spores (prevents cron re-ingestion of superseded items; implies --dedupe 0.95 if threshold omitted)",
+    )
     p_remember.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_supersede = sub.add_parser(
@@ -498,6 +503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="all",
         help="Filter by lifecycle state (default: all)",
     )
+    p_list.add_argument("--since", type=str, default=None, help="Include memories with created_at >= ISO date/datetime")
+    p_list.add_argument("--until", type=str, default=None, help="Include memories with created_at <= ISO date/datetime")
     p_list.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_revive = sub.add_parser(
@@ -710,15 +717,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "list":
         try:
             mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
-            rows = mem.list_memories(state=args.state)
+            rows = mem.list_memories(state=args.state, since=args.since, until=args.until)
             payload = {
                 "mode": mem.mode,
                 "state_filter": args.state,
+                "since": args.since,
+                "until": args.until,
                 "count": len(rows),
                 "memories": rows,
             }
             rendered = _dumps_json(payload)
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
@@ -922,7 +931,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("Cannot combine --lines with --id.")
             if args.dedupe and args.dedupe_threshold is not None:
                 raise ValueError("Cannot combine --dedupe with --dedupe-threshold.")
-            dedupe_th = 0.95 if args.dedupe else _validate_dedupe_threshold(args.dedupe_threshold)
+            if args.dedupe_threshold is not None:
+                dedupe_th = _validate_dedupe_threshold(args.dedupe_threshold)
+            elif args.dedupe or args.dedupe_include_retired:
+                dedupe_th = 0.95
+            else:
+                dedupe_th = None
             if args.memory_id is not None:
                 _validate_memory_id(args.memory_id)
                 if "#clone" in args.memory_id:
@@ -958,6 +972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     initial_energy=args.initial_energy,
                     created_at=args.created_at,
                     dedupe_threshold=dedupe_th,
+                    dedupe_include_retired=args.dedupe_include_retired,
                 )
                 payload = {
                     "memory_ids": mids,
@@ -973,6 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     initial_energy=args.initial_energy,
                     created_at=args.created_at,
                     dedupe_threshold=dedupe_th,
+                    dedupe_include_retired=args.dedupe_include_retired,
                 )
                 cell = mem.swarm.cells.get(mid)
                 payload = {
