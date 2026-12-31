@@ -621,7 +621,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
     )
 
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if args.command == "supersede" and args.content is None and unknown:
+        # Python 3.11 argparse eagerly binds optional positional `content` (`nargs="?"`) to None
+        # when an option (e.g. `--also-retire <id>`) sits between `old_memory_id` and `content`.
+        if len(unknown) == 1 and (unknown[0] == "-" or not unknown[0].startswith("-")):
+            args.content = unknown[0]
+            unknown = []
+        elif len(unknown) == 2 and unknown[0] == "--":
+            args.content = unknown[1]
+            unknown = []
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     opt_store = getattr(args, "store", None)
     opt_provider = getattr(args, "provider", None)
     opt_embed_model = getattr(args, "embed_model", None)
