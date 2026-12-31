@@ -72,7 +72,7 @@ export OPENAI_API_KEY="sk-..."
 uv run python examples/agent_memory_openai.py
 ```
 
-Optional extras: `pip install -e ".[local-embed]"` (PyTorch-free CPU ONNX via `fastembed`), `".[hf]"` (HuggingFace `sentence-transformers`, e.g. Japanese `cl-nagoya/ruri-v3-70m`/`310m`), `".[dev]"` (tests & wheel build), `".[rerank]"` (cross-encoder rerankers), `".[bench]"` (open-weight GPU benchmarks). `ollama`, `openai-compat` (LM Studio / llama.cpp / vLLM), `openai`, and `gemini` all work with **zero extra Python dependencies**.
+Optional extras: `pip install -e ".[local-embed]"` (PyTorch-free CPU ONNX via `fastembed` — **recommended for Japanese, proper nouns, and production**), `".[hf]"` (HuggingFace `sentence-transformers`, e.g. Japanese `cl-nagoya/ruri-v3-70m`/`310m`), `".[dev]"` (tests & wheel build), `".[rerank]"` (cross-encoder rerankers), `".[bench]"` (open-weight GPU benchmarks). `ollama`, `openai-compat` (LM Studio / llama.cpp / vLLM), `openai`, and `gemini` all work with **zero extra Python dependencies**. The built-in `local` hashing embedder is intended for zero-dep testing, CI, and offline prototypes.
 
 ### CLI (`ahs`) & Zero-Dependency MCP Server (`ahs-mcp`)
 
@@ -90,18 +90,19 @@ uv run ahs --store .ahs_store status
 claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":"/path/to/.ahs_store","AHS_MODE":"wiki","AHS_AUTO_SLEEP_EVERY":"20"}}' -s user
 ```
 
-Full setup snippets (Cursor, Codex, Antigravity, OpenAI embeddings, `AHS_INGEST_ROOT` sandboxing, and recommended `CLAUDE.md` / `AGENTS.md` rules) live in **[docs/mcp.md](docs/mcp.md)**.
+Full setup snippets (Cursor, Codex, Antigravity, OpenAI embeddings, `AHS_INGEST_ROOT` sandboxing) live in **[docs/mcp.md](docs/mcp.md)**. For role-specific playbooks and **copy-pasteable prompt rules** (AI Coding Tools vs. Autonomous CLI/Cron Agents vs. Human Operators), see **[docs/operations.md](docs/operations.md)** ([日本語版](docs/operations.ja.md)).
 
-### Use as a One-Shot Agent CLI (`v0.9.0` Cross-Process `recall_id` & Lifecycle Ops)
+### Use as a One-Shot Agent CLI (`v0.10.0` Cross-Process `recall_id`, `supersede`, `--dedupe`)
 
 Prefer shell/cron/custom-agent scripts over a resident MCP server? `recall_id` traces are persisted atomically inside the store (`state/pending_traces.npz`), so `recall` and `feedback` work seamlessly **across separate processes and MCP server restarts**:
 
 ```bash
 export AHS_STORE=./my_mem AHS_PROVIDER=fastembed
 
-ahs remember "API v2 rate limit is 300 req/min." --id rate_v2
-ahs recall "What is the API rate limit?" --json   # returns recall_id: rc_...
-ahs feedback rc_a1b2c3d4e5f6 --adopted rate_v2    # fast (~50 ms; skips model load!)
+ahs remember "API v2 rate limit is 300 req/min." --id rate_v2 --dedupe
+ahs supersede rate_v2 "API v3 rate limit is 600 req/min." --created-at 2026-12-31
+ahs recall "What is the API rate limit?" --json   # returns recall_id: rc_... + created_at
+ahs feedback rc_a1b2c3d4e5f6 --adopted mem_0002   # fast (~50 ms; skips model load!)
 ahs feedback rc_test123456 --dismiss              # no-signal trace cleanup (zero strikes)
 ahs list --state quarantined && ahs revive mem_0001
 ahs sleep && ahs status
@@ -113,7 +114,7 @@ ahs sleep && ahs status
 
 Think of AHS as a **living front desk backed by a deep cold archive**:
 
-1. **Two-tier memory (Active Desk vs. Cold Archive)**: Frequently useful memories stay in the tiny active pool (`1–2%` of total docs) for ~1 ms search. Unused memories go to sleep in the cold archive at zero runtime cost.
+1. **Two-tier memory (Active Desk vs. Cold Archive)**: Frequently useful memories stay in the tiny active pool (`1–2%` of total docs) for `~0.1–1.5 ms` **engine routing** *(excluding query embedding time, e.g., `~9–15 ms` on CPU with `embeddinggemma-300m`)*. Unused memories go to sleep in the cold archive at zero runtime cost.
 2. **Diverse multi-hop recall (`recall`)**: Instead of returning 3 near-duplicate chunks, each hop subtracts what the previous chunk already covered—bringing back complementary pieces of an answer.
 3. **Learn from real citations (`feedback`)**: After your LLM answers a question, you tell AHS which recalled memories were actually used (`adopted=[...]`).
    - **Helpful memories** gain energy and nudge their search vector slightly toward the user's phrasing (anchored by an elastic restoring force to the immutable original text).

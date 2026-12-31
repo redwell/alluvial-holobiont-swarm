@@ -31,10 +31,13 @@ SERVER_NAME = "alluvial-holobiont-swarm"
 
 SERVER_INSTRUCTIONS = (
     "Alluvial Holobiont Swarm (AHS) is a self-cleaning long-term memory engine with zero write-time LLM cost. "
-    "Workflow: (1) Call `recall` before answering project or preference questions. "
-    "(2) After answering, call `feedback` with the returned `recall_id` and the exact `memory_id`s you cited "
-    "so helpful memories strengthen while outdated/noisy rules automatically retire to the cold archive. "
-    "(3) Call `remember` to record new decisions or updated rules (always use a new `memory_id` for revisions)."
+    "Workflow: (1) Call `recall` before answering project, preference, or evolving-fact questions "
+    "(use `read_only: true` for test/debug probes). "
+    "(2) After answering, call `feedback` with `recall_id` and the exact `memory_id`s you cited "
+    "(pass `adopted_ids: []` ONLY when recalled candidates were genuinely wrong/outdated; "
+    "pass `dismiss: true` to discard a trace with zero penalty). "
+    "(3) Call `remember` to record new facts (pass `dedupe_threshold: 0.95` to avoid duplicates, or "
+    "`supersede_id` to atomically replace an outdated memory with a new revision)."
 )
 
 # Standard JSON-RPC 2.0 error codes
@@ -79,6 +82,26 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "number",
                     "description": "Optional initial vitality in [1e-5, max_energy], default 0.85.",
                     "exclusiveMinimum": 0.0,
+                },
+                "created_at": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 timestamp for this memory (defaults to current UTC time).",
+                },
+                "dedupe_threshold": {
+                    "type": "number",
+                    "description": (
+                        "Optional cosine similarity threshold in (0.0, 1.0] (e.g. 0.95). If an active memory "
+                        "matches by normalized text or >= threshold, returns its existing ID without duplicating."
+                    ),
+                    "exclusiveMinimum": 0.0,
+                    "maximum": 1.0,
+                },
+                "supersede_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional existing `memory_id` to atomically retire/quarantine while storing this "
+                        "updated revision under a new `memory_id`."
+                    ),
                 },
             },
             "required": ["content"],
@@ -432,7 +455,10 @@ class AHSMCPServer:
         return res
 
     def _tool_remember(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"content", "memory_id", "initial_energy"})
+        extra_err = _check_allowed_keys(
+            args,
+            {"content", "memory_id", "initial_energy", "created_at", "dedupe_threshold", "supersede_id"},
+        )
         if extra_err:
             return _tool_error(extra_err)
         content = args.get("content")
@@ -444,7 +470,7 @@ class AHSMCPServer:
                 return _tool_error("`memory_id` must be a non-empty string when provided.")
             if memory_id != memory_id.strip():
                 return _tool_error("`memory_id` must not have leading or trailing whitespace.")
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in memory_id):
+            if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in memory_id):
                 return _tool_error("`memory_id` must not contain control characters or null bytes.")
             if "#clone" in memory_id:
                 return _tool_error("`memory_id` must not contain reserved delimiter '#clone'.")
@@ -455,14 +481,46 @@ class AHSMCPServer:
                 f"`initial_energy` must be a finite number in [{MIN_INITIAL_ENERGY}, {max_e}]."
             )
 
+        created_at = args.get("created_at")
+        if created_at is not None and not isinstance(created_at, str):
+            return _tool_error("`created_at` must be a string when provided.")
+
+        dedupe_threshold = args.get("dedupe_threshold")
+        if dedupe_threshold is not None:
+            if not _is_finite_number(dedupe_threshold) or not (0.0 < float(dedupe_threshold) <= 1.0):
+                return _tool_error("`dedupe_threshold` must be a finite number in (0.0, 1.0].")
+
+        supersede_id = args.get("supersede_id")
+        if supersede_id is not None:
+            if not isinstance(supersede_id, str) or not supersede_id.strip():
+                return _tool_error("`supersede_id` must be a non-empty string when provided.")
+            if dedupe_threshold is not None:
+                return _tool_error("`supersede_id` cannot be combined with `dedupe_threshold`.")
+            try:
+                sup_res = self.memory.supersede(
+                    supersede_id,
+                    content,
+                    new_memory_id=memory_id,
+                    initial_energy=float(initial_energy),
+                    created_at=created_at,
+                )
+            except KeyError as exc:
+                return _tool_error(exc.args[0] if exc.args else str(exc))
+            return self._tool_ok(sup_res)
+
         mid = self.memory.remember(
             content,
             memory_id=memory_id,
             initial_energy=float(initial_energy),
+            created_at=created_at,
+            dedupe_threshold=None if dedupe_threshold is None else float(dedupe_threshold),
         )
+        cell = self.memory.swarm.cells.get(mid)
         return self._tool_ok(
             {
                 "memory_id": mid,
+                "deduplicated": bool(self.memory.last_remember_deduplicated),
+                "created_at": cell.created_at if cell is not None else None,
                 "mode": self.memory.mode,
                 "status": self.memory.status(),
             }
@@ -494,6 +552,7 @@ class AHSMCPServer:
                 "energy": round(float(hit.energy), 6),
                 "hop": hit.hop,
                 "germinated_from_spore": hit.germinated_from_spore,
+                "created_at": hit.created_at,
             }
             for hit in result
         ]

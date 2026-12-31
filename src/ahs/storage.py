@@ -7,7 +7,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
+import threading
 import time
 from typing import Any, Dict, Iterator, List, Tuple
 
@@ -75,6 +77,7 @@ _CONFIG_KEYS = (
 _MAX_PENDING_ARCHIVE_BYTES = 64 * 1024 * 1024  # 64 MiB cap against crafted archives
 _MAX_PENDING_QUERY_CHARS = 4096
 _MAX_SETTLED_TOMBSTONES = 256
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 def _reject_json_constant(token: str) -> object:
@@ -94,7 +97,39 @@ def _is_finite_real(val: object) -> bool:
         return False
 
 
-def _atomic_write_json(path: Path, payload: object) -> None:
+def _read_text_with_fstat(path: Path) -> Tuple[str, Tuple[int, int, int, int, int]]:
+    """Read UTF-8 text and its exact `fstat` signature from a single open file descriptor."""
+    fd = os.open(path, os.O_RDONLY)
+    owns_fd = True
+    try:
+        st = os.fstat(fd)
+        sig = (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size))
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+        owns_fd = False
+        with fh:
+            text = fh.read()
+        return text, sig
+    finally:
+        if owns_fd:
+            os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: object) -> Tuple[int, int, int, int, int] | None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -103,7 +138,10 @@ def _atomic_write_json(path: Path, payload: object) -> None:
             fh.write(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             fh.flush()
             os.fsync(fh.fileno())
+            st = os.fstat(fh.fileno())
+            sig = (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size))
         os.replace(tmp, path)
+        return sig
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -147,29 +185,50 @@ class SwarmSnapshotStore:
 
         self._known_vault_origins: set[str] | None = None
         self.last_loaded_rev: int = 0
+        self._cache_lock = threading.Lock()
+        self._state_header_cache: Tuple[Tuple[int, int, int, int, int], int, Tuple[str, ...]] | None = None
+
+    @staticmethod
+    def _stat_sig_from_stat(st: os.stat_result) -> Tuple[int, int, int, int, int]:
+        return (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size))
 
     def _read_state_header_unlocked(self) -> Tuple[int, List[str]]:
-        """Read `(state_rev, settled_trace_ids)` from `state/cells.json` if present."""
+        """Read `(state_rev, settled_trace_ids)` from `state/cells.json`, using atomic fd+stat cache."""
         if not self.state_meta_path.exists():
+            with self._cache_lock:
+                self._state_header_cache = None
             return 0, []
         try:
-            payload = json.loads(
-                self.state_meta_path.read_text(encoding="utf-8"),
-                parse_constant=_reject_json_constant,
-            )
+            st = self.state_meta_path.stat()
+            sig = self._stat_sig_from_stat(st)
+        except OSError:
+            sig = None
+        if sig is not None:
+            with self._cache_lock:
+                cached = self._state_header_cache
+            if cached is not None and cached[0] == sig:
+                return cached[1], list(cached[2])
+
+        try:
+            raw_text, f_sig = _read_text_with_fstat(self.state_meta_path)
+            payload = json.loads(raw_text, parse_constant=_reject_json_constant)
         except Exception as exc:
+            with self._cache_lock:
+                self._state_header_cache = None
             raise ValueError(f"Corrupted AHS state metadata at {self.state_meta_path}: {exc}") from exc
         if not isinstance(payload, dict):
+            with self._cache_lock:
+                self._state_header_cache = None
             raise ValueError(f"Corrupted AHS state metadata at {self.state_meta_path}: expected JSON object")
         raw_rev = payload.get("state_rev", 0)
         rev = int(raw_rev) if _is_real_int(raw_rev) and raw_rev >= 0 else 0
         raw_settled = payload.get("settled_trace_ids", [])
-        settled = (
-            [str(x) for x in raw_settled if isinstance(x, str) and x]
-            if isinstance(raw_settled, list)
-            else []
-        )
-        return rev, settled
+        settled = tuple(
+            str(x) for x in raw_settled if isinstance(x, str) and x
+        ) if isinstance(raw_settled, list) else ()
+        with self._cache_lock:
+            self._state_header_cache = (f_sig, rev, settled)
+        return rev, list(settled)
 
     def _read_state_rev_unlocked(self) -> int:
         rev, _ = self._read_state_header_unlocked()
@@ -304,6 +363,7 @@ class SwarmSnapshotStore:
                 "adoption_count": int(c.adoption_count),
                 "home_core_affinity": round(float(c.home_core_affinity), 6),
                 "dormant_sleep_cycles": int(c.dormant_sleep_cycles),
+                "created_at": c.created_at,
             }
             for c in cells_ordered
         ]
@@ -334,7 +394,7 @@ class SwarmSnapshotStore:
             save_kwargs["explicit_cone_axis"] = np.asarray(swarm._explicit_cone_axis, dtype=np.float32)
         # Write vectors before metadata so `cells.json` acts as the atomic commit point
         _atomic_savez(self.state_vecs_path, **save_kwargs)
-        _atomic_write_json(
+        written_sig = _atomic_write_json(
             self.state_meta_path,
             {
                 "dim": dim,
@@ -347,7 +407,34 @@ class SwarmSnapshotStore:
             },
         )
         self.last_loaded_rev = next_rev
+        with self._cache_lock:
+            self._state_header_cache = (
+                (written_sig, next_rev, tuple(settled_tombstones)) if written_sig is not None else None
+            )
         return next_rev
+
+    def _save_full_transactional_unlocked(self, swarm: AlluvialHolobiontSwarm) -> int:
+        """Sync Vault and save State, rolling back Vault files if State persistence fails."""
+        prev_meta = self.vault_meta_path.read_bytes() if self.vault_meta_path.exists() else None
+        prev_cores = self.vault_cores_path.read_bytes() if self.vault_cores_path.exists() else None
+        added = self._sync_vault_unlocked(swarm)
+        try:
+            return self._save_state_only_unlocked(swarm)
+        except BaseException:
+            if added > 0 or prev_meta is None or prev_cores is None:
+                try:
+                    if prev_meta is not None:
+                        _atomic_write_bytes(self.vault_meta_path, prev_meta)
+                    else:
+                        self.vault_meta_path.unlink(missing_ok=True)
+                    if prev_cores is not None:
+                        _atomic_write_bytes(self.vault_cores_path, prev_cores)
+                    else:
+                        self.vault_cores_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._known_vault_origins = None
+            raise
 
     def save(self, swarm: AlluvialHolobiontSwarm) -> int:
         """Sync any newly added origins to Vault, then checkpoint the lightweight state tier."""
@@ -385,14 +472,16 @@ class SwarmSnapshotStore:
                     vec.flags.writeable = False
                     origin_cores[str(oid)] = vec
 
-            state_payload = json.loads(
-                self.state_meta_path.read_text(encoding="utf-8"),
-                parse_constant=_reject_json_constant,
-            )
+            state_raw_text, state_sig = _read_text_with_fstat(self.state_meta_path)
+            state_payload = json.loads(state_raw_text, parse_constant=_reject_json_constant)
             if not isinstance(state_payload, dict):
                 raise ValueError("state cells.json must be a JSON object")
             raw_rev = state_payload.get("state_rev", 0)
             loaded_rev = int(raw_rev) if _is_real_int(raw_rev) and raw_rev >= 0 else 0
+            raw_settled = state_payload.get("settled_trace_ids", [])
+            loaded_settled = tuple(
+                str(x) for x in raw_settled if isinstance(x, str) and x
+            ) if isinstance(raw_settled, list) else ()
             raw_cfg = state_payload.get("config", {})
             filtered_cfg = {k: raw_cfg[k] for k in _CONFIG_KEYS if k in raw_cfg} if isinstance(raw_cfg, dict) else {}
             if spore_index is not None:
@@ -446,6 +535,12 @@ class SwarmSnapshotStore:
                     eff_dormant = 0
                 else:
                     eff_dormant = max(0, raw_dormant) if (is_spore and rej_count >= 2) else 0
+                raw_created_at = c_meta.get("created_at")
+                if isinstance(raw_created_at, str):
+                    cleaned_ts = _CTRL_CHARS_RE.sub("", raw_created_at).strip()[:64]
+                    eff_created_at = cleaned_ts if cleaned_ts else None
+                else:
+                    eff_created_at = None
                 cell = KnowledgeCell(
                     cell_id=str(c_meta["cell_id"]),
                     content=origins_text[oid],
@@ -466,13 +561,18 @@ class SwarmSnapshotStore:
                     dormant_sleep_cycles=eff_dormant,
                     mean_shear_vec=None if is_spore else mean_shears[idx],
                     strain_dipole=None if is_spore else dipoles[idx],
+                    created_at=eff_created_at,
                 )
                 if is_spore:
                     spore_ids.add(cell.cell_id)
                 swarm.cells[cell.cell_id] = cell
         except FileNotFoundError:
+            with self._cache_lock:
+                self._state_header_cache = None
             raise
         except Exception as exc:
+            with self._cache_lock:
+                self._state_header_cache = None
             raise ValueError(f"Corrupted snapshot at {self.root_dir}: {exc}") from exc
 
         if spore_ids:
@@ -481,6 +581,8 @@ class SwarmSnapshotStore:
         swarm._cache_dirty = True
         self._known_vault_origins = set(origins_text.keys())
         self.last_loaded_rev = loaded_rev
+        with self._cache_lock:
+            self._state_header_cache = (state_sig, loaded_rev, loaded_settled)
         return swarm
 
     # ------------------------------------------------------------------

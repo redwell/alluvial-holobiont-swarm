@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
@@ -48,6 +49,69 @@ class MemoryHit:
     energy: float
     hop: int
     germinated_from_spore: bool = False
+    created_at: str | None = None
+
+
+def _has_control_chars(text: str) -> bool:
+    """Return True if `text` contains ASCII C0 (0x00-0x1F), DEL (0x7F), or C1 (0x80-0x9F) control chars."""
+    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+
+
+def _has_meaningful_token(text: str) -> bool:
+    """Return True if `text` contains at least one Unicode letter or digit."""
+    return any(ch.isalnum() for ch in text)
+
+
+def _validate_content(content: object, *, label: str = "Memory content") -> str:
+    if not isinstance(content, str):
+        raise TypeError(f"{label} must be a str, got {type(content).__name__}")
+    if not content or not content.strip():
+        raise ValueError(f"{label} must not be empty")
+    if not _has_meaningful_token(content):
+        raise ValueError(
+            f"{label} must contain at least one letter or digit (punctuation/symbol-only memories are rejected)"
+        )
+    return content
+
+
+def _validate_created_at(created_at: object | None) -> str:
+    if created_at is None:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not isinstance(created_at, str):
+        raise TypeError(f"created_at must be a str or None, got {type(created_at).__name__}")
+    ts = created_at.strip()
+    if not ts or len(ts) > 64 or _has_control_chars(ts):
+        raise ValueError("created_at must be a non-empty string (<= 64 chars) with no control characters")
+    return ts
+
+
+def _validate_dedupe_threshold(dedupe_threshold: object | None) -> float | None:
+    if dedupe_threshold is None:
+        return None
+    if isinstance(dedupe_threshold, bool) or not isinstance(dedupe_threshold, (int, float)):
+        raise ValueError(f"dedupe_threshold must be a finite number in (0.0, 1.0], got {dedupe_threshold!r}")
+    try:
+        val = float(dedupe_threshold)
+    except OverflowError as exc:
+        raise ValueError(f"dedupe_threshold is out of range: {dedupe_threshold!r}") from exc
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        raise ValueError(f"dedupe_threshold must be finite and in (0.0, 1.0], got {dedupe_threshold!r}")
+    return val
+
+
+def _prepare_unit_vector(raw_vec: object, expected_dim: int | None) -> np.ndarray:
+    """Coerce an embedding vector to a finite, unit-normalized 1D float32 array and verify dimension."""
+    arr = np.asarray(raw_vec, dtype=np.float32)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError(f"Expected non-empty 1D embedding vector, got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Embedding vector contains non-finite values (NaN or Inf)")
+    if expected_dim is not None and int(arr.shape[0]) != expected_dim:
+        raise ValueError(f"Embedding vector dim ({arr.shape[0]}) does not match swarm dim ({expected_dim})")
+    n = float(np.linalg.norm(arr.astype(np.float64, copy=False)))
+    if n < 1e-12:
+        return np.zeros_like(arr, dtype=np.float32)
+    return (arr / n).astype(np.float32, copy=False)
 
 
 def _validate_memory_id(memory_id: object) -> str:
@@ -55,7 +119,7 @@ def _validate_memory_id(memory_id: object) -> str:
         raise ValueError("memory_id must be a non-empty string")
     if memory_id != memory_id.strip():
         raise ValueError("memory_id must not have leading or trailing whitespace")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in memory_id):
+    if _has_control_chars(memory_id):
         raise ValueError("memory_id must not contain control characters or null bytes")
     return memory_id
 
@@ -176,6 +240,8 @@ class LivingMemory:
         self._persisted_trace_ids: Set[str] = set()
         self._deferred_settled_trace_ids: Set[str] = set()
         self._store_rev: int | None = None
+        self.last_remember_deduplicated: bool = False
+        self.last_remember_deduplicated_count: int = 0
 
     @property
     def mode(self) -> str:
@@ -278,37 +344,94 @@ class LivingMemory:
         else:
             self.store.save_state_only(self.swarm)
 
+    def _build_active_dedupe_index(self) -> Tuple[Dict[str, str], List[str], np.ndarray]:
+        """Build an O(1) normalized-text map and contiguous core matrix over ACTIVE cells."""
+        self.swarm._ensure_cache()
+        active_cells = self.swarm._active_cells
+        norm_map: Dict[str, str] = {}
+        ids: List[str] = []
+        for c in active_cells:
+            norm_key = " ".join(c.content.split())
+            if norm_key not in norm_map:
+                norm_map[norm_key] = c.cell_id
+            ids.append(c.cell_id)
+        return norm_map, ids, self.swarm._active_cores
+
+    def _find_duplicate_active_cell(
+        self,
+        content: str,
+        unit_vec: np.ndarray,
+        threshold: float,
+        *,
+        dedupe_index: Tuple[Dict[str, str], List[str], np.ndarray] | None = None,
+    ) -> str | None:
+        """Find an existing ACTIVE cell matching by exact normalized text or core cosine >= threshold."""
+        norm_map, active_ids, active_cores = (
+            self._build_active_dedupe_index() if dedupe_index is None else dedupe_index
+        )
+        norm_text = " ".join(content.split())
+        exact_hit = norm_map.get(norm_text)
+        if exact_hit is not None:
+            return exact_hit
+        if not active_ids or active_cores.shape[0] == 0:
+            return None
+        sims = active_cores @ unit_vec
+        best_idx = int(np.argmax(sims))
+        if float(sims[best_idx]) >= threshold:
+            return active_ids[best_idx]
+        return None
+
     def remember(
         self,
         content: str,
         *,
         memory_id: str | None = None,
         initial_energy: float = 0.85,
+        created_at: str | None = None,
+        dedupe_threshold: float | None = None,
         auto_save: bool | None = None,
     ) -> str:
         """Store a new atomic memory with zero write-time LLM calls.
 
         AHS origins are immutable: to revise an existing fact, store the updated
-        version under a new `memory_id` so the immune system can supersede the old cell.
-        Returns the assigned `memory_id`.
+        version under a new `memory_id` (or use `supersede()` to replace an old ID atomically).
+        Pass `dedupe_threshold` (e.g. `0.95`) to return an existing ACTIVE `memory_id` instead of
+        creating a duplicate when an exact or near-identical active memory already exists.
+        Returns the assigned (or deduplicated existing) `memory_id`.
         """
-        if not content or not content.strip():
-            raise ValueError("Memory content must not be empty")
+        self.last_remember_deduplicated = False
+        _validate_content(content)
         if memory_id is not None:
             memory_id = _validate_memory_id(memory_id)
+        ts = _validate_created_at(created_at)
+        dedupe_th = _validate_dedupe_threshold(dedupe_threshold)
+        if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
+            raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
+        try:
+            e_val = float(initial_energy)
+        except OverflowError as exc:
+            raise ValueError(f"initial_energy is out of range: {initial_energy!r}") from exc
+        if not math.isfinite(e_val) or e_val <= 0.0:
+            raise ValueError(f"initial_energy must be finite and > 0.0, got {initial_energy!r}")
 
         should_save = self.auto_save if auto_save is None else auto_save
         if should_save and self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
-            # Fail fast on obvious duplicate before paying embedding cost
-            if memory_id is not None and memory_id in self._known_ids():
-                raise ValueError(
-                    f"memory_id {memory_id!r} already exists; AHS memories are immutable origins—use a new memory_id for revisions"
-                )
             vec = self.embedder.embed_documents([content])[0]
             with self.store._file_lock(exclusive=True):
                 self._sync_from_store_unlocked()
+                unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
                 reserved = self._known_ids_unlocked()
+                if dedupe_th is not None:
+                    dup_id = self._find_duplicate_active_cell(content, unit_vec, dedupe_th)
+                    if dup_id is not None:
+                        if memory_id is not None and memory_id in reserved and memory_id != dup_id:
+                            raise ValueError(
+                                f"memory_id {memory_id!r} already exists; AHS memories are immutable origins—use a new memory_id for revisions"
+                            )
+                        self.last_remember_deduplicated = True
+                        return dup_id
+                prev_seq = self._id_seq
                 if memory_id is None:
                     mid = self._next_memory_id(reserved)
                 else:
@@ -317,16 +440,34 @@ class LivingMemory:
                             f"memory_id {memory_id!r} already exists; AHS memories are immutable origins—use a new memory_id for revisions"
                         )
                     mid = memory_id
-                self.swarm.release_document(mid, content, vec, initial_energy=initial_energy)
+                had_store = self.store.exists()
                 try:
-                    self.store._sync_vault_unlocked(self.swarm)
-                    self._store_rev = self.store._save_state_only_unlocked(self.swarm)
+                    self.swarm.release_document(mid, content, unit_vec, initial_energy=e_val)
+                    self.swarm.cells[mid].created_at = ts
+                    self._store_rev = self.store._save_full_transactional_unlocked(self.swarm)
                 except BaseException:
-                    self._safe_rollback_from_store_unlocked()
+                    self._id_seq = prev_seq
+                    if had_store:
+                        self._safe_rollback_from_store_unlocked()
+                    else:
+                        self.swarm.cells.pop(mid, None)
+                        self.swarm._cache_dirty = True
                     raise
             return mid
 
+        vec = self.embedder.embed_documents([content])[0]
+        unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
         reserved = self._known_ids()
+        if dedupe_th is not None:
+            dup_id = self._find_duplicate_active_cell(content, unit_vec, dedupe_th)
+            if dup_id is not None:
+                if memory_id is not None and memory_id in reserved and memory_id != dup_id:
+                    raise ValueError(
+                        f"memory_id {memory_id!r} already exists; AHS memories are immutable origins—use a new memory_id for revisions"
+                    )
+                self.last_remember_deduplicated = True
+                return dup_id
+
         if memory_id is None:
             mid = self._next_memory_id(reserved)
         else:
@@ -335,8 +476,8 @@ class LivingMemory:
                 raise ValueError(
                     f"memory_id {mid!r} already exists; AHS memories are immutable origins—use a new memory_id for revisions"
                 )
-        vec = self.embedder.embed_documents([content])[0]
-        self.swarm.release_document(mid, content, vec, initial_energy=initial_energy)
+        self.swarm.release_document(mid, content, unit_vec, initial_energy=e_val)
+        self.swarm.cells[mid].created_at = ts
         self._maybe_persist(full=True, auto_save=auto_save)
         return mid
 
@@ -345,13 +486,26 @@ class LivingMemory:
         items: Sequence[str | tuple[str, str]],
         *,
         initial_energy: float = 0.85,
+        created_at: str | None = None,
+        dedupe_threshold: float | None = None,
         auto_save: bool | None = None,
     ) -> List[str]:
         """Batch-store memories as `(memory_id, content)` tuples or plain `content` strings."""
+        self.last_remember_deduplicated_count = 0
         if isinstance(items, (str, bytes)):
             raise TypeError(
                 "items must be a sequence of memory strings or (memory_id, content) tuples, not a bare str"
             )
+        ts = _validate_created_at(created_at)
+        dedupe_th = _validate_dedupe_threshold(dedupe_threshold)
+        if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
+            raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
+        try:
+            e_val = float(initial_energy)
+        except OverflowError as exc:
+            raise ValueError(f"initial_energy is out of range: {initial_energy!r}") from exc
+        if not math.isfinite(e_val) or e_val <= 0.0:
+            raise ValueError(f"initial_energy must be finite and > 0.0, got {initial_energy!r}")
         if not items:
             return []
 
@@ -371,79 +525,255 @@ class LivingMemory:
             else:
                 mid = None
                 text = entry
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError(f"Memory content for {mid!r} must not be empty")
+            _validate_content(text, label=f"Memory content for {mid!r}" if mid is not None else "Memory content")
             parsed_entries.append((mid, text))
+
+        def _filter_and_release_unlocked(raw_vecs: Sequence[object]) -> List[str]:
+            if len(raw_vecs) != len(parsed_entries):
+                raise ValueError(f"Embedder returned {len(raw_vecs)} vectors for {len(parsed_entries)} items")
+            batch_dim = self.swarm._dim
+            unit_vecs: List[np.ndarray] = []
+            for rv in raw_vecs:
+                uv = _prepare_unit_vector(rv, batch_dim)
+                if batch_dim is None:
+                    batch_dim = int(uv.shape[0])
+                unit_vecs.append(uv)
+
+            reserved = self._known_ids_unlocked()
+            # Pre-reserve all explicit IDs in this batch so earlier auto-IDs never collide with later explicit IDs
+            auto_reserved = set(reserved) | seen_explicit
+            next_seq = self._id_seq
+            out_ids: List[str] = []
+            to_release: List[Tuple[str, str, np.ndarray]] = []
+            accepted_norm_map: Dict[str, str] = {}
+            accepted_ids: List[str] = []
+            accepted_buf = (
+                np.empty((len(unit_vecs), batch_dim), dtype=np.float32)
+                if (dedupe_th is not None and batch_dim is not None)
+                else None
+            )
+            accepted_count = 0
+            deduped_count = 0
+
+            if dedupe_th is not None:
+                norm_map, active_ids, active_cores = self._build_active_dedupe_index()
+                if active_ids and active_cores.shape[0] > 0:
+                    all_sims = np.vstack(unit_vecs) @ active_cores.T
+                else:
+                    all_sims = None
+            else:
+                norm_map, active_ids, all_sims = {}, [], None
+
+            for idx, (mid, text) in enumerate(parsed_entries):
+                uv = unit_vecs[idx]
+                if dedupe_th is not None:
+                    norm_text = " ".join(text.split())
+                    dup_id: str | None = norm_map.get(norm_text)
+                    if dup_id is None and all_sims is not None:
+                        row = all_sims[idx]
+                        best_i = int(np.argmax(row))
+                        if float(row[best_i]) >= dedupe_th:
+                            dup_id = active_ids[best_i]
+                    if dup_id is None:
+                        dup_id = accepted_norm_map.get(norm_text)
+                    if dup_id is None and accepted_buf is not None and accepted_count > 0:
+                        b_sims = accepted_buf[:accepted_count] @ uv
+                        best_b = int(np.argmax(b_sims))
+                        if float(b_sims[best_b]) >= dedupe_th:
+                            dup_id = accepted_ids[best_b]
+                    if dup_id is not None:
+                        if mid is not None and mid in reserved and mid != dup_id:
+                            raise ValueError(
+                                f"memory_id {mid!r} already exists or is duplicated; AHS memories are immutable origins"
+                            )
+                        out_ids.append(dup_id)
+                        deduped_count += 1
+                        continue
+
+                if mid is not None:
+                    if mid in reserved:
+                        raise ValueError(
+                            f"memory_id {mid!r} already exists or is duplicated; AHS memories are immutable origins"
+                        )
+                    assigned = mid
+                else:
+                    while True:
+                        next_seq += 1
+                        assigned = f"mem_{next_seq:04d}"
+                        if assigned not in auto_reserved:
+                            break
+                reserved.add(assigned)
+                auto_reserved.add(assigned)
+                out_ids.append(assigned)
+                to_release.append((assigned, text, uv))
+                if dedupe_th is not None:
+                    norm_text = " ".join(text.split())
+                    if norm_text not in accepted_norm_map:
+                        accepted_norm_map[norm_text] = assigned
+                    accepted_ids.append(assigned)
+                    if accepted_buf is not None:
+                        accepted_buf[accepted_count] = uv
+                        accepted_count += 1
+
+            if to_release:
+                self.swarm.release_documents_batch(to_release, initial_energy=e_val)
+                for assigned, _, _ in to_release:
+                    self.swarm.cells[assigned].created_at = ts
+            self._id_seq = next_seq
+            self.last_remember_deduplicated_count = deduped_count
+            return out_ids
 
         should_save = self.auto_save if auto_save is None else auto_save
         if should_save and self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
-            pre_reserved = self._known_ids()
-            for mid, _ in parsed_entries:
-                if mid is not None and mid in pre_reserved:
-                    raise ValueError(
-                        f"memory_id {mid!r} already exists or is duplicated; AHS memories are immutable origins"
-                    )
             texts = [text for _, text in parsed_entries]
             vecs = self.embedder.embed_documents(texts)
             with self.store._file_lock(exclusive=True):
                 self._sync_from_store_unlocked()
-                reserved = self._known_ids_unlocked()
-                next_seq = self._id_seq
-                ids: List[str] = []
-                for mid, _ in parsed_entries:
-                    if mid is not None:
-                        if mid in reserved:
-                            raise ValueError(
-                                f"memory_id {mid!r} already exists or is duplicated; AHS memories are immutable origins"
-                            )
-                        assigned = mid
-                    else:
-                        while True:
-                            next_seq += 1
-                            assigned = f"mem_{next_seq:04d}"
-                            if assigned not in reserved:
-                                break
-                    reserved.add(assigned)
-                    ids.append(assigned)
-                self._id_seq = next_seq
-                batch = [(ids[i], texts[i], vecs[i]) for i in range(len(ids))]
-                self.swarm.release_documents_batch(batch, initial_energy=initial_energy)
+                had_store = self.store.exists()
+                prev_cells = set(self.swarm.cells.keys()) if not had_store else None
+                prev_seq = self._id_seq
                 try:
-                    self.store._sync_vault_unlocked(self.swarm)
-                    self._store_rev = self.store._save_state_only_unlocked(self.swarm)
+                    ids = _filter_and_release_unlocked(vecs)
+                    if len(ids) > self.last_remember_deduplicated_count:
+                        self._store_rev = self.store._save_full_transactional_unlocked(self.swarm)
                 except BaseException:
-                    self._safe_rollback_from_store_unlocked()
+                    self._id_seq = prev_seq
+                    self.last_remember_deduplicated_count = 0
+                    if had_store:
+                        self._safe_rollback_from_store_unlocked()
+                    elif prev_cells is not None:
+                        for cid in list(self.swarm.cells.keys()):
+                            if cid not in prev_cells:
+                                self.swarm.cells.pop(cid, None)
+                        self.swarm._cache_dirty = True
                     raise
             return ids
 
-        ids = []
-        texts = []
-        reserved = self._known_ids()
-        next_seq = self._id_seq
-        for mid, text in parsed_entries:
-            if mid is not None:
-                if mid in reserved:
-                    raise ValueError(
-                        f"memory_id {mid!r} already exists or is duplicated; AHS memories are immutable origins"
-                    )
-                assigned = mid
-            else:
-                while True:
-                    next_seq += 1
-                    assigned = f"mem_{next_seq:04d}"
-                    if assigned not in reserved:
-                        break
-            reserved.add(assigned)
-            ids.append(assigned)
-            texts.append(text)
-
-        self._id_seq = next_seq
+        texts = [text for _, text in parsed_entries]
         vecs = self.embedder.embed_documents(texts)
-        batch = [(ids[i], texts[i], vecs[i]) for i in range(len(ids))]
-        self.swarm.release_documents_batch(batch, initial_energy=initial_energy)
-        self._maybe_persist(full=True, auto_save=auto_save)
+        ids = _filter_and_release_unlocked(vecs)
+        if len(ids) > self.last_remember_deduplicated_count:
+            self._maybe_persist(full=True, auto_save=auto_save)
         return ids
+
+    def supersede(
+        self,
+        old_memory_id: str,
+        new_content: str,
+        *,
+        new_memory_id: str | None = None,
+        initial_energy: float = 0.85,
+        created_at: str | None = None,
+        quarantine_old: bool = True,
+        allow_retired_old: bool = False,
+        auto_save: bool | None = None,
+    ) -> Dict[str, Any]:
+        """Atomically store a revised memory and retire `old_memory_id` (and any active sibling clones)."""
+        old_mid = _validate_memory_id(old_memory_id)
+        _validate_content(new_content, label="Replacement content")
+        if new_memory_id is not None:
+            new_memory_id = _validate_memory_id(new_memory_id)
+            if new_memory_id == old_mid:
+                raise ValueError(
+                    f"new_memory_id ({new_memory_id!r}) must differ from old_memory_id; AHS origins are immutable"
+                )
+        ts = _validate_created_at(created_at)
+        if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
+            raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
+        try:
+            e_val = float(initial_energy)
+        except OverflowError as exc:
+            raise ValueError(f"initial_energy is out of range: {initial_energy!r}") from exc
+        if not math.isfinite(e_val) or not (1e-5 <= e_val <= self.swarm.max_energy):
+            raise ValueError(f"initial_energy must be finite and in [1e-5, {self.swarm.max_energy}], got {initial_energy!r}")
+
+        def _collect_retire_targets() -> List[str]:
+            old_cell = self.swarm.cells.get(old_mid)
+            if old_cell is None:
+                raise KeyError(f"Unknown memory_id {old_mid!r}")
+            if not allow_retired_old and old_cell.state != CellState.ACTIVE:
+                raise ValueError(
+                    f"memory_id {old_mid!r} is already retired ({old_cell.state.value}); "
+                    "pass allow_retired_old=True to supersede an already-retired memory"
+                )
+            old_origin = old_cell.origin_id or old_cell.cell_id
+            targets = [old_mid]
+            for cid, c in self.swarm.cells.items():
+                if cid != old_mid and c.state == CellState.ACTIVE and (c.origin_id or c.cell_id) == old_origin:
+                    targets.append(cid)
+            return targets
+
+        should_save = self.auto_save if auto_save is None else auto_save
+        if should_save and self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            vec = self.embedder.embed_documents([new_content])[0]
+            with self.store._file_lock(exclusive=True):
+                self._sync_from_store_unlocked()
+                unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
+                retire_targets = _collect_retire_targets()
+                if e_val > self.swarm.max_energy:
+                    raise ValueError(
+                        f"initial_energy must be finite and in [1e-5, {self.swarm.max_energy}], got {initial_energy!r}"
+                    )
+                reserved = self._known_ids_unlocked()
+                prev_seq = self._id_seq
+                if new_memory_id is None:
+                    new_mid = self._next_memory_id(reserved)
+                else:
+                    if new_memory_id in reserved:
+                        raise ValueError(
+                            f"memory_id {new_memory_id!r} already exists; AHS memories are immutable origins"
+                        )
+                    new_mid = new_memory_id
+                had_store = self.store.exists()
+                try:
+                    self.swarm.release_document(new_mid, new_content, unit_vec, initial_energy=e_val)
+                    self.swarm.cells[new_mid].created_at = ts
+                    self._apply_retire_unlocked(retire_targets, quarantine=quarantine_old)
+                    self._store_rev = self.store._save_full_transactional_unlocked(self.swarm)
+                except BaseException:
+                    self._id_seq = prev_seq
+                    if had_store:
+                        self._safe_rollback_from_store_unlocked()
+                    raise
+                return {
+                    "superseded_id": old_mid,
+                    "retired_ids": retire_targets,
+                    "memory_id": new_mid,
+                    "created_at": ts,
+                    "quarantined_old": bool(quarantine_old),
+                    "mode": self.mode,
+                    "status": self._compute_status_unlocked(),
+                }
+
+        retire_targets = _collect_retire_targets()
+        reserved = self._known_ids()
+        if new_memory_id is not None and new_memory_id in reserved:
+            raise ValueError(
+                f"memory_id {new_memory_id!r} already exists; AHS memories are immutable origins"
+            )
+        vec = self.embedder.embed_documents([new_content])[0]
+        unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
+        prev_seq = self._id_seq
+        new_mid = self._next_memory_id(reserved) if new_memory_id is None else new_memory_id
+        try:
+            self.swarm.release_document(new_mid, new_content, unit_vec, initial_energy=e_val)
+            self.swarm.cells[new_mid].created_at = ts
+            self._apply_retire_unlocked(retire_targets, quarantine=quarantine_old)
+            self._maybe_persist(full=True, auto_save=auto_save)
+        except BaseException:
+            self._id_seq = prev_seq
+            raise
+        return {
+            "superseded_id": old_mid,
+            "retired_ids": retire_targets,
+            "memory_id": new_mid,
+            "created_at": ts,
+            "quarantined_old": bool(quarantine_old),
+            "mode": self.mode,
+            "status": self._compute_status_unlocked(),
+        }
 
     def _store_supports_pending_traces(self) -> bool:
         return isinstance(self.store, SwarmSnapshotStore)
@@ -466,6 +796,7 @@ class LivingMemory:
                 energy=float(p.cell.energy),
                 hop=idx,
                 germinated_from_spore=bool(p.germinated_from_spore),
+                created_at=p.cell.created_at,
             )
             for idx, p in enumerate(trace.proposals)
         ]
@@ -584,8 +915,29 @@ class LivingMemory:
         auto_save: bool | None = None,
     ) -> RecallResult:
         """Retrieve a complementary set of memories via residual multi-hop routing."""
+        if not isinstance(query, str):
+            raise TypeError(f"query must be a str, got {type(query).__name__}")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k must be >= 1")
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)):
+            raise ValueError(f"budget must be finite and >= 0.0, got {budget!r}")
+        try:
+            budget_val = float(budget)
+        except OverflowError as exc:
+            raise ValueError(f"budget is out of range: {budget!r}") from exc
+        if not math.isfinite(budget_val) or budget_val < 0.0:
+            raise ValueError(f"budget must be finite and >= 0.0, got {budget!r}")
+        if not query.strip() or not _has_meaningful_token(query):
+            empty_dim = self.swarm._dim or getattr(self.embedder, "_dim", None) or 1
+            empty_trace = QueryTrace(
+                initial_pulse=QueryPulse(np.zeros(empty_dim, dtype=np.float32), budget=budget_val),
+                proposals=[],
+                read_only=read_only,
+                settled=False,
+                hops_executed=0,
+                spore_bank_scans=0,
+            )
+            return RecallResult(query=query, memories=[], trace=empty_trace, read_only=read_only, recall_id=None)
         q_vec = self.embedder.embed_query(query)
         should_save = self.auto_save if auto_save is None else auto_save
 
@@ -712,6 +1064,11 @@ class LivingMemory:
             )
         if isinstance(result, RecallResult) and (result._dismissed or result.trace.settled):
             raise ValueError("Cannot settle feedback on an already-settled or dismissed recall result")
+        if trace.settled:
+            raise ValueError("QueryTrace has already been settled")
+        if not trace.proposals and recall_id is None:
+            trace.settled = True
+            return {}
 
         if isinstance(adopted, Mapping):
             raw_weights: Dict[str, float] = {}
@@ -1041,6 +1398,7 @@ class LivingMemory:
                     "dormant_sleep_cycles": int(c.dormant_sleep_cycles),
                     "generation": int(c.generation),
                     "tubes": len(c.tubes) if c.state == CellState.ACTIVE else 0,
+                    "created_at": c.created_at,
                     "content": c.content,
                 }
             )
