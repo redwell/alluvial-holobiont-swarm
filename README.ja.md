@@ -8,7 +8,7 @@
 
 **書き込み時 LLM コストゼロ・`NumPy` だけで動く、AI エージェント向けの「勝手に掃除される」長期記憶エンジン。**
 
-[English README](README.md) · [MCP サーバー連携ガイド (`ahs-mcp`)](docs/mcp.md) · [テクニカル・プレプリント PDF (GitHub 公開)](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
+[English README](README.md) · [運用・プロンプトガイド](docs/operations.ja.md) · [MCP サーバー連携ガイド (`ahs-mcp`)](docs/mcp.md) · [テクニカル・プレプリント PDF (GitHub 公開)](paper/main.pdf) · [完全再現ガイド (REPRODUCIBILITY.md)](REPRODUCIBILITY.md) · [TLA+ 形式仕様](specs/README.md) · [ブラウザシミュレーター](demo/simulator.html)
 
 <p align="center">
   <img src="docs/assets/ahs_demo_ja.gif" alt="Alluvial Holobiont Swarm (AHS) — 古いルールやノイズを自動で書庫へ片付け、別テーマの重要情報は保護し、レアな質問が来たら自動で復活させる20秒デモ" width="840">
@@ -46,7 +46,7 @@ API キー不要・ローカル完結で今すぐ試せます：
 ```python
 from ahs import LivingMemory  # 別名: AgentMemory
 
-mem = LivingMemory()  # ローカルCPUモデルも対応: LivingMemory(mode="wiki", embedder="ollama" | "fastembed" | "hf" | "openai")
+mem = LivingMemory()  # 用途モード・CPUモデル対応: LivingMemory(mode="wiki" | "news", embedder="fastembed" | "ollama" | "hf" | "openai")
 mem.remember("API レート制限 v1: 毎分 60 リクエスト。", memory_id="rate_v1")
 mem.remember("API レート制限 v2（v1 を置換）: 毎分 300 リクエスト。", memory_id="rate_v2")
 hits = mem.recall("現在の API レート制限は？")
@@ -95,20 +95,24 @@ claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":
 
 Cursor / Codex / Antigravity 向けの `mcpServers` JSON や設定リファレンスは **[docs/mcp.md](docs/mcp.md)** を参照してください。**AI コーディングツール／自律エージェント・cron／人間別の運用ルール＆コピペ用プロンプト例**は **[docs/operations.ja.md](docs/operations.ja.md)**（[English](docs/operations.md)）にまとめています。
 
-### ワンショット CLI として使う（`v0.10.0` プロセス跨ぎ `recall_id`・`supersede`・`--dedupe`）
+### ワンショット CLI として使う（`v0.13.0`: プロセス跨ぎ `recall_id`・`news` モード・タグ・系譜・誤精算ガード）
 
 常駐 MCP サーバーだけでなく、自作エージェントやシェルスクリプト・cron からも 1 コマンドずつ使えます。未精算の `recall_id` はストア内（`state/pending_traces.npz`）にアトミック永続化されるため、**別プロセスからの `feedback` 精算や MCP サーバー再起動跨ぎ**にも対応します：
 
 ```bash
-export AHS_STORE=./my_mem AHS_PROVIDER=fastembed
+export AHS_STORE=./my_mem AHS_PROVIDER=fastembed AHS_TZ=Asia/Tokyo
 
-ahs remember "API v2 のレート制限は 300 req/min。" --id rate_v2 --dedupe
-ahs supersede rate_v2 "API v3 のレート制限は 600 req/min。" --created-at 2026-12-31
-ahs recall "APIのレート制限は？" --json          # recall_id: rc_... ＋ created_at を発行
-ahs feedback rc_a1b2c3d4e5f6 --adopted mem_0002  # 高速精算（モデル再ロード不要）
-ahs feedback rc_test123456 --dismiss             # 無信号でトレース破棄（ペナルティなし）
+ahs warmup                                                         # ストアに触れずモデルを事前ダウンロード
+ahs remember "API v2 のレート制限は 300 req/min。" --id rate_v2 \
+  --tag api --dedupe-exact --warn-similar --warn-similar-same-tags
+ahs supersede rate_v2 "API v3 のレート制限は 600 req/min。" --created-at 2027-01-02
+ahs retire rate_v1 --superseded-by mem_0002                        # 高速（~50 ms・モデル読込なし）で系譜リンク
+ahs recall "APIのレート制限は？" --tag api --since 2027-01-01 --json
+ahs feedback rc_a1b2c3d4e5f6 --adopted mem_0002                    # 高速精算（モデル再ロード不要）
+ahs feedback rc_test123456 --dismiss                               # 無信号でトレース破棄（ペナルティなし）
+ahs ask "現在のAPIレート制限は？" --min-confidence 0.45            # 確信度ガード付き精算（または --no-settle）
 ahs list --state quarantined && ahs revive mem_0001
-ahs sleep && ahs status
+ahs sleep && ahs status                                            # 未精算トレース 20 件超で警告を表示
 ```
 
 ---
@@ -158,23 +162,24 @@ flowchart LR
 | **まったく更新されない静的アーカイブの単発検索** | **BM25+Dense ハイブリッド検索 ＋ リランカー**（オンライン学習ループが不要） |
 | **書き込み時 LLM 予算に余裕がある単発コールドスタート長文会話 QA** | **書き込み LLM 要約型メモリ（Mem0 等）**（事前要約コストと引き換えに単発精度が高い） |
 
-### 2. 用途別モード（`v0.5.0`）と規模・クエリ傾向別の適正範囲
+### 2. 用途別モードと規模・クエリ傾向別の適正範囲
 
-内部パラメータを手動調整せず、1 引数で用途別の最適設定に切り替えられます（`LivingMemory(mode="agent" | "wiki" | "strict")` / CLI `ahs --mode ...`）：
+内部パラメータを手動調整せず、1 引数で用途別の最適設定に切り替えられます（`LivingMemory(mode="agent" | "wiki" | "strict" | "news")` / CLI `ahs --mode ...`）：
 
 | モード | 想定ユースケース | 主な挙動 |
 | :--- | :--- | :--- |
-| **`agent`** *(デフォルト)* | AI エージェント長期記憶・タスク支援 | 積極的なノイズ自動掃除・語彙ドリフト適応・早期打ち切り（`AHS [Lean]`） |
-| **`wiki`** | 長期運用の社内 Wiki・FAQ・運用手順書 | 原文忠実度アップ（`honesty_spring=0.16`）・穏やかな代謝・**時間減衰による不採用恩赦**（10 sleep 後に仮免 `1` へ緩和し、未採用レア文書の永久隔離を防止しつつスパムは遮断） |
+| **`agent`** *(デフォルト)* | AI エージェント長期記憶・タスク支援 | 積極的なノイズ自動掃除・語彙ドリフト適応・早期打ち切り（`AHS [Lean]`）・時間中立（`recency_weight=0.0`） |
+| **`wiki`** | 長期運用の社内 Wiki・FAQ・運用手順書 | 原文忠実度アップ（`honesty_spring=0.16`）・穏やかな代謝・**時間減衰による不採用恩赦**（10 sleep 後に仮免 `1` へ緩和し、未採用レア文書の永久隔離を防止しつつスパムは遮断）・時間中立 |
+| **`news`** | 毎朝のニュース・リリース情報・時系列メモ | `wiki` 相当の忠実度＆10 sleep 恩赦 ＋ **意味ゲート付き新着ブースト**（`recency_weight=0.20`, `recency_half_life_days=21.0`。クエリ毎に `--recency-weight` で上書き可：「最新」系は `0.5〜1.0`、時間中立なら `0.0`。`score`・`feedback`・`min_confidence` は純粋な幾何スコアを維持） |
 | **`strict`** | 監査・法務・障害対応（取りこぼし厳禁） | 早期打ち切りオフ（フル多段探索）・書庫突き抜けマージン 0・高原文忠実（`0.22`）・高速恩赦（5 sleep） |
 
-AHS は内部状態がすべて有界であり、さらに `v0.5.0` の **O(1) 差分 SoA バッファ**（5,000 文書ロングテール発芽で v0.4 比 **41.6 倍高速**、CPU 上での **5 万クエリ連続耐久テストで 4,057 E2E QPS・検索 p99 `0.19 ms`・追加キャッシュ再構築 0 回** を実測 — [bench_50k_queries.py](scripts/bench_50k_queries.py)）により、数万クエリ回しても肥大・暴走しません。
+AHS は内部状態がすべて有界であり、さらに **O(1) 差分 SoA バッファ**（5,000 文書ロングテール発芽で v0.4 比 **41.6 倍高速**、CPU 上での **5 万クエリ連続耐久テストで 4,057 E2E QPS・検索 p99 `0.19 ms`・追加キャッシュ再構築 0 回** を実測 — [bench_50k_queries.py](scripts/bench_50k_queries.py)）により、数万クエリ回しても肥大・暴走しません。
 
-| 判断軸 | 今の `v0.5.0` がど真ん中で効く領域 | 単体だと工夫が要る／不向きな領域 |
+| 判断軸 | 今の AHS がど真ん中で効く領域 | 単体だと工夫が要る／不向きな領域 |
 | :--- | :--- | :--- |
 | **文書規模（1 インスタンス）** | **数百〜数万チャンク**（ユーザー単位・チーム単位・プロジェクト単位） | 10 万〜数百万文書を 1 インスタンスに全部入れる構成（`LivingMemory(spore_index=...)` で FAISS/HNSW/Qdrant 等の ANN 書庫を差し替え可能） |
 | **クエリの傾向** | **偏り・反復あり（Zipf 分布）**（定番 8 割＋たまにレア質問。5 万クエリ超でもサブミリ秒） | 毎回バラバラな未知質問が 10 万文書超に一様飛来する構成（外部 ANN `SporeIndex` 推奨） |
-| **更新・ノイズ** | 仕様改定（v1→v2）・ログ蓄積・言い回し変化が起き続ける | 一度入れたら二度と変わらない静的アーカイブ |
+| **更新・ノイズ** | 仕様改定（`supersede` / `retire --superseded-by`）・ログ蓄積・言い回し変化・軽量 `tags`・`--tz` 時間フィルタ・`--dedupe-exact` ＋ `--warn-similar` | 一度入れたら二度と変わらない静的アーカイブ |
 | **フィードバック** | LLM の引用 ID やユーザー反応（採用/不採用）を返せるループ＋定期 `sleep()` がある | 完全に投げっぱなしの単発検索（フィードバックなし） |
 | **並列度** | ユーザー／エージェント単位の分離、または低〜中並列 | 1 インスタンスに高 QPS で同時書き込みが集中する構成 |
 

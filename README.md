@@ -8,7 +8,7 @@
 
 **A self-cleaning, zero-write-LLM long-term memory engine for AI agents — pure `NumPy`, ~1 ms CPU search, no vector DB bloat.**
 
-[日本語版 README (README.ja.md)](README.ja.md) · [MCP Server Guide (`ahs-mcp`)](docs/mcp.md) · [Technical Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Browser Simulator](demo/simulator.html)
+[日本語版 README (README.ja.md)](README.ja.md) · [Operations & Prompt Guide](docs/operations.md) · [MCP Server Guide (`ahs-mcp`)](docs/mcp.md) · [Technical Preprint PDF](paper/main.pdf) · [Reproducibility Guide](REPRODUCIBILITY.md) · [Formal TLA+ Spec](specs/README.md) · [Browser Simulator](demo/simulator.html)
 
 <p align="center">
   <img src="docs/assets/ahs_demo_en.gif" alt="Alluvial Holobiont Swarm (AHS) — 20-second visual overview showing automatic archiving of stale rules, protection of unrelated topics, and automatic restore on rare queries" width="840">
@@ -43,7 +43,7 @@ Works completely offline out of the box (no API keys required):
 ```python
 from ahs import LivingMemory  # alias: AgentMemory
 
-mem = LivingMemory()  # or LivingMemory(mode="wiki", embedder="ollama" | "fastembed" | "hf" | "openai")
+mem = LivingMemory()  # or LivingMemory(mode="wiki" | "news", embedder="fastembed" | "ollama" | "hf" | "openai")
 mem.remember("API rate limit v1: 60 req/min.", memory_id="rate_v1")
 mem.remember("API rate limit v2 (supersedes v1): 300 req/min.", memory_id="rate_v2")
 hits = mem.recall("What is the current API rate limit?")
@@ -92,20 +92,24 @@ claude mcp add-json ahs '{"type":"stdio","command":"ahs-mcp","env":{"AHS_STORE":
 
 Full setup snippets (Cursor, Codex, Antigravity, OpenAI embeddings, `AHS_INGEST_ROOT` sandboxing) live in **[docs/mcp.md](docs/mcp.md)**. For role-specific playbooks and **copy-pasteable prompt rules** (AI Coding Tools vs. Autonomous CLI/Cron Agents vs. Human Operators), see **[docs/operations.md](docs/operations.md)** ([日本語版](docs/operations.ja.md)).
 
-### Use as a One-Shot Agent CLI (`v0.10.0` Cross-Process `recall_id`, `supersede`, `--dedupe`)
+### Use as a One-Shot Agent CLI (`v0.13.0`: Cross-Process `recall_id`, `news` Mode, Tags, Lineage & Safety Guards)
 
 Prefer shell/cron/custom-agent scripts over a resident MCP server? `recall_id` traces are persisted atomically inside the store (`state/pending_traces.npz`), so `recall` and `feedback` work seamlessly **across separate processes and MCP server restarts**:
 
 ```bash
-export AHS_STORE=./my_mem AHS_PROVIDER=fastembed
+export AHS_STORE=./my_mem AHS_PROVIDER=fastembed AHS_TZ=Asia/Tokyo
 
-ahs remember "API v2 rate limit is 300 req/min." --id rate_v2 --dedupe
-ahs supersede rate_v2 "API v3 rate limit is 600 req/min." --created-at 2026-12-31
-ahs recall "What is the API rate limit?" --json   # returns recall_id: rc_... + created_at
-ahs feedback rc_a1b2c3d4e5f6 --adopted mem_0002   # fast (~50 ms; skips model load!)
-ahs feedback rc_test123456 --dismiss              # no-signal trace cleanup (zero strikes)
+ahs warmup                                                        # pre-download model without touching store
+ahs remember "API v2 rate limit is 300 req/min." --id rate_v2 \
+  --tag api --dedupe-exact --warn-similar --warn-similar-same-tags
+ahs supersede rate_v2 "API v3 rate limit is 600 req/min." --created-at 2027-01-02
+ahs retire rate_v1 --superseded-by mem_0002                       # fast (~50 ms) lineage link, no model load
+ahs recall "What is the API rate limit?" --tag api --since 2027-01-01 --json
+ahs feedback rc_a1b2c3d4e5f6 --adopted mem_0002                   # fast (~50 ms; skips model load!)
+ahs feedback rc_test123456 --dismiss                              # no-signal trace cleanup (zero strikes)
+ahs ask "Current API rate limit?" --min-confidence 0.45           # confidence-gated settlement (or --no-settle)
 ahs list --state quarantined && ahs revive mem_0001
-ahs sleep && ahs status
+ahs sleep && ahs status                                           # warns if >20 pending traces accumulate
 ```
 
 ---
@@ -151,23 +155,24 @@ Want to see the dynamics visually? Open [demo/simulator.html](demo/simulator.htm
 | **Static document archive that never changes** (one-shot keyword/semantic search) | **Hybrid Search (BM25 + Dense) + Reranker** (no feedback loop needed) |
 | **One-shot cold-start long-dialogue QA with generous write-time LLM budget** | **Write-LLM Memory Extraction (e.g., Mem0)** (pays `~40k` write tokens/user up front for compressed semantic facts) |
 
-### 2. By Workload & Scale (`v0.5.0` Preset Modes & Boundaries)
+### 2. By Workload & Scale (Preset Modes & Boundaries)
 
-Pick a workload preset in one argument—no manual physics tuning required (`LivingMemory(mode="agent" | "wiki" | "strict")` or `ahs --mode ...`):
+Pick a workload preset in one argument—no manual physics tuning required (`LivingMemory(mode="agent" | "wiki" | "strict" | "news")` or `ahs --mode ...`):
 
 | Mode | Target Workload | Key Behavior |
 | :--- | :--- | :--- |
-| **`agent`** *(default)* | AI-agent long-term memory, personal/task assistants | Aggressive clutter eviction, adaptive vocabulary drift, adaptive hop early-stopping (`AHS [Lean]`) |
-| **`wiki`** | Long-lived internal Wiki, FAQ, SOP runbooks | Higher source fidelity (`honesty_spring=0.16`), gentler metabolism, **time-decayed immune amnesty** (`10` sleep cycles → probation `1`, preventing permanent quarantine of unseen rare docs while blocking spam) |
+| **`agent`** *(default)* | AI-agent long-term memory, personal/task assistants | Aggressive clutter eviction, adaptive vocabulary drift, adaptive hop early-stopping (`AHS [Lean]`), timeless ranking (`recency_weight=0.0`) |
+| **`wiki`** | Long-lived internal Wiki, FAQ, SOP runbooks | Higher source fidelity (`honesty_spring=0.16`), gentler metabolism, **time-decayed immune amnesty** (`10` sleep cycles → probation `1`, preventing permanent quarantine of unseen rare docs while blocking spam), timeless ranking |
+| **`news`** | Daily briefings, release feeds, evolving news stores | `wiki`-grade fidelity & `10`-sleep amnesty + **semantic-gated recency ranking** (`recency_weight=0.20`, `recency_half_life_days=21.0`; override per query via `--recency-weight`, e.g. `0.5–1.0` for "latest" queries or `0.0` for timeless lookups; `score`, `feedback`, and `min_confidence` remain strictly geometric) |
 | **`strict`** | Audit, legal, incident response (recall-first) | Full multi-hop (`adaptive_hop_stopping=False`), zero breakthrough margin, high source fidelity (`0.22`), fast probation amnesty (`5` sleep cycles) |
 
 Because AHS bounds all internal state (energy, tube degrees/weights, clone count `<= 4`, unit-sphere receptors anchored to immutable cores) and uses **O(1) incremental SoA buffers** (verified **41.6× faster** than full rebuilds on 5k-doc long-tail events, sustaining **4,057 end-to-end QPS** and `0.19 ms` p99 recall across **50,000 consecutive queries** on CPU with `0` extra cache rebuilds — [bench_50k_queries.py](scripts/bench_50k_queries.py)), it does not bloat or diverge over tens of thousands of queries:
 
-| Dimension | Sweet Spot (`v0.5.0` Out of the Box) | Where Extra Architecture Is Needed |
+| Dimension | Sweet Spot (Out of the Box) | Where Extra Architecture Is Needed |
 | :--- | :--- | :--- |
 | **Corpus size (per instance)** | **~100 to ~50,000 atomic chunks** (per-user agent, per-team wiki, per-project memory) | `100k+` to multi-million docs in a single shared store (plug a custom ANN `SporeIndex` — FAISS/HNSW/Qdrant — into `LivingMemory(spore_index=...)`) |
 | **Query distribution** | **Skewed / Zipf-like** (repeated everyday topics + occasional rare questions; 50k+ queries at sub-ms CPU latency) | Uniformly random, never-repeated one-off queries over `100k+` docs without an ANN `SporeIndex` |
-| **Updates & noise** | Ongoing revisions (`v1 -> v2`), noisy logs, shifting user phrasing | Completely static archive that is never updated |
+| **Updates & noise** | Ongoing revisions (`v1 -> v2` via `supersede` / `retire --superseded-by`), noisy logs, shifting phrasing, lightweight `tags`, `--tz` date filters, `--dedupe-exact` + `--warn-similar` | Completely static archive that is never updated |
 | **Feedback loop** | Can return post-answer adoption signals (e.g., LLM citation IDs or user thumbs-up/clicks) + periodic `sleep()` | Pure fire-and-forget search with zero feedback signal |
 | **Concurrency** | Per-user/per-agent instance, or low-to-moderate write concurrency | High-QPS concurrent multi-writer traffic hitting one in-memory instance simultaneously |
 
