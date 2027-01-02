@@ -151,13 +151,13 @@ AHS's MCP `initialize` response already sends built-in `instructions` to MCP cli
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `remember` | Store an atomic fact, decision, or revised rule (`$0` write-LLM) | `content`, optional `memory_id`, `initial_energy`, `created_at`, `dedupe_threshold`, `dedupe_include_retired`, `supersede_id`, `supersede_ids` (1–50) |
-| `recall` | Multi-hop retrieval; returns `recall_id` for credit settlement | `query`, optional `top_k` (1–20), `read_only`, `since`, `until` (ISO-8601) |
+| `remember` | Store an atomic fact, decision, or revised rule (`$0` write-LLM) | `content`, optional `memory_id`, `initial_energy`, `created_at`, `dedupe_threshold`, `dedupe_include_retired`, `warn_similar_threshold`, `warn_similar_include_retired`, `supersede_id`, `supersede_ids` (1–50) |
+| `recall` | Multi-hop retrieval; returns `recall_id` for credit settlement | `query`, optional `top_k` (1–20), `read_only`, `since`, `until` (ISO-8601), `tz` (IANA or UTC offset) |
 | `feedback` | Reward cited `memory_id`s and retire unchosen stale/noise cells | `recall_id`, `adopted_ids` (`list[str]` or `{id: weight}` in `[0, 2]`), optional `rejection_penalty`, `dismiss` |
 | `sleep` | Run crowding rent, archive consolidation, immune amnesty, shortcuts | optional `dt` (`[0.0, 1e6]`, default `1.0`) |
-| `status` | Inspect active cells, archive spores, compression %, mode | *(none)* |
+| `status` | Inspect active cells, archive spores, compression %, mode, warnings | *(none)* |
 | `ingest_file` | Chunk & ingest local `.md`/`.txt` inside `ingest_root` | `path`, optional `id_prefix`, `extensions`, `max_chars` |
-| `list` | Inspect stored memories by lifecycle state & ISO-8601 date window | optional `state` (`all`/`active`/`spores`/`dormant`/`quarantined`), `since`, `until`, `limit` (1–200), `offset`, `max_content_chars` |
+| `list` | Inspect stored memories by lifecycle state & ISO-8601 date window | optional `state` (`all`/`active`/`spores`/`dormant`/`quarantined`), `since`, `until`, `tz`, `limit` (1–200), `offset`, `max_content_chars` |
 | `retire` | Atomically retire obsolete or duplicate memory ID(s) to cold SPORE archive | `memory_id` or `memory_ids` (1–50), optional `quarantine` (default `true`) |
 
 ---

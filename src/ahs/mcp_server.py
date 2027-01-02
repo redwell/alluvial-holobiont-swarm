@@ -23,6 +23,7 @@ from .chunker import MarkdownChunker
 from .embeddings import Embedder, canonicalize_provider, resolve_embedder
 from .env import load_dotenv
 from .memory import LivingMemory, _cell_lifecycle, RecallResult
+from .models import _parse_temporal_bounds, _resolve_timezone
 from .presets import VALID_MODES, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 
@@ -110,6 +111,22 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "spores so re-ingesting superseded items does not resurrect them."
                     ),
                 },
+                "warn_similar_threshold": {
+                    "type": "number",
+                    "description": (
+                        "Optional non-destructive cosine advisory threshold in (0.0, 1.0] (e.g. 0.78). Never blocks "
+                        "saving; returns top `similar_memories` so you can `retire` or `supersede` duplicates."
+                    ),
+                    "exclusiveMinimum": 0.0,
+                    "maximum": 1.0,
+                },
+                "warn_similar_include_retired": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (requires `warn_similar_threshold`), also include retired/quarantined spores "
+                        "in `similar_memories` advisory warnings."
+                    ),
+                },
                 "supersede_id": {
                     "type": "string",
                     "description": (
@@ -163,6 +180,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "until": {
                     "type": "string",
                     "description": "Optional ISO-8601 upper bound on `created_at` (bare YYYY-MM-DD uses UTC 23:59:59.999999Z).",
+                },
+                "tz": {
+                    "type": "string",
+                    "description": (
+                        "Optional IANA timezone (e.g. 'Asia/Tokyo') or UTC offset (e.g. '+09:00', 'UTC') for "
+                        "bare/naive `since`/`until` dates (defaults to AHS_TZ or UTC)."
+                    ),
                 },
             },
             "required": ["query"],
@@ -304,6 +328,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "until": {
                     "type": "string",
                     "description": "Include memories with created_at <= ISO-8601 date/datetime (bare YYYY-MM-DD uses UTC 23:59:59.999999Z).",
+                },
+                "tz": {
+                    "type": "string",
+                    "description": (
+                        "Optional IANA timezone (e.g. 'Asia/Tokyo') or UTC offset (e.g. '+09:00', 'UTC') for "
+                        "bare/naive `since`/`until` dates (defaults to AHS_TZ or UTC)."
+                    ),
                 },
                 "limit": {
                     "type": "integer",
@@ -506,6 +537,7 @@ class AHSMCPServer:
         max_chunks: int = DEFAULT_MAX_CHUNKS,
         max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
         server_version: str | None = None,
+        default_tz: str | None = None,
     ) -> None:
         if not _is_real_int(auto_sleep_every) or auto_sleep_every < 0:
             raise ValueError(f"auto_sleep_every must be an int >= 0, got {auto_sleep_every!r}")
@@ -531,6 +563,10 @@ class AHSMCPServer:
             if not cand.is_dir():
                 raise ValueError(f"ingest_root must be an existing directory, got {cand}")
             resolved_root = cand
+
+        if default_tz is not None:
+            _resolve_timezone(default_tz)
+        self.default_tz: str | None = default_tz.strip() if isinstance(default_tz, str) else None
 
         self.memory = memory
         self.memory.max_pending_traces = max_pending_traces
@@ -577,6 +613,8 @@ class AHSMCPServer:
                 "created_at",
                 "dedupe_threshold",
                 "dedupe_include_retired",
+                "warn_similar_threshold",
+                "warn_similar_include_retired",
                 "supersede_id",
                 "supersede_ids",
             },
@@ -615,6 +653,15 @@ class AHSMCPServer:
             return _tool_error("`dedupe_include_retired` must be a boolean.")
         if dedupe_include_retired and dedupe_threshold is None:
             return _tool_error("`dedupe_include_retired: true` requires `dedupe_threshold`.")
+        warn_similar_threshold = args.get("warn_similar_threshold")
+        if warn_similar_threshold is not None:
+            if not _is_finite_number(warn_similar_threshold) or not (0.0 < float(warn_similar_threshold) <= 1.0):
+                return _tool_error("`warn_similar_threshold` must be a finite number in (0.0, 1.0].")
+        warn_similar_include_retired = args.get("warn_similar_include_retired", False)
+        if not isinstance(warn_similar_include_retired, bool):
+            return _tool_error("`warn_similar_include_retired` must be a boolean.")
+        if warn_similar_include_retired and warn_similar_threshold is None:
+            return _tool_error("`warn_similar_include_retired: true` requires `warn_similar_threshold`.")
 
         supersede_id = args.get("supersede_id")
         supersede_ids = args.get("supersede_ids")
@@ -623,8 +670,15 @@ class AHSMCPServer:
         if supersede_id is not None:
             if not isinstance(supersede_id, str) or not supersede_id.strip():
                 return _tool_error("`supersede_id` must be a non-empty string when provided.")
-            if dedupe_threshold is not None or dedupe_include_retired:
-                return _tool_error("`supersede_id` cannot be combined with `dedupe_threshold` / `dedupe_include_retired`.")
+            if (
+                dedupe_threshold is not None
+                or dedupe_include_retired
+                or warn_similar_threshold is not None
+                or warn_similar_include_retired
+            ):
+                return _tool_error(
+                    "`supersede_id` cannot be combined with `dedupe_*` / `warn_similar_*` options."
+                )
             try:
                 sup_res = self.memory.supersede(
                     supersede_id,
@@ -649,9 +703,14 @@ class AHSMCPServer:
                     return _tool_error("Elements of `supersede_ids` must not have leading or trailing whitespace.")
                 if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in sid):
                     return _tool_error("Elements of `supersede_ids` must not contain control characters or null bytes.")
-            if dedupe_threshold is not None or dedupe_include_retired:
+            if (
+                dedupe_threshold is not None
+                or dedupe_include_retired
+                or warn_similar_threshold is not None
+                or warn_similar_include_retired
+            ):
                 return _tool_error(
-                    "`supersede_ids` cannot be combined with `dedupe_threshold` / `dedupe_include_retired`."
+                    "`supersede_ids` cannot be combined with `dedupe_*` / `warn_similar_*` options."
                 )
             try:
                 sup_res = self.memory.supersede(
@@ -672,6 +731,8 @@ class AHSMCPServer:
             created_at=created_at,
             dedupe_threshold=None if dedupe_threshold is None else float(dedupe_threshold),
             dedupe_include_retired=dedupe_include_retired,
+            warn_similar_threshold=None if warn_similar_threshold is None else float(warn_similar_threshold),
+            warn_similar_include_retired=warn_similar_include_retired,
         )
         cell = self.memory.swarm.cells.get(mid)
         deduped = bool(self.memory.last_remember_deduplicated)
@@ -687,10 +748,12 @@ class AHSMCPServer:
             resp["dedupe_exact"] = bool(self.memory.last_remember_dedupe_exact)
             if self.memory.last_remember_dedupe_similarity is not None:
                 resp["dedupe_similarity"] = round(float(self.memory.last_remember_dedupe_similarity), 6)
+        if warn_similar_threshold is not None:
+            resp["similar_memories"] = list(self.memory.last_remember_similar_memories)
         return self._tool_ok(resp)
 
     def _tool_recall(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only", "since", "until"})
+        extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only", "since", "until", "tz"})
         if extra_err:
             return _tool_error(extra_err)
         query = args.get("query")
@@ -712,8 +775,12 @@ class AHSMCPServer:
         until = args.get("until")
         if until is not None and not isinstance(until, str):
             return _tool_error("`until` must be a string when provided.")
+        tz = args.get("tz")
+        if tz is not None and not isinstance(tz, str):
+            return _tool_error("`tz` must be a string when provided.")
+        eff_tz = tz if tz is not None else self.default_tz
 
-        result = self.memory.recall(query, top_k=top_k, read_only=read_only, since=since, until=until)
+        result = self.memory.recall(query, top_k=top_k, read_only=read_only, since=since, until=until, tz=eff_tz)
         recall_id: str | None = result.recall_id if (not read_only and len(result) > 0) else None
 
         memories = [
@@ -1017,7 +1084,7 @@ class AHSMCPServer:
         )
 
     def _tool_list(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"state", "since", "until", "limit", "offset", "max_content_chars"})
+        extra_err = _check_allowed_keys(args, {"state", "since", "until", "tz", "limit", "offset", "max_content_chars"})
         if extra_err:
             return _tool_error(extra_err)
         state = args.get("state", "all")
@@ -1035,6 +1102,10 @@ class AHSMCPServer:
         until = args.get("until")
         if until is not None and not isinstance(until, str):
             return _tool_error("`until` must be a string when provided.")
+        tz = args.get("tz")
+        if tz is not None and not isinstance(tz, str):
+            return _tool_error("`tz` must be a string when provided.")
+        eff_tz = tz if tz is not None else self.default_tz
         limit = args.get("limit", DEFAULT_LIST_LIMIT)
         if not _is_real_int(limit) or not (1 <= limit <= MAX_LIST_LIMIT):
             return _tool_error(f"`limit` must be an integer in [1, {MAX_LIST_LIMIT}].")
@@ -1045,7 +1116,8 @@ class AHSMCPServer:
         if not _is_real_int(max_content_chars) or not (32 <= max_content_chars <= MAX_LIST_CONTENT_CHARS):
             return _tool_error(f"`max_content_chars` must be an integer in [32, {MAX_LIST_CONTENT_CHARS}].")
 
-        rows = self.memory.list_memories(state=state, since=since, until=until)
+        norm_since, norm_until, _, _ = _parse_temporal_bounds(since, until, tz=eff_tz)
+        rows = self.memory.list_memories(state=state, since=since, until=until, tz=eff_tz)
         page = rows[offset : offset + limit]
         memories_out: List[Dict[str, Any]] = []
         for row in page:
@@ -1062,8 +1134,8 @@ class AHSMCPServer:
             {
                 "mode": self.memory.mode,
                 "state_filter": state.strip().lower(),
-                "since": since.strip() if isinstance(since, str) else None,
-                "until": until.strip() if isinstance(until, str) else None,
+                "since": norm_since,
+                "until": norm_until,
                 "total_matching": len(rows),
                 "offset": offset,
                 "limit": limit,
@@ -1343,12 +1415,29 @@ def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit .env file to load provider API keys from (no unscoped ancestor .env walk)",
     )
+    parser.add_argument(
+        "--tz",
+        type=str,
+        default=None,
+        help="Default timezone for bare/naive since/until dates (e.g. Asia/Tokyo, +09:00, UTC; env: AHS_TZ, default: UTC)",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        help="Show program's version number and exit",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.version:
+        from . import __version__
+
+        print(f"{parser.prog} {__version__}")
+        return 0
 
     # Only load .env when explicitly requested via --env-file so untrusted repo/ancestor .env files
     # cannot hijack AHS_INGEST_ROOT, AHS_STORE, or provider settings.
@@ -1407,6 +1496,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             ingest_root_raw = _get_env_str("AHS_INGEST_ROOT")
             ingest_root = Path(ingest_root_raw) if ingest_root_raw is not None else None
 
+        default_tz = args.tz if args.tz is not None else _get_env_str("AHS_TZ")
+        if default_tz is not None:
+            _resolve_timezone(default_tz)
+
         embedder = _resolve_server_embedder(
             provider,
             dim,
@@ -1424,6 +1517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             memory,
             auto_sleep_every=auto_sleep_every,
             ingest_root=ingest_root,
+            default_tz=default_tz,
         )
     except ValueError as exc:
         parser.error(str(exc))

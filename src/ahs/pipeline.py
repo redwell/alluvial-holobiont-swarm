@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Dict, List
 import warnings
@@ -47,6 +48,9 @@ class RAGResponse:
     citations: Dict[str, float] = field(default_factory=dict)
     settled_payouts: Dict[str, float] = field(default_factory=dict)
     germinated_ids: List[str] = field(default_factory=list)
+    top_score: float = 0.0
+    settled: bool = True
+    settlement_skipped_reason: str | None = None
 
     @property
     def adopted_cell_ids(self) -> List[str]:
@@ -196,6 +200,7 @@ class AHSRAGPipeline:
         top_k: int = 3,
         budget: float = 1.15,
         settle_credit: bool = True,
+        min_confidence: float | None = None,
         rejection_penalty: float | None = None,
         persist_state: bool = True,
     ) -> RAGResponse:
@@ -203,13 +208,66 @@ class AHSRAGPipeline:
             raise TypeError(f"question must be a str, got {type(question).__name__}")
         if "\x00" in question:
             raise ValueError("Question must not contain null bytes ('\\x00')")
-        q_vec = self.embedder.embed_query(question)
-        trace = self.swarm.propose_chain(QueryPulse(q_vec, budget=budget), max_hops=top_k)
-        germinated_ids = [p.cell.cell_id for p in trace.proposals if p.germinated_from_spore]
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+            raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
+        if not isinstance(settle_credit, bool):
+            raise TypeError(f"settle_credit must be a bool, got {type(settle_credit).__name__}")
+        min_conf_val: float | None = None
+        if min_confidence is not None:
+            if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)):
+                raise ValueError(f"min_confidence must be a finite number in [0.0, 1.0], got {min_confidence!r}")
+            try:
+                min_conf_val = float(min_confidence)
+            except OverflowError as exc:
+                raise ValueError(f"min_confidence is out of range: {min_confidence!r}") from exc
+            if not math.isfinite(min_conf_val) or not (0.0 <= min_conf_val <= 1.0):
+                raise ValueError(f"min_confidence must be finite and in [0.0, 1.0], got {min_confidence!r}")
 
-        citation_result = self.generator.generate(question, trace.cells)
+        q_vec = self.embedder.embed_query(question)
+        trace = self.swarm.propose_chain(
+            QueryPulse(q_vec, budget=budget),
+            max_hops=top_k,
+            read_only=not settle_credit,
+        )
+        top_score = float(trace.proposals[0].cos_align) if trace.proposals else 0.0
+        low_confidence = bool(
+            settle_credit and trace.proposals and min_conf_val is not None and top_score < min_conf_val
+        )
+
+        def _revert_transient_germinations() -> None:
+            for p in trace.proposals:
+                if p.germinated_from_spore:
+                    self.swarm._sporulate_cell(p.cell)
+
+        # Revert transient spore germination BEFORE invoking generator.generate() on low-confidence
+        # queries so a failing LLM call can never leak unverified spores as ACTIVE.
+        if low_confidence:
+            _revert_transient_germinations()
+
+        try:
+            citation_result = self.generator.generate(question, trace.cells)
+        except BaseException:
+            if settle_credit and not low_confidence:
+                _revert_transient_germinations()
+            raise
+
+        germinated_ids = (
+            [p.cell.cell_id for p in trace.proposals if p.germinated_from_spore]
+            if (settle_credit and not low_confidence)
+            else []
+        )
         settled_payouts: Dict[str, float] = {}
-        if settle_credit and trace.proposals:
+        settled = False
+        settlement_skipped_reason: str | None = None
+
+        if not settle_credit:
+            settlement_skipped_reason = "disabled"
+        elif not trace.proposals:
+            settlement_skipped_reason = "no_candidates"
+        elif low_confidence:
+            assert min_conf_val is not None
+            settlement_skipped_reason = f"low_confidence ({top_score:.3f} < {min_conf_val:.3f})"
+        else:
             eff_penalty = (
                 resolve_mode_profile(getattr(self.swarm, "mode", "agent")).default_rejection_penalty
                 if rejection_penalty is None
@@ -220,6 +278,7 @@ class AHSRAGPipeline:
                 citation_result.citations,
                 rejection_penalty=eff_penalty,
             )
+            settled = True
             if persist_state and self.store is not None:
                 # Fast state-only checkpoint (unless speciation added new cells with existing origins, still zero new origins!)
                 if not self.store.exists():
@@ -234,6 +293,9 @@ class AHSRAGPipeline:
             citations=citation_result.citations,
             settled_payouts=settled_payouts,
             germinated_ids=germinated_ids,
+            top_score=top_score,
+            settled=settled,
+            settlement_skipped_reason=settlement_skipped_reason,
         )
 
     def sleep_and_metabolize(self, dt: float = 1.0, persist_state: bool = True) -> Dict[str, int]:

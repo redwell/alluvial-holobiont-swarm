@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 import re
 from typing import Dict, Sequence, Tuple, TypeAlias
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,6 +19,7 @@ VectorLike: TypeAlias = Sequence[float] | NDArray[np.floating]
 _ISO_DATE_OR_DATETIME_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$"
 )
+_FIXED_OFFSET_TZ_RE = re.compile(r"^([+-])([01]\d|2[0-3]):?([0-5]\d)$")
 
 
 def _has_control_chars(text: str) -> bool:
@@ -25,17 +27,53 @@ def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
 
 
-def _parse_iso_timestamp(ts: str, *, end_of_day: bool = False) -> datetime:
+def _resolve_timezone(tz: object | None) -> timezone | ZoneInfo:
+    """Resolve `None`, 'UTC'/'Z', fixed offset ('+09:00', '-0500'), or IANA timezone ('Asia/Tokyo')."""
+    if tz is None:
+        return timezone.utc
+    if not isinstance(tz, str):
+        raise TypeError(f"tz must be a str or None, got {type(tz).__name__}")
+    cleaned = tz.strip()
+    if not cleaned or len(cleaned) > 64 or _has_control_chars(cleaned):
+        raise ValueError("tz must be a non-empty timezone name or UTC offset (<= 64 chars) with no control characters")
+    if cleaned.upper() in ("UTC", "Z"):
+        return timezone.utc
+    m = _FIXED_OFFSET_TZ_RE.match(cleaned)
+    if m is not None:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        minutes = int(m.group(3))
+        if hours == 0 and minutes == 0:
+            return timezone.utc
+        return timezone(timedelta(hours=sign * hours, minutes=sign * minutes))
+    if cleaned.startswith("/") or ".." in cleaned or "\\" in cleaned:
+        raise ValueError(f"Invalid timezone name: {tz!r}")
+    try:
+        return ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ValueError(
+            f"Invalid or unavailable timezone {tz!r}. Expected 'UTC', 'Z', a fixed offset like '+09:00' "
+            "or '-05:00', or a valid IANA timezone like 'Asia/Tokyo' (if system tzdata is missing in a "
+            "minimal container or Windows environment, use a fixed offset like '+09:00' or install 'tzdata')."
+        ) from exc
+
+
+def _parse_iso_timestamp(
+    ts: str,
+    *,
+    end_of_day: bool = False,
+    default_tz: timezone | ZoneInfo = timezone.utc,
+) -> datetime:
     """Parse a validated ISO-8601 date (`YYYY-MM-DD`) or datetime string into timezone-aware UTC datetime."""
     try:
         if len(ts) == 10:
             dt = datetime.fromisoformat(ts)
             if end_of_day:
-                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
-            return dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999, fold=1)
+            return dt.replace(tzinfo=default_tz).astimezone(timezone.utc)
         dt = datetime.fromisoformat(ts)
         if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
+            return dt.replace(tzinfo=default_tz).astimezone(timezone.utc)
         return dt.astimezone(timezone.utc)
     except (ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid or out-of-range ISO-8601 timestamp: {ts!r}") from exc
@@ -63,12 +101,46 @@ def _validate_iso_timestamp(value: object, *, field_name: str = "created_at") ->
 def _parse_temporal_bounds(
     since: object | None,
     until: object | None,
+    *,
+    tz: object | None = None,
 ) -> Tuple[str | None, str | None, datetime | None, datetime | None]:
-    """Validate optional ISO-8601 `since`/`until` bounds and return normalized strings and UTC datetimes."""
-    norm_since = _validate_iso_timestamp(since, field_name="since") if since is not None else None
-    norm_until = _validate_iso_timestamp(until, field_name="until") if until is not None else None
-    since_dt = _parse_iso_timestamp(norm_since, end_of_day=False) if norm_since is not None else None
-    until_dt = _parse_iso_timestamp(norm_until, end_of_day=True) if norm_until is not None else None
+    """Validate optional ISO-8601 `since`/`until` bounds (with optional `tz` for bare/naive dates) and return canonical strings + UTC datetimes."""
+    tzinfo = _resolve_timezone(tz)
+
+    def _localize_and_canonicalize(raw_ts: str, *, end_of_day: bool) -> Tuple[str, datetime]:
+        if tz is None:
+            return raw_ts, _parse_iso_timestamp(raw_ts, end_of_day=end_of_day, default_tz=timezone.utc)
+        try:
+            dt = datetime.fromisoformat(raw_ts)
+            if dt.tzinfo is not None:
+                return raw_ts, dt.astimezone(timezone.utc)
+            if len(raw_ts) == 10 and end_of_day:
+                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999, fold=1)
+            local_dt = dt.replace(tzinfo=tzinfo)
+            utc_dt = local_dt.astimezone(timezone.utc)
+            offset = local_dt.utcoffset()
+            if offset is not None and (offset.total_seconds() % 60 == 0):
+                iso_str = local_dt.isoformat()
+                if offset == timedelta(0) and iso_str.endswith("+00:00"):
+                    iso_str = iso_str[:-6] + "Z"
+            else:
+                iso_str = utc_dt.isoformat().replace("+00:00", "Z")
+            return iso_str, utc_dt
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid or out-of-range ISO-8601 timestamp: {raw_ts!r}") from exc
+
+    norm_since: str | None = None
+    since_dt: datetime | None = None
+    if since is not None:
+        validated_since = _validate_iso_timestamp(since, field_name="since")
+        norm_since, since_dt = _localize_and_canonicalize(validated_since, end_of_day=False)
+
+    norm_until: str | None = None
+    until_dt: datetime | None = None
+    if until is not None:
+        validated_until = _validate_iso_timestamp(until, field_name="until")
+        norm_until, until_dt = _localize_and_canonicalize(validated_until, end_of_day=True)
+
     if since_dt is not None and until_dt is not None and since_dt > until_dt:
         raise ValueError(f"since ({since!r}) must be <= until ({until!r})")
     return norm_since, norm_until, since_dt, until_dt
