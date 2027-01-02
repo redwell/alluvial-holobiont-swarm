@@ -27,7 +27,9 @@ from .models import (
     QueryHopProposal,
     QueryPulse,
     QueryTrace,
+    _cell_matches_tags,
     _cell_matches_temporal_bounds,
+    _normalize_tags,
     _parse_temporal_bounds,
 )
 from .presets import resolve_mode_profile
@@ -79,6 +81,8 @@ _CONFIG_KEYS = (
     "hop_stop_maturity_ratio",
     "hop_stop_max_active_ratio",
     "amnesty_sleep_cycles",
+    "recency_weight",
+    "recency_half_life_days",
 )
 
 
@@ -372,6 +376,8 @@ class SwarmSnapshotStore:
                 "home_core_affinity": round(float(c.home_core_affinity), 6),
                 "dormant_sleep_cycles": int(c.dormant_sleep_cycles),
                 "created_at": c.created_at,
+                "tags": list(c.tags),
+                "superseded_by": c.superseded_by,
             }
             for c in cells_ordered
         ]
@@ -549,6 +555,19 @@ class SwarmSnapshotStore:
                     eff_created_at = cleaned_ts if cleaned_ts else None
                 else:
                     eff_created_at = None
+                raw_tags = c_meta.get("tags")
+                if raw_tags is None:
+                    eff_tags: Tuple[str, ...] = ()
+                elif isinstance(raw_tags, list):
+                    eff_tags = _normalize_tags(raw_tags, field_name="tags")
+                else:
+                    raise ValueError(f"tags must be a JSON list or null, got {type(raw_tags).__name__}")
+                raw_sup_by = c_meta.get("superseded_by")
+                if is_spore and isinstance(raw_sup_by, str):
+                    cleaned_sup = _CTRL_CHARS_RE.sub("", raw_sup_by).strip()[:256]
+                    eff_sup_by = cleaned_sup if (cleaned_sup and cleaned_sup != str(c_meta["cell_id"])) else None
+                else:
+                    eff_sup_by = None
                 cell = KnowledgeCell(
                     cell_id=str(c_meta["cell_id"]),
                     content=origins_text[oid],
@@ -570,6 +589,8 @@ class SwarmSnapshotStore:
                     mean_shear_vec=None if is_spore else mean_shears[idx],
                     strain_dipole=None if is_spore else dipoles[idx],
                     created_at=eff_created_at,
+                    tags=eff_tags,
+                    superseded_by=eff_sup_by,
                 )
                 if is_spore:
                     spore_ids.add(cell.cell_id)
@@ -585,6 +606,37 @@ class SwarmSnapshotStore:
 
         if spore_ids:
             swarm._purge_incoming_tubes(spore_ids)
+
+        # Enforce SupersededByDAGInv on legacy/corrupted snapshots:
+        # 1. Only spores with rejection_count >= 1 can retain superseded_by, and target must exist in swarm.cells.
+        for c in swarm.cells.values():
+            if c.superseded_by is not None:
+                if c.state != CellState.SPORE or c.rejection_count < 1 or c.superseded_by not in swarm.cells:
+                    c.superseded_by = None
+        # 2. Break any multi-hop cycles deterministically in O(N) without recursion.
+        visit_state: Dict[str, int] = {}  # 1 = visiting, 2 = verified acyclic
+        for cid in sorted(swarm.cells.keys()):
+            if visit_state.get(cid) == 2:
+                continue
+            cur_id: str | None = cid
+            path_set: set[str] = set()
+            while cur_id is not None:
+                if visit_state.get(cur_id, 0) == 2:
+                    break
+                cur_cell = swarm.cells[cur_id]
+                nxt = cur_cell.superseded_by
+                if nxt is None:
+                    break
+                if nxt in path_set or visit_state.get(nxt) == 1:
+                    cur_cell.superseded_by = None
+                    break
+                visit_state[cur_id] = 1
+                path_set.add(cur_id)
+                cur_id = nxt
+            for pid in path_set:
+                visit_state[pid] = 2
+            if cur_id is not None:
+                visit_state[cur_id] = 2
 
         swarm._cache_dirty = True
         self._known_vault_origins = set(origins_text.keys())
@@ -842,6 +894,10 @@ class SwarmSnapshotStore:
                 record["since"] = norm_since
             if norm_until is not None:
                 record["until"] = norm_until
+        if trace.tags:
+            record["tags"] = list(_normalize_tags(trace.tags, field_name="tags"))
+        if trace.exclude_tags:
+            record["exclude_tags"] = list(_normalize_tags(trace.exclude_tags, field_name="exclude_tags"))
         return record, q0, prop_hqs, prop_prs, dim
 
     def _save_pending_traces_batch_unlocked(
@@ -1025,9 +1081,14 @@ class SwarmSnapshotStore:
 
         raw_since = target.get("since")
         raw_until = target.get("until")
+        raw_tags = target.get("tags")
+        raw_exclude_tags = target.get("exclude_tags")
         norm_since: str | None = None
         norm_until: str | None = None
-        allowed_ids: frozenset[str] | None = None
+        since_dt = None
+        until_dt = None
+        norm_tags: Tuple[str, ...] = ()
+        norm_exclude_tags: Tuple[str, ...] = ()
         if raw_since is not None or raw_until is not None:
             try:
                 norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(raw_since, raw_until)
@@ -1035,8 +1096,24 @@ class SwarmSnapshotStore:
                 raise ValueError(
                     f"Corrupted pending trace {recall_id!r}: invalid temporal bounds ({exc})"
                 ) from exc
+        if raw_tags is not None:
+            try:
+                norm_tags = _normalize_tags(raw_tags, field_name="tags")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Corrupted pending trace {recall_id!r}: invalid tags ({exc})") from exc
+        if raw_exclude_tags is not None:
+            try:
+                norm_exclude_tags = _normalize_tags(raw_exclude_tags, field_name="exclude_tags")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Corrupted pending trace {recall_id!r}: invalid exclude_tags ({exc})") from exc
+
+        allowed_ids: frozenset[str] | None = None
+        if since_dt is not None or until_dt is not None or norm_tags or norm_exclude_tags:
             allowed_ids = frozenset(
-                cid for cid, c in swarm.cells.items() if _cell_matches_temporal_bounds(c, since_dt, until_dt)
+                cid
+                for cid, c in swarm.cells.items()
+                if _cell_matches_temporal_bounds(c, since_dt, until_dt)
+                and _cell_matches_tags(c, norm_tags, norm_exclude_tags)
             )
 
         trace = QueryTrace(
@@ -1049,6 +1126,8 @@ class SwarmSnapshotStore:
             allowed_cell_ids=allowed_ids,
             since=norm_since,
             until=norm_until,
+            tags=norm_tags,
+            exclude_tags=norm_exclude_tags,
         )
         return raw_query, trace
 

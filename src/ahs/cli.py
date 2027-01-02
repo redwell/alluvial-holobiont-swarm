@@ -33,7 +33,14 @@ from .memory import (
     _validate_memory_id,
     _validate_similarity_threshold,
 )
-from .models import Vector, _cell_matches_temporal_bounds, _parse_temporal_bounds
+from .models import (
+    Vector,
+    _cell_matches_tags,
+    _cell_matches_temporal_bounds,
+    _normalize_tags,
+    _parse_temporal_bounds,
+    _validate_recency_params,
+)
 from .pipeline import AHSRAGPipeline
 from .presets import VALID_MODES, resolve_mode_profile
 from .storage import SwarmSnapshotStore
@@ -77,6 +84,36 @@ def _parse_int_env(name: str) -> int | None:
         return int(raw)
     except ValueError as exc:
         raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+
+
+def _parse_float_env(name: str) -> float | None:
+    raw = _get_env_str(name)
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a finite number, got {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Environment variable {name} must be a finite number, got {raw!r}")
+    return val
+
+
+def _parse_tag_flags(raw_values: Sequence[str] | None, *, flag_name: str = "--tag") -> tuple[str, ...]:
+    """Parse repeatable or comma-separated CLI tag flags into a normalized deduplicated tuple."""
+    if not raw_values:
+        return ()
+    tokens: List[str] = []
+    for raw in raw_values:
+        if not isinstance(raw, str):
+            raise ValueError(f"{flag_name} expects a string value.")
+        parts = raw.split(",")
+        for part in parts:
+            cleaned = part.strip()
+            if not cleaned:
+                raise ValueError(f"{flag_name} must not contain empty tags (got {raw!r}).")
+            tokens.append(cleaned)
+    return _normalize_tags(tokens, field_name=flag_name)
 
 
 def _resolve_common_options(
@@ -327,7 +364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--mode",
         choices=VALID_MODES,
         default=argparse.SUPPRESS,
-        help="Workload preset mode for new stores: agent (default), wiki, or strict (env: AHS_MODE)",
+        help="Workload preset mode for new stores: agent (default), wiki, strict, or news (env: AHS_MODE)",
     )
     common.add_argument(
         "--env-file",
@@ -384,6 +421,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional ISO-8601 timestamp (e.g. 2026-12-31T09:00:00Z; defaults to current UTC time)",
     )
     p_remember.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Attach tag(s) to this memory (repeatable or comma-separated, normalized to lowercase; max 32)",
+    )
+    p_remember.add_argument(
         "--dedupe",
         action="store_true",
         help="Skip creating duplicates if an active memory matches by normalized text or cosine >= 0.95",
@@ -392,12 +438,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--dedupe-threshold",
         type=float,
         default=None,
-        help="Custom cosine similarity deduplication threshold in (0.0, 1.0] (cannot combine with --dedupe)",
+        help="Custom cosine similarity deduplication threshold in (0.0, 1.0] (cannot combine with --dedupe / --dedupe-exact)",
+    )
+    p_remember.add_argument(
+        "--dedupe-exact",
+        action="store_true",
+        help="Skip only verbatim/whitespace-normalized exact duplicates (never drops short addenda or version bumps)",
     )
     p_remember.add_argument(
         "--dedupe-include-retired",
         action="store_true",
-        help="Also deduplicate against retired/quarantined spores (prevents cron re-ingestion of superseded items; implies --dedupe 0.95 if threshold omitted)",
+        help="Also deduplicate against retired/quarantined spores (prevents cron re-ingestion of superseded items; implies --dedupe 0.95 if neither --dedupe-threshold nor --dedupe-exact is set)",
     )
     p_remember.add_argument(
         "--warn-similar",
@@ -414,6 +465,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--warn-similar-include-retired",
         action="store_true",
         help=f"Also warn on similar retired/quarantined spores (implies {DEFAULT_WARN_SIMILAR_THRESHOLD} threshold if omitted)",
+    )
+    p_remember.add_argument(
+        "--warn-similar-tag",
+        dest="warn_similar_tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Restrict similar-memory warnings to existing memories carrying this tag (repeatable/comma-separated)",
+    )
+    p_remember.add_argument(
+        "--warn-similar-same-tags",
+        action="store_true",
+        help="Restrict similar-memory warnings to existing memories carrying all --tag values of this write",
     )
     p_remember.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
@@ -438,6 +503,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=str,
         default=None,
         help="Optional ISO-8601 timestamp for the replacement memory (defaults to current UTC time)",
+    )
+    p_supersede.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Replace inherited tags with explicit tag(s) (repeatable/comma-separated; omits inheritance from old IDs)",
+    )
+    p_supersede.add_argument(
+        "--clear-tags",
+        action="store_true",
+        help="Store the replacement memory with no tags instead of inheriting tags from old ID(s)",
     )
     p_supersede.add_argument(
         "--also-retire",
@@ -478,6 +557,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=str,
         default=None,
         help="Only search memories with created_at <= ISO date/datetime (bare YYYY-MM-DD uses UTC 23:59:59.999999Z)",
+    )
+    p_recall.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Only search memories carrying all specified tag(s) (repeatable/comma-separated)",
+    )
+    p_recall.add_argument(
+        "--exclude-tag",
+        dest="exclude_tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Exclude memories carrying any specified tag(s) (repeatable/comma-separated)",
+    )
+    p_recall.add_argument(
+        "--recency-weight",
+        type=float,
+        default=None,
+        help="Optional semantic-gated recency weight in [0.0, 2.0] (env: AHS_RECENCY_WEIGHT; overrides store preset)",
+    )
+    p_recall.add_argument(
+        "--recency-half-life",
+        dest="recency_half_life_days",
+        type=float,
+        default=None,
+        help="Optional recency half-life in days > 0 (env: AHS_RECENCY_HALF_LIFE_DAYS; overrides store preset)",
     )
     p_recall.add_argument(
         "--read-only",
@@ -569,6 +679,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Include memories with created_at <= ISO date/datetime (bare YYYY-MM-DD uses UTC 23:59:59.999999Z)",
     )
+    p_list.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Only list memories carrying all specified tag(s) (repeatable/comma-separated)",
+    )
+    p_list.add_argument(
+        "--exclude-tag",
+        dest="exclude_tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Exclude memories carrying any specified tag(s) (repeatable/comma-separated)",
+    )
     p_list.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_revive = sub.add_parser(
@@ -599,6 +727,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_retire.add_argument("memory_ids", nargs="+", help="One or more memory IDs to retire")
     p_retire.add_argument(
+        "--superseded-by",
+        dest="superseded_by",
+        type=str,
+        default=None,
+        metavar="CANONICAL_ID",
+        help="Link retired memory ID(s) to an already-stored ACTIVE revision (sweeps active sibling #clones)",
+    )
+    p_retire.add_argument(
+        "--include-clones",
+        action="store_true",
+        help="Also retire active sibling #clone cells of the specified memory ID(s)",
+    )
+    p_retire.add_argument(
         "--dormant",
         action="store_true",
         help="Archive as plain dormant SPORE (rejection_count=0, still auto-wakeable) instead of quarantined",
@@ -611,6 +752,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Chunk and release Markdown/text files into the swarm",
     )
     p_ingest.add_argument("path", type=Path, help="File or directory to ingest")
+    p_ingest.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Attach tag(s) to all ingested chunks (repeatable/comma-separated)",
+    )
+    p_ingest.add_argument(
+        "--created-at",
+        type=str,
+        default=None,
+        help="Optional ISO-8601 timestamp for ingested chunks",
+    )
 
     p_ask = sub.add_parser(
         "ask",
@@ -619,6 +775,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_ask.add_argument("question", type=str, help="Natural-language query")
     p_ask.add_argument("--top-k", type=int, default=3, help=f"Maximum complementary hops in [1, {_MAX_TOP_K}] (default: 3)")
+    p_ask.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Only search memories carrying all specified tag(s) (repeatable/comma-separated)",
+    )
+    p_ask.add_argument(
+        "--exclude-tag",
+        dest="exclude_tags",
+        action="append",
+        type=str,
+        default=None,
+        metavar="TAG",
+        help="Exclude memories carrying any specified tag(s) (repeatable/comma-separated)",
+    )
+    p_ask.add_argument(
+        "--recency-weight",
+        type=float,
+        default=None,
+        help="Optional semantic-gated recency weight in [0.0, 2.0] (env: AHS_RECENCY_WEIGHT; overrides store preset)",
+    )
+    p_ask.add_argument(
+        "--recency-half-life",
+        dest="recency_half_life_days",
+        type=float,
+        default=None,
+        help="Optional recency half-life in days > 0 (env: AHS_RECENCY_HALF_LIFE_DAYS; overrides store preset)",
+    )
     p_ask.add_argument(
         "--min-confidence",
         type=float,
@@ -757,6 +944,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pending_error = str(exc)
             payload: Dict[str, object] = {
                 "mode": mem.mode,
+                "recency_weight": round(float(mem.swarm.recency_weight), 6),
+                "recency_half_life_days": round(float(mem.swarm.recency_half_life_days), 6),
                 "store_path": str(store_dir),
                 "pending_recall_traces": pending_count,
                 **mem.status(),
@@ -867,13 +1056,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             eff_tz = opt_tz if opt_tz is not None else _get_env_str("AHS_TZ")
             norm_since, norm_until, _, _ = _parse_temporal_bounds(args.since, args.until, tz=eff_tz)
+            norm_tags = _parse_tag_flags(args.tags, flag_name="--tag")
+            norm_exclude_tags = _parse_tag_flags(args.exclude_tags, flag_name="--exclude-tag")
             mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
-            rows = mem.list_memories(state=args.state, since=args.since, until=args.until, tz=eff_tz)
+            rows = mem.list_memories(
+                state=args.state,
+                since=args.since,
+                until=args.until,
+                tz=eff_tz,
+                tags=norm_tags or None,
+                exclude_tags=norm_exclude_tags or None,
+            )
             payload = {
                 "mode": mem.mode,
                 "state_filter": args.state,
                 "since": norm_since,
                 "until": norm_until,
+                "tags": list(norm_tags),
+                "exclude_tags": list(norm_exclude_tags),
                 "count": len(rows),
                 "memories": rows,
             }
@@ -895,9 +1095,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 safe_mid = _CTRL_CHARS_RE.sub("", str(r["memory_id"]))
                 safe_ts = _CTRL_CHARS_RE.sub("", str(r["created_at"]))[:10] if r.get("created_at") else ""
                 ts_part = f" | {safe_ts}" if safe_ts else ""
+                r_tags = r.get("tags") or []
+                tags_part = f" | tags={','.join(str(t) for t in r_tags)}" if r_tags else ""
+                sup_by = _CTRL_CHARS_RE.sub("", str(r["superseded_by"])) if r.get("superseded_by") else ""
+                sup_part = f" | -> {sup_by}" if sup_by else ""
                 print(
                     f"[{tag:<11}] {safe_mid} | E={r['energy']:.3f} | "
-                    f"rej={r['rejection_count']} | adopt={r['adoption_count']}{ts_part} | {snippet}"
+                    f"rej={r['rejection_count']} | adopt={r['adoption_count']}{ts_part}{tags_part}{sup_part} | {snippet}"
                 )
         return 0
 
@@ -946,7 +1150,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not store.exists():
                 raise FileNotFoundError(f"No AHS store found at {store_dir}")
             mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=True)
-            retired = mem.retire_many(args.memory_ids, quarantine=not args.dormant)
+            retired = mem.retire_many(
+                args.memory_ids,
+                quarantine=not args.dormant,
+                superseded_by=args.superseded_by,
+                include_clones=True if args.include_clones else None,
+            )
             payload = {
                 "retired": retired,
                 "count": len(retired),
@@ -963,9 +1172,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             for r in retired:
                 kind = "quarantined" if r["quarantined"] else "dormant"
+                sup_part = f", superseded_by={_CTRL_CHARS_RE.sub('', str(r['superseded_by']))}" if r.get("superseded_by") else ""
                 print(
                     f"Retired {r['memory_id']} ({r['previous_state']} -> {r['state']} [{kind}], "
-                    f"rej={r['rejection_count']})"
+                    f"rej={r['rejection_count']}{sup_part})"
                 )
             st = payload["status"]
             print(
@@ -1081,14 +1291,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             if args.lines and args.memory_id is not None:
                 raise ValueError("Cannot combine --lines with --id.")
+            norm_tags = _parse_tag_flags(args.tags, flag_name="--tag")
+            if args.dedupe_exact and (args.dedupe or args.dedupe_threshold is not None):
+                raise ValueError("Cannot combine --dedupe-exact with --dedupe or --dedupe-threshold.")
             if args.dedupe and args.dedupe_threshold is not None:
                 raise ValueError("Cannot combine --dedupe with --dedupe-threshold.")
-            if args.dedupe_threshold is not None:
+            if args.dedupe_exact:
+                dedupe_th = None
+                dedupe_exact_only = True
+            elif args.dedupe_threshold is not None:
                 dedupe_th = _validate_dedupe_threshold(args.dedupe_threshold)
+                dedupe_exact_only = False
             elif args.dedupe or args.dedupe_include_retired:
                 dedupe_th = 0.95
+                dedupe_exact_only = False
             else:
                 dedupe_th = None
+                dedupe_exact_only = False
+            if args.warn_similar_same_tags and args.warn_similar_tags:
+                raise ValueError("Cannot combine --warn-similar-same-tags with --warn-similar-tag.")
+            if args.warn_similar_same_tags:
+                if not norm_tags:
+                    raise ValueError("--warn-similar-same-tags requires at least one --tag.")
+                warn_tags = norm_tags
+            else:
+                warn_tags = _parse_tag_flags(args.warn_similar_tags, flag_name="--warn-similar-tag")
             if args.warn_similar and args.warn_similar_threshold is not None:
                 raise ValueError("Cannot combine --warn-similar with --warn-similar-threshold.")
             if args.warn_similar_threshold is not None:
@@ -1096,7 +1323,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.warn_similar_threshold,
                     field_name="--warn-similar-threshold",
                 )
-            elif args.warn_similar or args.warn_similar_include_retired:
+            elif (
+                args.warn_similar
+                or args.warn_similar_include_retired
+                or args.warn_similar_same_tags
+                or bool(warn_tags)
+            ):
                 warn_th = DEFAULT_WARN_SIMILAR_THRESHOLD
             else:
                 warn_th = None
@@ -1134,10 +1366,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lines,
                     initial_energy=args.initial_energy,
                     created_at=args.created_at,
+                    tags=norm_tags or None,
                     dedupe_threshold=dedupe_th,
+                    dedupe_exact_only=dedupe_exact_only,
                     dedupe_include_retired=args.dedupe_include_retired,
                     warn_similar_threshold=warn_th,
                     warn_similar_include_retired=args.warn_similar_include_retired,
+                    warn_similar_tags=warn_tags or None,
                 )
                 items_details = list(mem.last_remember_many_details)
                 near_count = sum(1 for d in items_details if d["deduplicated"] and not d["dedupe_exact"])
@@ -1158,19 +1393,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                     memory_id=args.memory_id,
                     initial_energy=args.initial_energy,
                     created_at=args.created_at,
+                    tags=norm_tags or None,
                     dedupe_threshold=dedupe_th,
+                    dedupe_exact_only=dedupe_exact_only,
                     dedupe_include_retired=args.dedupe_include_retired,
                     warn_similar_threshold=warn_th,
                     warn_similar_include_retired=args.warn_similar_include_retired,
+                    warn_similar_tags=warn_tags or None,
                 )
                 cell = mem.swarm.cells.get(mid)
                 deduped = bool(mem.last_remember_deduplicated)
+                sim_list = list(mem.last_remember_similar_memories)
                 payload = {
                     "memory_id": mid,
                     "deduplicated": deduped,
                     "lifecycle": _cell_lifecycle(cell) if cell is not None else "active",
                     "created_at": cell.created_at if cell is not None else None,
-                    "similar_memories": list(mem.last_remember_similar_memories),
+                    "tags": list(cell.tags) if cell is not None else [],
+                    "similar_warnings_count": 1 if sim_list else 0,
+                    "similar_memories": sim_list,
                     "mode": mem.mode,
                     "status": mem.status(),
                 }
@@ -1178,6 +1419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     payload["dedupe_exact"] = bool(mem.last_remember_dedupe_exact)
                     if mem.last_remember_dedupe_similarity is not None:
                         payload["dedupe_similarity"] = round(float(mem.last_remember_dedupe_similarity), 6)
+                    payload["dedupe_match"] = mem.last_remember_dedupe_match
             rendered = _dumps_json(payload)
         except (TypeError, ValueError, RuntimeError, ImportError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -1305,6 +1547,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ValueError("--id must differ from old_memory_id; AHS origins are immutable.")
             if args.created_at is not None:
                 _validate_created_at(args.created_at)
+            if args.clear_tags and args.tags:
+                raise ValueError("Cannot combine --clear-tags with --tag.")
+            if args.clear_tags:
+                sup_tags: tuple[str, ...] | None = ()
+            elif args.tags:
+                sup_tags = _parse_tag_flags(args.tags, flag_name="--tag")
+            else:
+                sup_tags = None
             if not math.isfinite(args.initial_energy) or args.initial_energy < _MIN_INITIAL_ENERGY:
                 raise ValueError(f"--energy must be a finite number >= {_MIN_INITIAL_ENERGY}.")
             content = _read_bounded_stdin() if (args.content is None or args.content == "-") else args.content
@@ -1331,7 +1581,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if args.memory_id is not None and args.memory_id in pre_mem._known_ids():
                 raise ValueError(
-                    f"memory_id {args.memory_id!r} already exists; AHS memories are immutable origins."
+                    f"memory_id {args.memory_id!r} already exists; AHS memories are immutable origins "
+                    "(use `ahs retire <old_id> --superseded-by <existing_id>` to link an already-stored revision)."
                 )
 
             embedder = _build_embedder(
@@ -1352,6 +1603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 new_memory_id=args.memory_id,
                 initial_energy=args.initial_energy,
                 created_at=args.created_at,
+                tags=sup_tags,
                 quarantine_old=not args.dormant,
             )
             rendered = _dumps_json(payload)
@@ -1388,7 +1640,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.until,
                 tz=eff_tz,
             )
-            has_temporal_filter = since_dt is not None or until_dt is not None
+            norm_tags = _parse_tag_flags(args.tags, flag_name="--tag")
+            norm_exclude_tags = _parse_tag_flags(args.exclude_tags, flag_name="--exclude-tag")
+            raw_rw = args.recency_weight if args.recency_weight is not None else _parse_float_env("AHS_RECENCY_WEIGHT")
+            raw_rhl = (
+                args.recency_half_life_days
+                if args.recency_half_life_days is not None
+                else _parse_float_env("AHS_RECENCY_HALF_LIFE_DAYS")
+            )
+            norm_rw, norm_rhl = _validate_recency_params(raw_rw, raw_rhl)
+            has_filter = (
+                since_dt is not None
+                or until_dt is not None
+                or bool(norm_tags)
+                or bool(norm_exclude_tags)
+            )
 
             def _emit_empty_recall() -> int:
                 empty_payload = {
@@ -1397,6 +1663,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "read_only": args.read_only,
                     "since": norm_since,
                     "until": norm_until,
+                    "tags": list(norm_tags),
+                    "exclude_tags": list(norm_exclude_tags),
                     "count": 0,
                     "memories": [],
                     "formatted_context": "",
@@ -1410,13 +1678,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not _has_meaningful_token(args.query):
                 return _emit_empty_recall()
 
-            if has_temporal_filter:
+            if has_filter:
                 store = SwarmSnapshotStore(store_dir)
                 if not store.exists():
                     return _emit_empty_recall()
                 pre_mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
                 if not any(
                     _cell_matches_temporal_bounds(c, since_dt, until_dt)
+                    and _cell_matches_tags(c, norm_tags, norm_exclude_tags)
                     for c in pre_mem.swarm.cells.values()
                 ):
                     return _emit_empty_recall()
@@ -1435,6 +1704,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 read_only=args.read_only,
                 since=norm_since,
                 until=norm_until,
+                tags=norm_tags or None,
+                exclude_tags=norm_exclude_tags or None,
+                recency_weight=norm_rw,
+                recency_half_life_days=norm_rhl,
             )
             memories = [
                 {
@@ -1442,10 +1715,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "origin_id": hit.origin_id,
                     "content": hit.content,
                     "score": round(float(hit.score), 6),
+                    "routing_score": round(float(hit.routing_score), 6),
                     "energy": round(float(hit.energy), 6),
                     "hop": hit.hop,
                     "germinated_from_spore": hit.germinated_from_spore,
                     "created_at": hit.created_at,
+                    "tags": list(hit.tags),
                 }
                 for hit in result
             ]
@@ -1455,6 +1730,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "read_only": args.read_only,
                 "since": result.since,
                 "until": result.until,
+                "tags": list(result.tags),
+                "exclude_tags": list(result.exclude_tags),
                 "count": len(memories),
                 "memories": memories,
                 "formatted_context": result.format_context(),
@@ -1486,11 +1763,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"Next: ahs feedback {result.recall_id} --adopted {first_id}")
         return 0
 
+    ingest_tags: tuple[str, ...] = ()
+    ingest_created_at: str | None = None
     if args.command == "ingest":
         if not Path(args.path).exists():
             print(f"Error: Path does not exist: {args.path}", file=sys.stderr)
             return 1
+        try:
+            ingest_tags = _parse_tag_flags(args.tags, flag_name="--tag")
+            if args.created_at is not None:
+                ingest_created_at = _validate_created_at(args.created_at)
+        except (TypeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
+    ask_tags: tuple[str, ...] = ()
+    ask_exclude_tags: tuple[str, ...] = ()
+    ask_rw: float | None = None
+    ask_rhl: float | None = None
     if args.command == "ask":
         if not isinstance(args.question, str) or "\x00" in args.question:
             print("Error: Question must not contain null bytes ('\\x00').", file=sys.stderr)
@@ -1505,6 +1795,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             not math.isfinite(args.min_confidence) or not (0.0 <= args.min_confidence <= 1.0)
         ):
             print("Error: --min-confidence must be a finite number in [0.0, 1.0].", file=sys.stderr)
+            return 1
+        try:
+            ask_tags = _parse_tag_flags(args.tags, flag_name="--tag")
+            ask_exclude_tags = _parse_tag_flags(args.exclude_tags, flag_name="--exclude-tag")
+            raw_ask_rw = (
+                args.recency_weight if args.recency_weight is not None else _parse_float_env("AHS_RECENCY_WEIGHT")
+            )
+            raw_ask_rhl = (
+                args.recency_half_life_days
+                if args.recency_half_life_days is not None
+                else _parse_float_env("AHS_RECENCY_HALF_LIFE_DAYS")
+            )
+            ask_rw, ask_rhl = _validate_recency_params(raw_ask_rw, raw_ask_rhl)
+        except (TypeError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
             return 1
 
     try:
@@ -1523,7 +1828,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode=mode,
         )
         if args.command == "ingest":
-            created = pipeline.ingest_path(args.path)
+            created = pipeline.ingest_path(
+                args.path,
+                created_at=ingest_created_at,
+                tags=ingest_tags or None,
+            )
             st = pipeline.status()
             print(f"Ingested {len(created)} chunks into {store_dir}")
             print(_dumps_json(st))
@@ -1535,6 +1844,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 top_k=args.top_k,
                 settle_credit=not args.no_settle,
                 min_confidence=args.min_confidence,
+                tags=ask_tags or None,
+                exclude_tags=ask_exclude_tags or None,
+                recency_weight=ask_rw,
+                recency_half_life_days=ask_rhl,
             )
             if args.as_json:
                 ask_payload = {
@@ -1553,6 +1866,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "energy": round(float(cell.energy), 6),
                             "citation": round(float(resp.citations.get(cell.cell_id, 0.0)), 6),
                             "payout": round(float(resp.settled_payouts.get(cell.cell_id, 0.0)), 6),
+                            "tags": list(cell.tags),
                             "content": cell.content,
                         }
                         for cell in resp.candidate_cells

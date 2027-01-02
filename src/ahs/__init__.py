@@ -32,13 +32,13 @@ from .memory import (
     MemoryHit,
     RecallResult,
 )
-from .models import CellState, KnowledgeCell, QueryHopProposal, QueryPulse, QueryTrace
+from .models import CellState, KnowledgeCell, MAX_TAGS_PER_CELL, QueryHopProposal, QueryPulse, QueryTrace
 from .pipeline import AHSRAGPipeline, RAGResponse
 from .presets import MODE_PROFILES, VALID_MODES, MemoryMode, ModeProfile, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 __all__ = [
     "AHSMCPServer",
@@ -59,6 +59,7 @@ __all__ = [
     "LLMGenerator",
     "LivingMemory",
     "LocalHashingEmbedder",
+    "MAX_TAGS_PER_CELL",
     "MODE_PROFILES",
     "MarkdownChunker",
     "MemoryHit",

@@ -5,14 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Sequence, Set
 import warnings
 
 from .chunker import MarkdownChunker
 from .embeddings import Embedder, GeminiEmbedder, LocalHashingEmbedder, OpenAIEmbedder
 from .index import SporeIndex
 from .llm import ExtractiveCitationGenerator, LLMGenerator
-from .models import CellState, KnowledgeCell, QueryPulse
+from .models import (
+    CellState,
+    KnowledgeCell,
+    QueryPulse,
+    QueryTrace,
+    _cell_matches_tags,
+    _normalize_tags,
+    _validate_iso_timestamp,
+    _validate_recency_params,
+)
 from .presets import (
     MemoryMode,
     build_swarm_for_mode,
@@ -143,16 +152,25 @@ class AHSRAGPipeline:
         text: str,
         *,
         initial_energy: float = 0.85,
+        created_at: str | None = None,
+        tags: Sequence[str] | Set[str] | None = None,
         persist: bool = True,
     ) -> List[KnowledgeCell]:
         doc_id = _validate_doc_id(doc_id)
         text = _validate_doc_text(text)
+        ts = _validate_iso_timestamp(created_at, field_name="created_at") if created_at is not None else None
+        norm_tags = _normalize_tags(tags, field_name="tags")
         chunks = self.chunker.chunk_document(doc_id, text)
         if not chunks:
             return []
         vecs = self.embedder.embed_documents([c.content for c in chunks])
         items = [(c.chunk_id, c.content, vecs[idx]) for idx, c in enumerate(chunks)]
-        created = self.swarm.release_documents_batch(items, initial_energy=initial_energy)
+        created = self.swarm.release_documents_batch(
+            items,
+            initial_energy=initial_energy,
+            created_at=ts,
+            tags_list=[norm_tags] * len(items) if norm_tags else None,
+        )
         if persist and self.store is not None:
             self.store.save(self.swarm)
         return created
@@ -163,8 +181,12 @@ class AHSRAGPipeline:
         *,
         extensions: tuple[str, ...] = (".md", ".txt"),
         initial_energy: float = 0.85,
+        created_at: str | None = None,
+        tags: Sequence[str] | Set[str] | None = None,
         persist: bool = True,
     ) -> List[KnowledgeCell]:
+        ts = _validate_iso_timestamp(created_at, field_name="created_at") if created_at is not None else None
+        norm_tags = _normalize_tags(tags, field_name="tags")
         target = Path(path)
         if not target.exists():
             raise FileNotFoundError(f"Path does not exist: {target}")
@@ -186,7 +208,14 @@ class AHSRAGPipeline:
 
         all_created: List[KnowledgeCell] = []
         for rel_id, text in loaded_docs:
-            created = self.ingest_document(rel_id, text, initial_energy=initial_energy, persist=False)
+            created = self.ingest_document(
+                rel_id,
+                text,
+                initial_energy=initial_energy,
+                created_at=ts,
+                tags=norm_tags,
+                persist=False,
+            )
             all_created.extend(created)
 
         if persist and self.store is not None and all_created:
@@ -202,6 +231,10 @@ class AHSRAGPipeline:
         settle_credit: bool = True,
         min_confidence: float | None = None,
         rejection_penalty: float | None = None,
+        tags: Sequence[str] | Set[str] | None = None,
+        exclude_tags: Sequence[str] | Set[str] | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
         persist_state: bool = True,
     ) -> RAGResponse:
         if not isinstance(question, str):
@@ -212,6 +245,9 @@ class AHSRAGPipeline:
             raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
         if not isinstance(settle_credit, bool):
             raise TypeError(f"settle_credit must be a bool, got {type(settle_credit).__name__}")
+        norm_tags = _normalize_tags(tags, field_name="tags")
+        norm_exclude_tags = _normalize_tags(exclude_tags, field_name="exclude_tags")
+        norm_rw, norm_rhl = _validate_recency_params(recency_weight, recency_half_life_days)
         min_conf_val: float | None = None
         if min_confidence is not None:
             if isinstance(min_confidence, bool) or not isinstance(min_confidence, (int, float)):
@@ -223,12 +259,37 @@ class AHSRAGPipeline:
             if not math.isfinite(min_conf_val) or not (0.0 <= min_conf_val <= 1.0):
                 raise ValueError(f"min_confidence must be finite and in [0.0, 1.0], got {min_confidence!r}")
 
-        q_vec = self.embedder.embed_query(question)
-        trace = self.swarm.propose_chain(
-            QueryPulse(q_vec, budget=budget),
-            max_hops=top_k,
-            read_only=not settle_credit,
-        )
+        allowed_ids: frozenset[str] | None = None
+        if norm_tags or norm_exclude_tags:
+            allowed_ids = frozenset(
+                cid
+                for cid, c in self.swarm.cells.items()
+                if _cell_matches_tags(c, norm_tags, norm_exclude_tags)
+            )
+        if allowed_ids is not None and len(allowed_ids) == 0:
+            import numpy as np
+
+            empty_dim = self.swarm._dim or getattr(self.embedder, "_dim", None) or 1
+            trace = QueryTrace(
+                initial_pulse=QueryPulse(np.zeros(empty_dim, dtype=np.float32), budget=budget),
+                proposals=[],
+                read_only=not settle_credit,
+                allowed_cell_ids=allowed_ids,
+                tags=norm_tags,
+                exclude_tags=norm_exclude_tags,
+            )
+        else:
+            q_vec = self.embedder.embed_query(question)
+            trace = self.swarm.propose_chain(
+                QueryPulse(q_vec, budget=budget),
+                max_hops=top_k,
+                read_only=not settle_credit,
+                allowed_cell_ids=allowed_ids,
+                recency_weight=norm_rw,
+                recency_half_life_days=norm_rhl,
+            )
+            trace.tags = norm_tags
+            trace.exclude_tags = norm_exclude_tags
         top_score = float(trace.proposals[0].cos_align) if trace.proposals else 0.0
         low_confidence = bool(
             settle_credit and trace.proposals and min_conf_val is not None and top_score < min_conf_val

@@ -40,7 +40,9 @@ def _assert_soa_matches_fresh_rebuild(swarm: AlluvialHolobiontSwarm) -> None:
     inc_active_receptors = {
         c.cell_id: swarm._active_receptors[i].copy() for i, c in enumerate(swarm._active_cells)
     }
+    inc_active_epochs = {c.cell_id: float(swarm._active_epochs[i]) for i, c in enumerate(swarm._active_cells)}
     inc_spore_cores = {c.cell_id: swarm._spore_cores[i].copy() for i, c in enumerate(swarm._spore_cells)}
+    inc_spore_epochs = {c.cell_id: float(swarm._spore_epochs[i]) for i, c in enumerate(swarm._spore_cells)}
     inc_origin_map = {
         oid: {swarm._active_cells[i].cell_id for i in idxs}
         for oid, idxs in swarm._active_origin_to_indices.items()
@@ -67,8 +69,10 @@ def _assert_soa_matches_fresh_rebuild(swarm: AlluvialHolobiontSwarm) -> None:
     for i, c in enumerate(swarm._active_cells):
         np.testing.assert_allclose(inc_active_cores[c.cell_id], swarm._active_cores[i], atol=1e-6)
         np.testing.assert_allclose(inc_active_receptors[c.cell_id], swarm._active_receptors[i], atol=1e-6)
+        np.testing.assert_allclose(inc_active_epochs[c.cell_id], swarm._active_epochs[i], rtol=0, atol=0, equal_nan=True)
     for i, c in enumerate(swarm._spore_cells):
         np.testing.assert_allclose(inc_spore_cores[c.cell_id], swarm._spore_cores[i], atol=1e-6)
+        np.testing.assert_allclose(inc_spore_epochs[c.cell_id], swarm._spore_epochs[i], rtol=0, atol=0, equal_nan=True)
 
     ref_origin_map = {
         oid: {swarm._active_cells[i].cell_id for i in idxs}
@@ -88,7 +92,7 @@ def _assert_soa_matches_fresh_rebuild(swarm: AlluvialHolobiontSwarm) -> None:
 
 
 def test_preset_modes_configure_distinct_physics() -> None:
-    assert VALID_MODES == ("agent", "wiki", "strict")
+    assert VALID_MODES == ("agent", "wiki", "strict", "news")
     assert set(MODE_PROFILES.keys()) == set(VALID_MODES)
 
     m_agent = LivingMemory()
