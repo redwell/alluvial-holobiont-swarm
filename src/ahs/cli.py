@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+import time
 from typing import Dict, List, Sequence, Set
 import warnings
 
@@ -22,6 +23,7 @@ from .llm import (
     OpenAIChatGenerator,
 )
 from .memory import (
+    DEFAULT_WARN_SIMILAR_THRESHOLD,
     LivingMemory,
     _cell_lifecycle,
     _has_meaningful_token,
@@ -29,6 +31,7 @@ from .memory import (
     _validate_created_at,
     _validate_dedupe_threshold,
     _validate_memory_id,
+    _validate_similarity_threshold,
 )
 from .models import Vector, _cell_matches_temporal_bounds, _parse_temporal_bounds
 from .pipeline import AHSRAGPipeline
@@ -332,14 +335,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=argparse.SUPPRESS,
         help="Optional explicit .env file to load provider API keys / AHS_* settings from",
     )
+    common.add_argument(
+        "--tz",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Timezone for bare/naive --since/--until dates (e.g. Asia/Tokyo, +09:00, UTC; env: AHS_TZ, default: UTC)",
+    )
 
     parser = argparse.ArgumentParser(
         prog="ahs",
         parents=[common],
         description="Alluvial Holobiont Swarm (AHS) — Self-Evolving Agent Memory & Dynamic RAG CLI",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        help="Show program's version number and exit",
+    )
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_remember = sub.add_parser(
         "remember",
@@ -382,6 +397,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--dedupe-include-retired",
         action="store_true",
         help="Also deduplicate against retired/quarantined spores (prevents cron re-ingestion of superseded items; implies --dedupe 0.95 if threshold omitted)",
+    )
+    p_remember.add_argument(
+        "--warn-similar",
+        action="store_true",
+        help=f"Save non-destructively and report close existing memories with cosine >= {DEFAULT_WARN_SIMILAR_THRESHOLD}",
+    )
+    p_remember.add_argument(
+        "--warn-similar-threshold",
+        type=float,
+        default=None,
+        help="Custom non-destructive similar-memory warning threshold in (0.0, 1.0] (cannot combine with --warn-similar)",
+    )
+    p_remember.add_argument(
+        "--warn-similar-include-retired",
+        action="store_true",
+        help=f"Also warn on similar retired/quarantined spores (implies {DEFAULT_WARN_SIMILAR_THRESHOLD} threshold if omitted)",
     )
     p_remember.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
@@ -542,7 +573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_revive = sub.add_parser(
         "revive",
         parents=[common],
-        help="Revive dormant or immune-quarantined memory ID(s) back to ACTIVE (rejection_count=0)",
+        help="Revive dormant or immune-quarantined memory ID(s) back to ACTIVE (resets energy & receptor to core_vec unless --keep-receptor)",
     )
     p_revive.add_argument("memory_ids", nargs="+", help="One or more memory IDs to revive")
     p_revive.add_argument(
@@ -551,12 +582,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest="initial_energy",
         type=float,
         default=0.85,
-        help="Restored cell vitality in [1e-5, max_energy] (default: 0.85)",
+        help="Restored cell vitality in [1e-5, max_energy] (default: 0.85; replaces pre-quarantine energy)",
     )
     p_revive.add_argument(
         "--keep-receptor",
         action="store_true",
-        help="Keep existing receptor vector instead of resetting to immutable core_vec",
+        help="Keep existing learned receptor vector instead of resetting to immutable core_vec",
     )
     p_revive.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
@@ -586,7 +617,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Query the swarm with credit-assigned feedback settlement",
     )
     p_ask.add_argument("question", type=str, help="Natural-language query")
-    p_ask.add_argument("--top-k", type=int, default=3, help="Maximum complementary hops (default: 3)")
+    p_ask.add_argument("--top-k", type=int, default=3, help=f"Maximum complementary hops in [1, {_MAX_TOP_K}] (default: 3)")
+    p_ask.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help="Skip credit settlement when top-1 alignment score < threshold in [0.0, 1.0]",
+    )
+    p_ask.add_argument(
+        "--no-settle",
+        action="store_true",
+        help="Answer without settling credit feedback or mutating swarm state",
+    )
+    p_ask.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
+
+    p_warmup = sub.add_parser(
+        "warmup",
+        parents=[common],
+        help="Pre-download/initialize the configured embedder and run a single probe without creating a store",
+    )
+    p_warmup.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON")
 
     p_sleep = sub.add_parser(
         "sleep",
@@ -620,8 +670,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
     )
+    p_mcp.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        help="Show MCP server version number and exit",
+    )
 
     args, unknown = parser.parse_known_args(argv)
+    if getattr(args, "version", False) and args.command != "mcp":
+        from . import __version__
+
+        print(f"ahs {__version__}")
+        return 0
     if args.command == "supersede" and args.content is None and unknown:
         # Python 3.11 argparse eagerly binds optional positional `content` (`nargs="?"`) to None
         # when an option (e.g. `--also-retire <id>`) sits between `old_memory_id` and `content`.
@@ -633,6 +694,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             unknown = []
     if unknown:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+    if args.command is None:
+        parser.error("the following arguments are required: command")
     opt_store = getattr(args, "store", None)
     opt_provider = getattr(args, "provider", None)
     opt_embed_model = getattr(args, "embed_model", None)
@@ -640,11 +703,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     opt_mode = getattr(args, "mode", None)
     opt_dim = getattr(args, "dim", None)
     opt_env_file = getattr(args, "env_file", None)
+    opt_tz = getattr(args, "tz", None)
 
     if args.command == "mcp":
         from .mcp_server import main as mcp_main
 
         mcp_argv: list[str] = []
+        if getattr(args, "version", False):
+            mcp_argv.append("--version")
         if opt_store is not None:
             mcp_argv.append(f"--store={opt_store}")
         if opt_provider is not None:
@@ -663,6 +729,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             mcp_argv.append(f"--ingest-root={args.ingest_root}")
         if opt_env_file is not None:
             mcp_argv.append(f"--env-file={opt_env_file}")
+        if opt_tz is not None:
+            mcp_argv.append(f"--tz={opt_tz}")
         return mcp_main(mcp_argv)
 
     # Load explicit --env-file BEFORE resolving AHS_* env vars (never walk untrusted ancestor dirs)
@@ -705,6 +773,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         print(rendered)
+        if not args.as_json:
+            for warn_msg in payload.get("warnings", []):  # type: ignore[union-attr]
+                print(f"Warning: {warn_msg}", file=sys.stderr)
+        return 0
+
+    if args.command == "warmup":
+        try:
+            t0 = time.perf_counter()
+            embedder = _build_embedder(
+                provider,
+                dim,
+                store_dir,
+                embed_model=embed_model,
+                embed_url=embed_url,
+            )
+            vec = embedder.embed_query("warmup")
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            payload = {
+                "provider": provider,
+                "embedder": type(embedder).__name__,
+                "model": getattr(embedder, "model", None),
+                "dim": int(vec.shape[0]),
+                "cache_dir": getattr(embedder, "cache_dir", None),
+                "elapsed_ms": elapsed_ms,
+            }
+            rendered = _dumps_json(payload)
+        except (TypeError, ValueError, RuntimeError, ImportError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(rendered)
+        else:
+            model_part = f" model={payload['model']}" if payload["model"] else ""
+            cache_part = f", cache_dir={payload['cache_dir']}" if payload["cache_dir"] else ""
+            print(
+                f"Warmed up {payload['provider']} ({payload['embedder']}{model_part}, "
+                f"dim={payload['dim']}{cache_part}) in {payload['elapsed_ms']:.2f} ms"
+            )
         return 0
 
     if args.command == "sleep":
@@ -764,13 +870,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "list":
         try:
+            eff_tz = opt_tz if opt_tz is not None else _get_env_str("AHS_TZ")
+            norm_since, norm_until, _, _ = _parse_temporal_bounds(args.since, args.until, tz=eff_tz)
             mem = _open_memory_lightweight(store_dir, mode=mode, dim=dim, auto_save=False)
-            rows = mem.list_memories(state=args.state, since=args.since, until=args.until)
+            rows = mem.list_memories(state=args.state, since=args.since, until=args.until, tz=eff_tz)
             payload = {
                 "mode": mem.mode,
                 "state_filter": args.state,
-                "since": args.since,
-                "until": args.until,
+                "since": norm_since,
+                "until": norm_until,
                 "count": len(rows),
                 "memories": rows,
             }
@@ -986,6 +1094,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dedupe_th = 0.95
             else:
                 dedupe_th = None
+            if args.warn_similar and args.warn_similar_threshold is not None:
+                raise ValueError("Cannot combine --warn-similar with --warn-similar-threshold.")
+            if args.warn_similar_threshold is not None:
+                warn_th = _validate_similarity_threshold(
+                    args.warn_similar_threshold,
+                    field_name="--warn-similar-threshold",
+                )
+            elif args.warn_similar or args.warn_similar_include_retired:
+                warn_th = DEFAULT_WARN_SIMILAR_THRESHOLD
+            else:
+                warn_th = None
             if args.memory_id is not None:
                 _validate_memory_id(args.memory_id)
                 if "#clone" in args.memory_id:
@@ -1022,14 +1141,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     created_at=args.created_at,
                     dedupe_threshold=dedupe_th,
                     dedupe_include_retired=args.dedupe_include_retired,
+                    warn_similar_threshold=warn_th,
+                    warn_similar_include_retired=args.warn_similar_include_retired,
                 )
                 items_details = list(mem.last_remember_many_details)
                 near_count = sum(1 for d in items_details if d["deduplicated"] and not d["dedupe_exact"])
+                similar_warn_count = sum(1 for d in items_details if d.get("similar_memories"))
                 payload = {
                     "memory_ids": mids,
                     "count": len(mids),
                     "deduplicated_count": mem.last_remember_deduplicated_count,
                     "near_deduplicated_count": near_count,
+                    "similar_warnings_count": similar_warn_count,
                     "items": items_details,
                     "mode": mem.mode,
                     "status": mem.status(),
@@ -1042,6 +1165,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     created_at=args.created_at,
                     dedupe_threshold=dedupe_th,
                     dedupe_include_retired=args.dedupe_include_retired,
+                    warn_similar_threshold=warn_th,
+                    warn_similar_include_retired=args.warn_similar_include_retired,
                 )
                 cell = mem.swarm.cells.get(mid)
                 deduped = bool(mem.last_remember_deduplicated)
@@ -1050,6 +1175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "deduplicated": deduped,
                     "lifecycle": _cell_lifecycle(cell) if cell is not None else "active",
                     "created_at": cell.created_at if cell is not None else None,
+                    "similar_memories": list(mem.last_remember_similar_memories),
                     "mode": mem.mode,
                     "status": mem.status(),
                 }
@@ -1071,11 +1197,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 safe_preview_ids = [_CTRL_CHARS_RE.sub("", str(m)) for m in mids_list[:5]]  # type: ignore[index]
                 preview = ", ".join(safe_preview_ids) + (", ..." if len(mids_list) > 5 else "")  # type: ignore[arg-type]
                 near_cnt = int(payload.get("near_deduplicated_count", 0))  # type: ignore[arg-type]
+                sim_warn_cnt = int(payload.get("similar_warnings_count", 0))  # type: ignore[arg-type]
                 dedup_note = ""
                 if payload["deduplicated_count"]:
                     dedup_note = f", deduplicated={payload['deduplicated_count']}"
                     if near_cnt > 0:
                         dedup_note += f", near={near_cnt}"
+                if sim_warn_cnt > 0:
+                    dedup_note += f", similar_warnings={sim_warn_cnt}"
                 print(
                     f"Remembered {len(mids_list)} memories: {preview} "  # type: ignore[arg-type]
                     f"(active={st['active_cells']}, origins={st['unique_origins']}{dedup_note}, mode={payload['mode']})"  # type: ignore[index]
@@ -1103,6 +1232,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(
                         f"  ... and {len(near_items) - 10} more near-deduplicated line(s) (pass --json for full details)"
                     )
+                sim_warn_items = [
+                    d for d in payload.get("items", [])  # type: ignore[union-attr]
+                    if d.get("similar_memories")
+                ]
+                for item in sim_warn_items[:10]:
+                    line_no = int(item["index"]) + 1
+                    new_mid = _CTRL_CHARS_RE.sub("", str(item["memory_id"]))
+                    top_sim = item["similar_memories"][0]
+                    s_mid = _CTRL_CHARS_RE.sub("", str(top_sim["memory_id"]))
+                    s_cos = float(top_sim["similarity"])
+                    s_life = str(top_sim.get("lifecycle", "active"))
+                    batch_txt = ", intra-batch" if top_sim.get("intra_batch") else ""
+                    q_mid = shlex.quote(s_mid)
+                    if s_life == "active":
+                        s_hint = f"consider 'ahs supersede {q_mid} ...' or 'ahs retire {q_mid}'"
+                    else:
+                        s_hint = "matches retired memory"
+                    print(
+                        f"  [line {line_no} ({new_mid}): SIMILAR -> {s_mid} cos={s_cos:.3f} "
+                        f"({s_life}{batch_txt}); {s_hint}]"
+                    )
+                if len(sim_warn_items) > 10:
+                    print(
+                        f"  ... and {len(sim_warn_items) - 10} more line(s) with similar-memory warnings (pass --json for full details)"
+                    )
             else:
                 safe_mid = _CTRL_CHARS_RE.sub("", str(payload["memory_id"]))
                 if payload["deduplicated"]:
@@ -1124,6 +1278,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"Remembered {safe_mid}{dedup_tag} "
                     f"(active={st['active_cells']}, origins={st['unique_origins']}, mode={payload['mode']})"  # type: ignore[index]
                 )
+                for sim in payload.get("similar_memories", []):  # type: ignore[union-attr]
+                    s_mid = _CTRL_CHARS_RE.sub("", str(sim["memory_id"]))
+                    s_cos = float(sim["similarity"])
+                    s_life = str(sim.get("lifecycle", "active"))
+                    q_mid = shlex.quote(s_mid)
+                    if s_life == "active":
+                        print(
+                            f"  [SIMILAR: {s_mid} cos={s_cos:.3f} (active); "
+                            f"consider 'ahs supersede {q_mid} ...' or 'ahs retire {q_mid}']"
+                        )
+                    else:
+                        print(f"  [SIMILAR: {s_mid} cos={s_cos:.3f} ({s_life}); matches retired memory]")
         return 0
 
     if args.command == "supersede":
@@ -1221,7 +1387,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("Query must not be empty.")
             if args.top_k < 1 or args.top_k > _MAX_TOP_K:
                 raise ValueError(f"--top-k must be between 1 and {_MAX_TOP_K}.")
-            norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(args.since, args.until)
+            eff_tz = opt_tz if opt_tz is not None else _get_env_str("AHS_TZ")
+            norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(
+                args.since,
+                args.until,
+                tz=eff_tz,
+            )
             has_temporal_filter = since_dt is not None or until_dt is not None
 
             def _emit_empty_recall() -> int:
@@ -1332,6 +1503,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.question.strip():
             print("Error: Question must not be empty.", file=sys.stderr)
             return 1
+        if args.top_k < 1 or args.top_k > _MAX_TOP_K:
+            print(f"Error: --top-k must be between 1 and {_MAX_TOP_K}.", file=sys.stderr)
+            return 1
+        if args.min_confidence is not None and (
+            not math.isfinite(args.min_confidence) or not (0.0 <= args.min_confidence <= 1.0)
+        ):
+            print("Error: --min-confidence must be a finite number in [0.0, 1.0].", file=sys.stderr)
+            return 1
 
     try:
         embedder = _build_embedder(
@@ -1356,16 +1535,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "ask":
-            resp = pipeline.ask(args.question, top_k=args.top_k)
+            resp = pipeline.ask(
+                args.question,
+                top_k=args.top_k,
+                settle_credit=not args.no_settle,
+                min_confidence=args.min_confidence,
+            )
+            if args.as_json:
+                ask_payload = {
+                    "question": resp.question,
+                    "answer": resp.answer,
+                    "top_score": round(float(resp.top_score), 6),
+                    "settled": bool(resp.settled),
+                    "settlement_skipped_reason": resp.settlement_skipped_reason,
+                    "citations": {k: round(float(v), 6) for k, v in resp.citations.items()},
+                    "settled_payouts": {k: round(float(v), 6) for k, v in resp.settled_payouts.items()},
+                    "germinated_ids": list(resp.germinated_ids),
+                    "candidates": [
+                        {
+                            "memory_id": cell.cell_id,
+                            "origin_id": cell.origin_id or cell.cell_id,
+                            "energy": round(float(cell.energy), 6),
+                            "citation": round(float(resp.citations.get(cell.cell_id, 0.0)), 6),
+                            "payout": round(float(resp.settled_payouts.get(cell.cell_id, 0.0)), 6),
+                            "content": cell.content,
+                        }
+                        for cell in resp.candidate_cells
+                    ],
+                }
+                print(_dumps_json(ask_payload))
+                return 0
             print("=== Answer ===")
             print(resp.answer)
             print("\n=== Swarm Credit Settlement ===")
-            for cell in resp.candidate_cells:
-                w = resp.citations.get(cell.cell_id, 0.0)
-                p = resp.settled_payouts.get(cell.cell_id, 0.0)
-                tag = "ADOPTED" if w > 0.05 else "REJECTED (Free-Rider Penalty)"
-                safe_cid = _CTRL_CHARS_RE.sub("", str(cell.cell_id))
-                print(f"  [{tag}] {safe_cid} | cite={w:.2f} | payout={p:.3f} | energy={cell.energy:.3f}")
+            if not resp.settled:
+                print(
+                    f"  [SKIPPED] Credit settlement skipped: {resp.settlement_skipped_reason} "
+                    f"(top_score={resp.top_score:.3f}; swarm state unchanged)"
+                )
+                for cell in resp.candidate_cells:
+                    w = resp.citations.get(cell.cell_id, 0.0)
+                    safe_cid = _CTRL_CHARS_RE.sub("", str(cell.cell_id))
+                    print(f"  [UNSETTLED] {safe_cid} | cite={w:.2f} | energy={cell.energy:.3f}")
+            else:
+                for cell in resp.candidate_cells:
+                    w = resp.citations.get(cell.cell_id, 0.0)
+                    p = resp.settled_payouts.get(cell.cell_id, 0.0)
+                    tag = "ADOPTED" if w > 0.05 else "REJECTED (Free-Rider Penalty)"
+                    safe_cid = _CTRL_CHARS_RE.sub("", str(cell.cell_id))
+                    print(f"  [{tag}] {safe_cid} | cite={w:.2f} | payout={p:.3f} | energy={cell.energy:.3f}")
             if resp.germinated_ids:
                 safe_germ = [_CTRL_CHARS_RE.sub("", str(gid)) for gid in resp.germinated_ids]
                 print(f"\nSuperbloom germinated spores: {safe_germ}")

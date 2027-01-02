@@ -59,10 +59,12 @@ Best for **Claude Code, Cursor, Codex, VS Code, Antigravity**.
 Best for **scheduled briefing bots, research assistants, personal portfolio agents, OpenClaw/custom agents** that invoke `ahs` as separate short-lived shell commands.
 
 ### Key Operational Rules
-- Export `AHS_STORE` and `AHS_PROVIDER` once in the agent environment.
-- Prefer **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines, skips near-identical duplicates, prevents re-ingesting already-superseded old items, and reports per-line `items` (`dedupe_exact`, `dedupe_similarity`, `lifecycle`) plus near-dedupe `ahs supersede` hints.
+- Export `AHS_STORE` and `AHS_PROVIDER` once in the agent environment (and optionally `AHS_TZ=Asia/Tokyo` or `+09:00` if your agent passes bare local `YYYY-MM-DD` dates to `--since`/`--until`, since bare dates default to UTC).
+- Run **`ahs warmup`** once during setup/provisioning to pre-download and cache local ONNX/HF embedding models before your first cron `remember`.
+- Prefer **`ahs remember --lines - --dedupe --dedupe-include-retired --warn-similar --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines, blocks near-identical duplicates (`>= 0.95`), prevents re-ingesting superseded items, **and** non-destructively reports paraphrased/overlapping existing memories (`>= 0.78`, `similar_memories`) so the agent can decide whether to `supersede` or `retire` without silently dropping short addenda.
 - Use **`ahs supersede <old_id> "<new fact>" --json`** (with repeatable **`--also-retire <dup_id>`** to retire duplicate copies in the same transaction) whenever a follow-up or short addendum explicitly updates an existing memory. If both old and new versions are already saved, simply call `ahs retire <old_id>`.
-- Use **`ahs recall "<query>" --since YYYY-MM-DD --until YYYY-MM-DD`** to deterministically restrict search (and spore germination) to a specific date window without distorting immune feedback.
+- Use **`ahs recall "<query>" --since YYYY-MM-DD --until YYYY-MM-DD`** (with `--tz` or `AHS_TZ` for local day bounds) to deterministically restrict search and spore germination to a date window without distorting immune feedback.
+- If using **`ahs ask`**, pass **`--min-confidence 0.65`** (or **`--no-settle`**) to prevent low-confidence hits from being automatically reinforced into the index.
 - Use **`ahs recall ... --read-only`** for automated tests/health checks.
 - **Never clean up leftover test traces with `--none`!** Use **`ahs feedback <rid> --dismiss`** or **`ahs trace clear`** (zero signal, zero strikes).
 - Run **`ahs sleep --json`** on a periodic schedule (e.g. daily/weekly cron). Note: `feedback`, `sleep`, `status`, `list`, `trace`, `revive`, and `retire` all run in fast-path (`~50–100 ms`) without loading the embedding model.
@@ -98,19 +100,25 @@ Environment: `AHS_STORE` and `AHS_PROVIDER` are pre-configured. Always pass `--j
 Humans rarely need to call `feedback` manually—instead, use the fast-path inspection and lifecycle commands to audit and maintain the store:
 
 ```bash
-# 1. Health overview (active cells, dormant & quarantined spores, pending traces)
+# 0. Version check & first-run model warmup (zero store mutation)
+ahs --version
+ahs warmup --provider fastembed
+
+# 1. Health overview (active cells, dormant & quarantined spores, pending traces & >=20 warning)
 ahs status --json
 
 # 2. Inspect memories by lifecycle state & optional ISO-8601 date window
-#    (bare YYYY-MM-DD uses UTC 00:00:00Z..23:59:59.999999Z; pass explicit offsets for local day bounds)
+#    (bare YYYY-MM-DD uses UTC by default; pass --tz Asia/Tokyo / --tz +09:00 or set AHS_TZ for local day bounds)
 ahs list
 ahs list --state quarantined
 ahs list --since 2026-12-20 --until 2026-12-31
-ahs list --since 2026-12-31T00:00:00+09:00 --until 2026-12-31T23:59:59.999999+09:00
+ahs list --since 2026-12-31 --until 2026-12-31 --tz Asia/Tokyo
 
-# 3. Recover accidentally quarantined memories back to ACTIVE (rejection_count=0)
+# 3. Recover accidentally quarantined memories back to ACTIVE
+#    NOTE: revive resets energy to --energy (default 0.85), sets rejection_count=0, and resets
+#    receptor_vec back to immutable core_vec (clearing learned phrasing drift) unless --keep-receptor is passed.
 ahs revive mem_0001 mem_0002
-# Add --keep-receptor if you want to preserve learned phrasing drift
+ahs revive mem_0003 --energy 1.5 --keep-receptor
 
 # 4. Retire duplicates or obsolete facts safely (preserves all TLA+ invariants)
 ahs retire mem_0016              # quarantined SPORE (will not wake automatically)
@@ -123,6 +131,15 @@ ahs supersede mem_0003 "Updated fact text with latest 2027 details." --created-a
 ahs trace list
 ahs trace clear
 ```
+
+### 2-Tier Strike, Dormancy & Quarantine Lifecycle
+| Stage / Condition | Lifecycle | Behavior |
+| :--- | :--- | :--- |
+| **Active $\to$ SPORE Eviction** | `ACTIVE` $\to$ `SPORE` | Triggered at **3 strikes (`rejection_count >= 3`)**, OR earlier if energy drains to `<= 0.0` (from rejection penalties, crowding rent, or Gause displacement). |
+| **Dormant Spore (`rejection_count == 0`)** | `dormant` | Auto-wakes on strong match (`cos >= germination_threshold`). |
+| **Probation Spore (`rejection_count == 1`)** | `dormant` (probation) | Auto-wakes only on high-bar match (`opaque_threshold + probation_breakthrough_margin`); one more strike (`1 -> 2`) re-sporulates into quarantine. |
+| **Immune-Quarantined Spore (`rejection_count >= 2`)** | `quarantined` | Blocked from automatic superbloom germination (covers 3-strike evictions, `ahs retire`/`supersede`, and 2-strike cells whose energy reached `0`). |
+| **Time-Decayed Amnesty (`wiki`: 10 sleeps, `strict`: 5 sleeps)** | `quarantined` $\to$ probation | Decrements `rejection_count` by `1` per interval down to a **floor of `1`** (probation, never `0`). Use `ahs revive <id>` for immediate full reset to `0`. |
 
 ### Quick Troubleshooting Cheat Sheet
 | Symptom | Likely Cause | Fix |

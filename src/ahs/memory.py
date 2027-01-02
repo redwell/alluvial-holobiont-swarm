@@ -31,6 +31,7 @@ from .models import (
     _has_control_chars,
     _parse_iso_timestamp,
     _parse_temporal_bounds,
+    _resolve_timezone,
     _validate_iso_timestamp,
 )
 from .pipeline import _default_swarm_for_embedder
@@ -65,6 +66,12 @@ class MemoryHit:
 
 
 _MIN_INITIAL_ENERGY: float = 1e-5
+DEFAULT_WARN_SIMILAR_THRESHOLD: float = 0.78
+PENDING_TRACE_WARNING_THRESHOLD: int = 20
+_DEFAULT_WARN_SIMILAR_TOP_K: int = 3
+_MAX_WARN_SIMILAR_TOP_K: int = 50
+_SIMILAR_PREVIEW_CHARS: int = 120
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 def _has_meaningful_token(text: str) -> bool:
@@ -94,18 +101,45 @@ def _validate_created_at(created_at: object | None) -> str:
     return _validate_iso_timestamp(created_at, field_name="created_at")
 
 
-def _validate_dedupe_threshold(dedupe_threshold: object | None) -> float | None:
-    if dedupe_threshold is None:
+def _validate_similarity_threshold(value: object | None, *, field_name: str) -> float | None:
+    if value is None:
         return None
-    if isinstance(dedupe_threshold, bool) or not isinstance(dedupe_threshold, (int, float)):
-        raise ValueError(f"dedupe_threshold must be a finite number in (0.0, 1.0], got {dedupe_threshold!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number in (0.0, 1.0], got {value!r}")
     try:
-        val = float(dedupe_threshold)
+        val = float(value)
     except OverflowError as exc:
-        raise ValueError(f"dedupe_threshold is out of range: {dedupe_threshold!r}") from exc
+        raise ValueError(f"{field_name} is out of range: {value!r}") from exc
     if not math.isfinite(val) or not (0.0 < val <= 1.0):
-        raise ValueError(f"dedupe_threshold must be finite and in (0.0, 1.0], got {dedupe_threshold!r}")
+        raise ValueError(f"{field_name} must be finite and in (0.0, 1.0], got {value!r}")
     return val
+
+
+def _validate_dedupe_threshold(dedupe_threshold: object | None) -> float | None:
+    return _validate_similarity_threshold(dedupe_threshold, field_name="dedupe_threshold")
+
+
+def _validate_warn_similar_top_k(top_k: object) -> int:
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or not (1 <= top_k <= _MAX_WARN_SIMILAR_TOP_K):
+        raise ValueError(f"warn_similar_top_k must be an int in [1, {_MAX_WARN_SIMILAR_TOP_K}], got {top_k!r}")
+    return top_k
+
+
+def _format_content_preview(text: str, max_chars: int = _SIMILAR_PREVIEW_CHARS) -> str:
+    collapsed = " ".join(_CTRL_CHARS_RE.sub(" ", text).split())
+    if len(collapsed) > max_chars:
+        return collapsed[: max_chars - 3] + "..."
+    return collapsed
+
+
+def _format_pending_trace_warning(count: int, max_traces: int) -> str:
+    return (
+        f"{count} unsettled pending recall traces accumulated "
+        f"(warning threshold: {PENDING_TRACE_WARNING_THRESHOLD}, FIFO cap: {max_traces}). "
+        "Settle used recalls with 'ahs feedback <recall_id> --adopted <id>', discard single probes with "
+        "'ahs feedback <recall_id> --dismiss', or clear all with 'ahs trace clear' "
+        "(use '--read-only' for test probes; never loop '--none' for cleanup)."
+    )
 
 
 def _prepare_unit_vector(raw_vec: object, expected_dim: int | None) -> np.ndarray:
@@ -268,6 +302,7 @@ class LivingMemory:
         self.last_remember_deduplicated: bool = False
         self.last_remember_dedupe_exact: bool = False
         self.last_remember_dedupe_similarity: float | None = None
+        self.last_remember_similar_memories: List[Dict[str, Any]] = []
         self.last_remember_deduplicated_count: int = 0
         self.last_remember_many_details: List[Dict[str, Any]] = []
 
@@ -445,6 +480,73 @@ class LivingMemory:
             return cand_ids[best_idx], False, best_sim
         return None
 
+    def _rank_similar_hits(
+        self,
+        raw_hits: Sequence[Tuple[str, float, bool]],
+        *,
+        top_k: int,
+        include_intra_batch_field: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Deduplicate sibling `#clone` hits by origin_id and return top-k advisory records."""
+        if not raw_hits:
+            return []
+        by_origin: Dict[str, Tuple[Tuple[int, int, float, str], Dict[str, Any]]] = {}
+        for cid, sim_raw, is_intra in raw_hits:
+            cell = self.swarm.cells.get(cid)
+            if cell is None:
+                continue
+            sim = min(1.0, max(-1.0, float(sim_raw)))
+            oid = cell.origin_id or cell.cell_id
+            lifecycle = _cell_lifecycle(cell)
+            # Representative preference within an origin: ACTIVE > SPORE, canonical ID > #cloneN, higher sim, lex ID
+            rep_key = (
+                0 if lifecycle == "active" else 1,
+                0 if cell.cell_id == oid else 1,
+                -sim,
+                cell.cell_id,
+            )
+            record: Dict[str, Any] = {
+                "memory_id": cell.cell_id,
+                "similarity": round(sim, 6),
+                "lifecycle": lifecycle,
+                "created_at": cell.created_at,
+                "content_preview": _format_content_preview(cell.content),
+            }
+            if include_intra_batch_field:
+                record["intra_batch"] = bool(is_intra)
+            prev = by_origin.get(oid)
+            if prev is None or rep_key < prev[0]:
+                by_origin[oid] = (rep_key, record)
+        ordered = sorted(
+            (rec for _, rec in by_origin.values()),
+            key=lambda r: (-float(r["similarity"]), 0 if r["lifecycle"] == "active" else 1, str(r["memory_id"])),
+        )
+        return ordered[:top_k]
+
+    def _find_similar_cells(
+        self,
+        unit_vec: np.ndarray,
+        threshold: float,
+        *,
+        top_k: int = _DEFAULT_WARN_SIMILAR_TOP_K,
+        include_retired: bool = False,
+        dedupe_index: Tuple[Dict[str, str], List[str], np.ndarray] | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Find top-k existing cells with core cosine >= threshold (non-destructive advisory)."""
+        _, cand_ids, cand_cores = (
+            self._build_dedupe_index(include_retired=include_retired)
+            if dedupe_index is None
+            else dedupe_index
+        )
+        if not cand_ids or cand_cores.shape[0] == 0:
+            return []
+        sims = self.swarm._matvec(cand_cores, unit_vec)
+        hit_idxs = np.flatnonzero(sims >= threshold)
+        if hit_idxs.size == 0:
+            return []
+        raw_hits = [(cand_ids[int(i)], float(sims[int(i)]), False) for i in hit_idxs]
+        return self._rank_similar_hits(raw_hits, top_k=top_k, include_intra_batch_field=False)
+
     def remember(
         self,
         content: str,
@@ -454,6 +556,9 @@ class LivingMemory:
         created_at: str | None = None,
         dedupe_threshold: float | None = None,
         dedupe_include_retired: bool = False,
+        warn_similar_threshold: float | None = None,
+        warn_similar_top_k: int = _DEFAULT_WARN_SIMILAR_TOP_K,
+        warn_similar_include_retired: bool = False,
         auto_save: bool | None = None,
     ) -> str:
         """Store a new atomic memory with zero write-time LLM calls.
@@ -462,12 +567,14 @@ class LivingMemory:
         version under a new `memory_id` (or use `supersede()` to replace an old ID atomically).
         Pass `dedupe_threshold` (e.g. `0.95`) to return an existing `memory_id` instead of
         creating a duplicate when an exact or near-identical memory already exists.
-        Set `dedupe_include_retired=True` to also block re-ingesting already-superseded/retired memories.
+        Pass `warn_similar_threshold` (e.g. `0.78`) to save non-destructively while recording
+        top close matches in `self.last_remember_similar_memories`.
         Returns the assigned (or deduplicated existing) `memory_id`.
         """
         self.last_remember_deduplicated = False
         self.last_remember_dedupe_exact = False
         self.last_remember_dedupe_similarity = None
+        self.last_remember_similar_memories = []
         _validate_content(content)
         if memory_id is not None:
             memory_id = _validate_new_memory_id(memory_id)
@@ -477,6 +584,14 @@ class LivingMemory:
             raise TypeError(f"dedupe_include_retired must be a bool, got {type(dedupe_include_retired).__name__}")
         if dedupe_include_retired and dedupe_th is None:
             raise ValueError("dedupe_include_retired=True requires dedupe_threshold to be set")
+        warn_th = _validate_similarity_threshold(warn_similar_threshold, field_name="warn_similar_threshold")
+        warn_k = _validate_warn_similar_top_k(warn_similar_top_k)
+        if not isinstance(warn_similar_include_retired, bool):
+            raise TypeError(
+                f"warn_similar_include_retired must be a bool, got {type(warn_similar_include_retired).__name__}"
+            )
+        if warn_similar_include_retired and warn_th is None:
+            raise ValueError("warn_similar_include_retired=True requires warn_similar_threshold to be set")
         if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
             raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
         try:
@@ -500,12 +615,15 @@ class LivingMemory:
                     )
                 unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
                 reserved = self._known_ids_unlocked()
+                shared_idx: Tuple[Dict[str, str], List[str], np.ndarray] | None = None
                 if dedupe_th is not None:
+                    shared_idx = self._build_dedupe_index(include_retired=dedupe_include_retired)
                     dup_match = self._find_duplicate_cell(
                         content,
                         unit_vec,
                         dedupe_th,
                         include_retired=dedupe_include_retired,
+                        dedupe_index=shared_idx,
                     )
                     if dup_match is not None:
                         dup_id, is_exact, dup_sim = dup_match
@@ -517,6 +635,20 @@ class LivingMemory:
                         self.last_remember_dedupe_exact = is_exact
                         self.last_remember_dedupe_similarity = dup_sim
                         return dup_id
+                similar_hits: List[Dict[str, Any]] = []
+                if warn_th is not None:
+                    warn_idx = (
+                        shared_idx
+                        if (shared_idx is not None and dedupe_include_retired == warn_similar_include_retired)
+                        else None
+                    )
+                    similar_hits = self._find_similar_cells(
+                        unit_vec,
+                        warn_th,
+                        top_k=warn_k,
+                        include_retired=warn_similar_include_retired,
+                        dedupe_index=warn_idx,
+                    )
                 prev_seq = self._id_seq
                 if memory_id is None:
                     mid = self._next_memory_id(reserved)
@@ -533,23 +665,28 @@ class LivingMemory:
                     self._store_rev = self.store._save_full_transactional_unlocked(self.swarm)
                 except BaseException:
                     self._id_seq = prev_seq
+                    self.last_remember_similar_memories = []
                     if had_store:
                         self._safe_rollback_from_store_unlocked()
                     else:
                         self.swarm.cells.pop(mid, None)
                         self.swarm._cache_dirty = True
                     raise
+                self.last_remember_similar_memories = similar_hits
             return mid
 
         vec = self.embedder.embed_documents([content])[0]
         unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
         reserved = self._known_ids()
+        shared_idx = None
         if dedupe_th is not None:
+            shared_idx = self._build_dedupe_index(include_retired=dedupe_include_retired)
             dup_match = self._find_duplicate_cell(
                 content,
                 unit_vec,
                 dedupe_th,
                 include_retired=dedupe_include_retired,
+                dedupe_index=shared_idx,
             )
             if dup_match is not None:
                 dup_id, is_exact, dup_sim = dup_match
@@ -561,6 +698,20 @@ class LivingMemory:
                 self.last_remember_dedupe_exact = is_exact
                 self.last_remember_dedupe_similarity = dup_sim
                 return dup_id
+        similar_hits = []
+        if warn_th is not None:
+            warn_idx = (
+                shared_idx
+                if (shared_idx is not None and dedupe_include_retired == warn_similar_include_retired)
+                else None
+            )
+            similar_hits = self._find_similar_cells(
+                unit_vec,
+                warn_th,
+                top_k=warn_k,
+                include_retired=warn_similar_include_retired,
+                dedupe_index=warn_idx,
+            )
 
         prev_seq = self._id_seq
         if memory_id is None:
@@ -577,9 +728,11 @@ class LivingMemory:
             self._maybe_persist(full=True, auto_save=auto_save)
         except BaseException:
             self._id_seq = prev_seq
+            self.last_remember_similar_memories = []
             self.swarm.cells.pop(mid, None)
             self.swarm._cache_dirty = True
             raise
+        self.last_remember_similar_memories = similar_hits
         return mid
 
     def remember_many(
@@ -590,6 +743,9 @@ class LivingMemory:
         created_at: str | None = None,
         dedupe_threshold: float | None = None,
         dedupe_include_retired: bool = False,
+        warn_similar_threshold: float | None = None,
+        warn_similar_top_k: int = _DEFAULT_WARN_SIMILAR_TOP_K,
+        warn_similar_include_retired: bool = False,
         auto_save: bool | None = None,
     ) -> List[str]:
         """Batch-store memories as `(memory_id, content)` tuples or plain `content` strings."""
@@ -605,6 +761,14 @@ class LivingMemory:
             raise TypeError(f"dedupe_include_retired must be a bool, got {type(dedupe_include_retired).__name__}")
         if dedupe_include_retired and dedupe_th is None:
             raise ValueError("dedupe_include_retired=True requires dedupe_threshold to be set")
+        warn_th = _validate_similarity_threshold(warn_similar_threshold, field_name="warn_similar_threshold")
+        warn_k = _validate_warn_similar_top_k(warn_similar_top_k)
+        if not isinstance(warn_similar_include_retired, bool):
+            raise TypeError(
+                f"warn_similar_include_retired must be a bool, got {type(warn_similar_include_retired).__name__}"
+            )
+        if warn_similar_include_retired and warn_th is None:
+            raise ValueError("warn_similar_include_retired=True requires warn_similar_threshold to be set")
         if isinstance(initial_energy, bool) or not isinstance(initial_energy, (int, float)):
             raise ValueError(f"initial_energy must be a finite number, got {initial_energy!r}")
         try:
@@ -658,12 +822,13 @@ class LivingMemory:
             accepted_ids: List[str] = []
             accepted_buf = (
                 np.empty((len(unit_vecs), batch_dim), dtype=np.float32)
-                if (dedupe_th is not None and batch_dim is not None)
+                if ((dedupe_th is not None or warn_th is not None) and batch_dim is not None)
                 else None
             )
             accepted_count = 0
             deduped_count = 0
             details: List[Dict[str, Any]] = []
+            pending_similar_raw: List[List[Tuple[str, float, bool]]] = []
 
             if dedupe_th is not None:
                 norm_map, cand_ids, cand_cores = self._build_dedupe_index(include_retired=dedupe_include_retired)
@@ -677,8 +842,26 @@ class LivingMemory:
             else:
                 norm_map, cand_ids, all_sims = {}, [], None
 
+            if warn_th is not None:
+                if dedupe_th is not None and dedupe_include_retired == warn_similar_include_retired:
+                    warn_cand_ids, warn_all_sims = cand_ids, all_sims
+                else:
+                    _, warn_cand_ids, warn_cand_cores = self._build_dedupe_index(
+                        include_retired=warn_similar_include_retired
+                    )
+                    if warn_cand_ids and warn_cand_cores.shape[0] > 0:
+                        if self.swarm._avoid_blas_threads:
+                            warn_all_sims = np.vstack([self.swarm._matvec(warn_cand_cores, uv) for uv in unit_vecs])
+                        else:
+                            warn_all_sims = np.vstack(unit_vecs) @ warn_cand_cores.T
+                    else:
+                        warn_all_sims = None
+            else:
+                warn_cand_ids, warn_all_sims = [], None
+
             for idx, (mid, text) in enumerate(parsed_entries):
                 uv = unit_vecs[idx]
+                b_sims_cached: np.ndarray | None = None
                 if dedupe_th is not None:
                     norm_text = " ".join(text.split())
                     dup_id: str | None = None
@@ -714,9 +897,9 @@ class LivingMemory:
                             batch_cand_id: str | None = None
                             batch_cand_sim: float = -2.0
                             if accepted_buf is not None and accepted_count > 0:
-                                b_sims = self.swarm._matvec(accepted_buf[:accepted_count], uv)
-                                best_b = int(np.argmax(b_sims))
-                                b_sim = min(1.0, max(-1.0, float(b_sims[best_b])))
+                                b_sims_cached = self.swarm._matvec(accepted_buf[:accepted_count], uv)
+                                best_b = int(np.argmax(b_sims_cached))
+                                b_sim = min(1.0, max(-1.0, float(b_sims_cached[best_b])))
                                 if b_sim >= dedupe_th:
                                     batch_cand_id = accepted_ids[best_b]
                                     batch_cand_sim = b_sim
@@ -750,8 +933,10 @@ class LivingMemory:
                                 "dedupe_similarity": round(float(dup_sim), 6) if dup_sim is not None else None,
                                 "intra_batch": dup_intra_batch,
                                 "lifecycle": "active",
+                                "similar_memories": [],
                             }
                         )
+                        pending_similar_raw.append([])
                         continue
 
                 if mid is not None:
@@ -766,6 +951,24 @@ class LivingMemory:
                         assigned = f"mem_{next_seq:04d}"
                         if assigned not in auto_reserved:
                             break
+
+                item_sim_raw: List[Tuple[str, float, bool]] = []
+                if warn_th is not None:
+                    if warn_all_sims is not None:
+                        w_row = warn_all_sims[idx]
+                        w_hits = np.flatnonzero(w_row >= warn_th)
+                        for wi in w_hits:
+                            item_sim_raw.append((warn_cand_ids[int(wi)], float(w_row[int(wi)]), False))
+                    if accepted_buf is not None and accepted_count > 0:
+                        b_vec_sims = (
+                            b_sims_cached
+                            if b_sims_cached is not None
+                            else self.swarm._matvec(accepted_buf[:accepted_count], uv)
+                        )
+                        wb_hits = np.flatnonzero(b_vec_sims >= warn_th)
+                        for bi in wb_hits:
+                            item_sim_raw.append((accepted_ids[int(bi)], float(b_vec_sims[int(bi)]), True))
+
                 reserved.add(assigned)
                 auto_reserved.add(assigned)
                 out_ids.append(assigned)
@@ -779,12 +982,15 @@ class LivingMemory:
                         "dedupe_similarity": None,
                         "intra_batch": False,
                         "lifecycle": "active",
+                        "similar_memories": [],
                     }
                 )
-                if dedupe_th is not None:
-                    norm_text = " ".join(text.split())
-                    if norm_text not in accepted_norm_map:
-                        accepted_norm_map[norm_text] = assigned
+                pending_similar_raw.append(item_sim_raw)
+                if dedupe_th is not None or warn_th is not None:
+                    if dedupe_th is not None:
+                        norm_text = " ".join(text.split())
+                        if norm_text not in accepted_norm_map:
+                            accepted_norm_map[norm_text] = assigned
                     accepted_ids.append(assigned)
                     if accepted_buf is not None:
                         accepted_buf[accepted_count] = uv
@@ -794,9 +1000,15 @@ class LivingMemory:
                 self.swarm.release_documents_batch(to_release, initial_energy=e_val)
                 for assigned, _, _ in to_release:
                     self.swarm.cells[assigned].created_at = ts
-            for entry in details:
+            for entry, raw_hits in zip(details, pending_similar_raw):
                 cell = self.swarm.cells.get(str(entry["memory_id"]))
                 entry["lifecycle"] = _cell_lifecycle(cell) if cell is not None else "active"
+                if raw_hits:
+                    entry["similar_memories"] = self._rank_similar_hits(
+                        raw_hits,
+                        top_k=warn_k,
+                        include_intra_batch_field=True,
+                    )
             self._id_seq = next_seq
             self.last_remember_deduplicated_count = deduped_count
             self.last_remember_many_details = details
@@ -1208,8 +1420,8 @@ class LivingMemory:
             )
         return None
 
-    def pending_trace_count(self) -> int:
-        """Return the number of unsettled pending recall traces (in-memory + persisted store)."""
+    def _pending_trace_count_unlocked(self) -> int:
+        """Return unsettled pending trace count (caller holds store lock if backed by SwarmSnapshotStore)."""
         mem_only = {
             rid
             for rid, res in self._pending_traces.items()
@@ -1220,7 +1432,7 @@ class LivingMemory:
         }
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
-            disk_ids = set(self.store.list_pending_trace_ids()) - self._deferred_settled_trace_ids
+            disk_ids = set(self.store._list_pending_trace_ids_unlocked()) - self._deferred_settled_trace_ids
             return len(disk_ids | mem_only)
         return len(
             {
@@ -1229,6 +1441,15 @@ class LivingMemory:
                 if not res.trace.settled and rid not in self._deferred_settled_trace_ids
             }
         )
+
+    def pending_trace_count(self) -> int:
+        """Return the number of unsettled pending recall traces (in-memory + persisted store)."""
+        if self._store_supports_pending_traces():
+            assert isinstance(self.store, SwarmSnapshotStore)
+            if self.store.pending_traces_path.exists():
+                with self.store._file_lock(exclusive=False):
+                    return self._pending_trace_count_unlocked()
+        return self._pending_trace_count_unlocked()
 
     def recall(
         self,
@@ -1239,6 +1460,7 @@ class LivingMemory:
         read_only: bool = False,
         since: str | None = None,
         until: str | None = None,
+        tz: str | None = None,
         auto_save: bool | None = None,
     ) -> RecallResult:
         """Retrieve a complementary set of memories via residual multi-hop routing."""
@@ -1256,7 +1478,7 @@ class LivingMemory:
             raise ValueError(f"budget is out of range: {budget!r}") from exc
         if not math.isfinite(budget_val) or budget_val < 0.0:
             raise ValueError(f"budget must be finite and >= 0.0, got {budget!r}")
-        norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(since, until)
+        norm_since, norm_until, since_dt, until_dt = _parse_temporal_bounds(since, until, tz=tz)
         has_temporal_filter = since_dt is not None or until_dt is not None
 
         def _empty_result(allowed: frozenset[str] | None = None) -> RecallResult:
@@ -1628,14 +1850,30 @@ class LivingMemory:
             "mycelial_tubes": tubes,
         }
 
-    def status(self) -> Dict[str, int]:
-        """Return swarm health metrics (active cells, spores, quarantined spores, clones, tubes)."""
+    def status(self) -> Dict[str, Any]:
+        """Return swarm health metrics (active cells, spores, quarantined spores, clones, tubes, warnings)."""
+        pending_count: int | None = None
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)
-            if self.store.exists():
+            if self.store.exists() or self.store.pending_traces_path.exists():
                 with self.store._file_lock(exclusive=False):
-                    self._sync_from_store_unlocked()
-        return self._compute_status_unlocked()
+                    if self.store.exists():
+                        self._sync_from_store_unlocked()
+                    try:
+                        pending_count = self._pending_trace_count_unlocked()
+                    except ValueError:
+                        pending_count = None
+            else:
+                pending_count = self._pending_trace_count_unlocked()
+        else:
+            pending_count = self._pending_trace_count_unlocked()
+
+        metrics: Dict[str, Any] = dict(self._compute_status_unlocked())
+        warnings_list: List[str] = []
+        if pending_count is not None and pending_count >= PENDING_TRACE_WARNING_THRESHOLD:
+            warnings_list.append(_format_pending_trace_warning(pending_count, self.max_pending_traces))
+        metrics["warnings"] = warnings_list
+        return metrics
 
     def dismiss_trace(self, recall_id: str) -> bool:
         """Discard a pending `recall_id` with ZERO feedback signal (no reward, no penalty, no strikes).
@@ -1740,6 +1978,7 @@ class LivingMemory:
         state: str = "all",
         since: str | None = None,
         until: str | None = None,
+        tz: str | None = None,
     ) -> List[Dict[str, Any]]:
         """Inspect memories filtered by lifecycle state and optional ISO-8601 `since`/`until` bounds."""
         valid_states = ("all", "active", "spores", "dormant", "quarantined")
@@ -1747,7 +1986,7 @@ class LivingMemory:
             raise ValueError(f"state must be one of {valid_states}, got {state!r}")
         filt = state.strip().lower()
 
-        _, _, since_dt, until_dt = _parse_temporal_bounds(since, until)
+        _, _, since_dt, until_dt = _parse_temporal_bounds(since, until, tz=tz)
 
         if self._store_supports_pending_traces():
             assert isinstance(self.store, SwarmSnapshotStore)

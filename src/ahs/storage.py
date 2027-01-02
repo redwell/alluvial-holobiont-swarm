@@ -1145,14 +1145,20 @@ class SwarmSnapshotStore:
                 )
             return summaries
 
+    def _list_pending_trace_ids_unlocked(self) -> List[str]:
+        """Return ordered pending `recall_id` tokens (caller holds store lock)."""
+        if not self.pending_traces_path.exists():
+            return []
+        tombstones = set(self._read_settled_tombstones_unlocked())
+        entries, _, _, _ = self._read_pending_traces_raw_unlocked()
+        return [str(e["recall_id"]) for e in entries if str(e["recall_id"]) not in tombstones]
+
     def list_pending_trace_ids(self) -> List[str]:
         """Return ordered pending `recall_id` tokens currently persisted in the store."""
         if not self.pending_traces_path.exists():
             return []
         with self._file_lock(exclusive=False):
-            tombstones = set(self._read_settled_tombstones_unlocked())
-            entries, _, _, _ = self._read_pending_traces_raw_unlocked()
-            return [str(e["recall_id"]) for e in entries if str(e["recall_id"]) not in tombstones]
+            return self._list_pending_trace_ids_unlocked()
 
     def count_pending_traces(self) -> int:
         return len(self.list_pending_trace_ids())

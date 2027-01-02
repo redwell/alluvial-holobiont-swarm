@@ -24,14 +24,21 @@ from .llm import (
     OpenAIChatGenerator,
 )
 from .mcp_server import AHSMCPServer
-from .memory import AgentMemory, LivingMemory, MemoryHit, RecallResult
+from .memory import (
+    DEFAULT_WARN_SIMILAR_THRESHOLD,
+    PENDING_TRACE_WARNING_THRESHOLD,
+    AgentMemory,
+    LivingMemory,
+    MemoryHit,
+    RecallResult,
+)
 from .models import CellState, KnowledgeCell, QueryHopProposal, QueryPulse, QueryTrace
 from .pipeline import AHSRAGPipeline, RAGResponse
 from .presets import MODE_PROFILES, VALID_MODES, MemoryMode, ModeProfile, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 from .swarm import AlluvialHolobiontSwarm
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "AHSMCPServer",
@@ -41,6 +48,7 @@ __all__ = [
     "CallbackEmbedder",
     "CellState",
     "CitationResult",
+    "DEFAULT_WARN_SIMILAR_THRESHOLD",
     "Embedder",
     "ExactNumPySporeIndex",
     "ExtractiveCitationGenerator",
@@ -60,6 +68,7 @@ __all__ = [
     "OpenAIChatGenerator",
     "OpenAICompatEmbedder",
     "OpenAIEmbedder",
+    "PENDING_TRACE_WARNING_THRESHOLD",
     "QueryHopProposal",
     "QueryPulse",
     "QueryTrace",

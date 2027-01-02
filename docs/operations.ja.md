@@ -58,10 +58,12 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 **毎朝のニュース/市況まとめボット・個人アシスタント・OpenClaw / 自作スクリプト** 向け。
 
 ### 運用のコツ
-- 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す。
-- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --dedupe-include-retired --json`** を使うと、ONNX モデルの起動が **1 回だけ** で済み、重複・置換済み再投入の防止に加えて、行ごとの `items`（`dedupe_exact` / `dedupe_similarity` / `lifecycle`）や近似重複時の `ahs supersede` 案内も返ります。
+- 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す（日本時間で日付のみ `--since 2026-12-31` を使いたい場合は `AHS_TZ=Asia/Tokyo` または `+09:00` も設定しておくと、0時〜9時の取りこぼしを防げます。未設定時は UTC 基準）。
+- 初回セットアップ時に **`ahs warmup`** を 1 回実行しておくと、ローカル ONNX/HF モデルを事前ダウンロード・キャッシュでき、初回 `remember` のタイムアウトを防げます。
+- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --dedupe-include-retired --warn-similar --json`** を推奨します。ONNX モデルの起動が **1 回だけ** で済み、高類似度重複（`>= 0.95`）や置換済み再投入を弾きつつ、**言い換え重複（`0.78〜0.95`）は保存を止めずに `similar_memories` で通知**してくれるため、短い追記を失わずに `supersede` / `retire` を判断できます。
 - 続報や短い追記で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`**（別 ID の複製も同時に退避したい時は **`--also-retire <dup_id>`** を併用）を使います。新旧どちらも既に保存済みなら古い方を `ahs retire <old_id>` するだけで OK です。
-- 期間を絞って最新記事だけ検索したい時は **`ahs recall "<質問>" --since YYYY-MM-DD --until YYYY-MM-DD`** を使います（Active 検索・Spore 発芽の両方を決定的に絞り込み、範囲外の記憶に Gause ペナルティを与えません）。
+- 期間を絞って最新記事だけ検索したい時は **`ahs recall "<質問>" --since YYYY-MM-DD --until YYYY-MM-DD --tz Asia/Tokyo`**（または `AHS_TZ=Asia/Tokyo`）を使います（Active 検索・Spore 発芽の両方を決定的に絞り込み、範囲外の記憶に Gause ペナルティを与えません）。
+- **`ahs ask`** を使う場合、低確信度ヒットの誤強化を防ぐため **`--min-confidence 0.65`**（または **`--no-settle`**）の併用を推奨します。
 - **テスト検索には必ず `--read-only` を付ける。**
 - **溜まったトレースの片付けに `--none` は絶対に使わない！** 必ず **`ahs feedback <rid> --dismiss`** または **`ahs trace clear`** を使う（無信号・ストライク 0）。
 - `feedback` / `sleep` / `status` / `list` / `trace` / `revive` / `retire` はすべて **モデル起動なしの高速パス（~50〜100 ms）** で動作します。
@@ -97,20 +99,25 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 人間が直接ストアをメンテするときは、モデル起動不要の高速コマンド群を使います：
 
 ```bash
-# 1. ストア全体の健康状態を確認（隔離件数 quarantined_spores・未精算件数）
+# 0. バージョン確認＆初回モデル事前ダウンロード（ストアは作成しません）
+ahs --version
+ahs warmup --provider fastembed
+
+# 1. ストア全体の健康状態を確認（隔離件数・未精算件数・20件超の滞留警告 warnings）
 ahs status --json
 
 # 2. 記憶の一覧表示（状態フィルタ・ISO-8601 日付範囲フィルタ対応）
-#    ※ 日付のみ (YYYY-MM-DD) は UTC 基準 (00:00:00Z〜23:59:59.999999Z) です。
-#      日本時間 (JST) の 1 日分で絞る場合は +09:00 オフセット付きで指定してください。
+#    ※ 日付のみ (YYYY-MM-DD) は既定 UTC 基準です。日本時間 (JST) で絞る場合は --tz Asia/Tokyo（または AHS_TZ=Asia/Tokyo）を指定してください。
 ahs list
 ahs list --state quarantined
 ahs list --since 2026-12-20 --until 2026-12-31
-ahs list --since 2026-12-31T00:00:00+09:00 --until 2026-12-31T23:59:59.999999+09:00
+ahs list --since 2026-12-31 --until 2026-12-31 --tz Asia/Tokyo
 
-# 3. 誤って隔離された記憶を一軍へ復帰（rejection_count=0 にリセット）
+# 3. 誤って隔離された記憶を一軍へ復帰
+#    ※ 仕様：revive はエネルギーを --energy（既定 0.85）へリセットし、rejection_count=0 にした上で、
+#      --keep-receptor を付けない限り学習済み受容体ベクトルも元の core_vec に戻します。
 ahs revive mem_0001 mem_0002
-# 学習済みの受容体ドリフトを維持したい場合は --keep-receptor を付与
+ahs revive mem_0003 --energy 1.5 --keep-receptor
 
 # 4. 重複や廃止ファクトを安全に休眠隔離（TLA+ 不変条件を厳守）
 ahs retire mem_0016              # 隔離 SPORE（検索に自動復帰しない）
@@ -123,6 +130,15 @@ ahs supersede mem_0003 "最新版の事実（2027年1月施行・詳細）" --cr
 ahs trace list
 ahs trace clear
 ```
+
+### ストライク数・休眠・免疫隔離の 2 段階仕様
+| フェーズ・条件 | ライフサイクル | 挙動 |
+| :--- | :--- | :--- |
+| **Active $\to$ SPORE（胞子化）** | `ACTIVE` $\to$ `SPORE` | **拒否 3 回（`rejection_count >= 3`）**、またはそれ以前にエネルギーが `<= 0.0`（ペナルティ・混雑家賃・Gause 置換）になった時点で胞子化。 |
+| **通常休眠（`rejection_count == 0`）** | `dormant` | 強い一致（`cos >= germination_threshold`）があれば自動発芽で復帰。 |
+| **保護観察（`rejection_count == 1`）** | `dormant`（保護観察） | 高閾値（`opaque_threshold + probation_breakthrough_margin`）の一致時のみ復帰。もう 1 回拒否（`1 -> 2`）されると隔離へ。 |
+| **免疫隔離（`rejection_count >= 2`）** | `quarantined` | 自動発芽を完全にブロック（3 ストライク退場、`ahs retire`/`supersede`、および拒否 2 回状態でエネルギー枯渇した胞子を含む）。 |
+| **時間減衰の恩赦（`wiki`: 10 sleep / `strict`: 5 sleep）** | `quarantined` $\to$ 保護観察 | 恩赦周期ごとに `rejection_count` を 1 減刑（**下限 1 ＝保護観察まで**。完全リセットは `ahs revive <id>` を使用）。 |
 
 ### トラブルシュート早見表
 | 症状 | 主な原因 | 対処法 |
