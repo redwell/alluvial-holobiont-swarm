@@ -20,8 +20,10 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ### プリセットモード（`--mode` / `AHS_MODE`）の選び方
 - **`agent`** *(デフォルト)*：ノイズを積極的に自動隔離（恩赦なし：`amnesty_sleep_cycles=0`）、時間中立ランキング（`recency_weight=0.0`）。毎ターン正確な `feedback` が返るエージェント向け。
 - **`wiki`** *(保有株ノート・社内規約・定番ドキュメントに推奨)*：原文忠実度が高く、時間中立ランキング（`recency_weight=0.0`）＋ **時間減衰の恩赦**（10 sleep ごとにストライク減刑）を備えます。
-- **`news`** *(朝刊まとめ・リリース情報・日次ニュースフィードに推奨)*：`wiki` 相当の忠実度・免疫恩赦に加え、**意味ゲート付き鮮度（Recency）ランキング**（`recency_weight=0.20`, `recency_half_life_days=21.0`）を有効化します。生の意味閾値を通過した候補だけを新しさで穏やかに優遇し、`cos_align`・`feedback`・`min_confidence` は純粋な意味コサインを維持します（`--recency-weight` / `--recency-half-life` や `AHS_RECENCY_WEIGHT` でクエリ単位の上書きや `--recency-weight 0` での無効化も可能）。
+- **`news`** *(朝刊まとめ・リリース情報・日次ニュースフィードに推奨)*：`wiki` 相当の忠実度・免疫恩赦に加え、**意味ゲート付き鮮度（Recency）ランキング**（`recency_weight=0.20`, `recency_half_life_days=21.0`）を有効化します。生の意味閾値を通過した候補だけを新しさで穏やかに優遇し、`cos_align`・`feedback`・`min_confidence` は純粋な意味コサインを維持します（既定 `0.20` は穏やかな効き方のため、「最新バージョンは？」のように新着を強く押し上げたい質問ではクエリ時に `--recency-weight 0.5〜1.0` を指定、時間中立にしたい場合は `--recency-weight 0` を指定してください）。
 - **`strict`**：監査・法務・障害手順書向けの取りこぼし厳禁モード（早期打ち切りオフ・5 sleep で高速恩赦・`recency_weight=0.0`）。
+
+> **`score` と `routing_score` の違い（`recall --json` / MCP）：** `score` は純粋な幾何コサイン（`cos_align`、`min_confidence` やクレジット精算の基準）であり、`routing_score` は順位付け用の複合スコア（`0.6 × 受容体 + 0.4 × コア` にチューブ・鮮度ブーストを加えた値）です。学習で受容体が動いたセルでは `wiki` / `agent` モードでも両者が一致しないことがあります。
 
 ---
 
@@ -61,7 +63,8 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ### 運用のコツ
 - 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す（日本時間で日付のみ `--since 2026-12-31` を使いたい場合は `AHS_TZ=Asia/Tokyo` または `+09:00` も設定しておくと、0時〜9時の取りこぼしを防げます。未設定時は UTC 基準）。
 - 初回セットアップ時に **`ahs warmup`** を 1 回実行しておくと、ローカル ONNX/HF モデルを事前ダウンロード・キャッシュでき、初回 `remember` のタイムアウトを防げます。
-- 毎朝の複数ファクト追加で**短い追記やバージョン更新を絶対に落としたくない場合**は **`ahs remember --lines - --dedupe-exact --dedupe-include-retired --warn-similar --json`** を推奨します。ONNX モデルの起動が **1 回だけ** で済み、完全一致の再投入（隔離済み含む）だけを遮断しつつ、短い追記・言い換え重複（`>= 0.78`）を保存して `similar_memories` に通知します（記事種別ごとの誤警告を防ぐには `--tag article --warn-similar-same-tags` を併用）。高類似重複も自動ブロックしたい場合は `--dedupe`（`0.95`）を使います（弾かれた場合も JSON の `dedupe_match` に相手側の `content_preview`・`created_at`・`tags`・`content_length` が返ります）。
+- 毎朝の複数ファクト追加で**短い追記やバージョン更新を絶対に落としたくない場合**は **`ahs remember --lines - --dedupe-exact --dedupe-include-retired --warn-similar --json`** を推奨します。ONNX モデルの起動が **1 回だけ** で済み、完全一致の再投入（隔離済み含む）だけを遮断しつつ、短い追記・言い換え重複（`>= 0.78`）を保存して `similar_memories` に通知します。朝刊のように元ニュースと「今日試すならこれ」等の複数種別が混在するストアでは、種別タグを付けて **`--tag article --warn-similar-same-tags`**（または `--tag try-today --warn-similar-same-tags`）を併用すると、続報検出を維持したまま異種別間の誤警告を大幅に減らせます。高類似重複も自動ブロックしたい場合は `--dedupe`（`0.95`）を使います（弾かれた場合も JSON の `dedupe_match` に相手側の `content_preview`・`created_at`・`tags`・`content_length` が返ります）。
+- **旧バージョンとのダウングレード互換注意：** `v0.13.0` で保存したストアは `v0.11.0` / `v0.12.0` でも読み込み自体は可能ですが、**旧バージョンで上書き保存し直すと `tags` と `superseded_by` が失われます**。タグや `retire --superseded-by` を使い始めたら、書き込みプロセスはすべて `v0.13.0` 以上に統一してください。
 - 続報で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`**（複数複製の同時退避は **`--also-retire <dup_id>`**、旧タグは自動引き継ぎ／上書きは `--tag`／解除は `--clear-tags`）を使います。新旧どちらも既に保存済みならモデル読み込み不要の高速パス（~50 ms）で **`ahs retire <old_id> --superseded-by <new_id>`** とすれば系譜リンク＋クローン一掃まで完了します。
 - 期間やカテゴリを絞って検索したい時は **`ahs recall "<質問>" --since YYYY-MM-DD --until YYYY-MM-DD --tz Asia/Tokyo`** や **`--tag <tag>` / `--exclude-tag <tag>`** を使います（Active 検索・Spore 発芽・Gause 置換のすべてを決定的に絞り込みます）。
 - **`ahs ask`** を使う場合、低確信度ヒットの誤強化を防ぐため埋め込みモデルに合わせて **`--min-confidence`** を設定（または **`--no-settle`**）してください：

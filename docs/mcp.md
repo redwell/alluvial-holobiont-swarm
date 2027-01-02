@@ -160,6 +160,8 @@ AHS's MCP `initialize` response already sends built-in `instructions` to MCP cli
 | `list` | Inspect stored memories by lifecycle state, date window, and tags | optional `state` (`all`/`active`/`spores`/`dormant`/`quarantined`), `since`, `until`, `tz`, `tags`, `exclude_tags`, `limit` (1–200), `offset`, `max_content_chars` |
 | `retire` | Atomically retire obsolete or duplicate memory ID(s) to cold SPORE archive | `memory_id` or `memory_ids` (1–50), optional `quarantine` (default `true`), `superseded_by`, `include_clones` |
 
+> **Note:** In `recall` responses, `score` is the raw geometric cosine (`cos_align`), while `routing_score` is the composite ranking score (`0.6 × receptor + 0.4 × core`, plus tube and optional recency boosts) — so the two can legitimately differ once receptors adapt via `feedback`. Also, while `v0.11.0`/`v0.12.0` binaries can read `v0.13.0` snapshots, re-saving with a pre-`v0.13.0` binary drops `tags` and `superseded_by`.
+
 ---
 
 ## 5. Configuration Reference (CLI Flags & Environment Variables)
