@@ -18,9 +18,10 @@ This guide defines the recommended setup, safety rules, and **copy-pasteable age
 | **Zero-dependency CI / Offline Unit Tests / Quick Prototypes** | `local` (`LocalHashingEmbedder`) | `~0.3 ms` total, 0 external deps. Not recommended for Japanese proper nouns, katakana, or version-number discrimination (`v3.1` vs `v3.2`). |
 
 ### Preset Mode Selection (`--mode` / `AHS_MODE`)
-- **`agent`** *(default)*: Aggressive clutter eviction, no automatic amnesty (`amnesty_sleep_cycles=0`). Best when an agent actively gives accurate `feedback` every turn.
-- **`wiki`** *(recommended for portfolios, team conventions, daily news/knowledge bases)*: Higher source fidelity (`honesty_spring=0.16`), gentler decay, and **time-decayed amnesty** (`10` sleeps → probation), preventing accidental permanent quarantine of important facts.
-- **`strict`**: Recall-first for audit/legal/incident runbooks (`adaptive_hop_stopping=False`, fast amnesty `5` sleeps).
+- **`agent`** *(default)*: Aggressive clutter eviction, no automatic amnesty (`amnesty_sleep_cycles=0`), timeless ranking (`recency_weight=0.0`). Best when an agent actively gives accurate `feedback` every turn.
+- **`wiki`** *(recommended for portfolios, team conventions, evergreen knowledge bases)*: Higher source fidelity (`honesty_spring=0.16`), gentler decay, timeless ranking (`recency_weight=0.0`), and **time-decayed amnesty** (`10` sleeps → probation).
+- **`news`** *(recommended for daily briefings, release feeds, evolving news stores)*: `wiki`-grade fidelity and immune amnesty paired with **semantic-gated recency ranking** (`recency_weight=0.20`, `recency_half_life_days=21.0`). Only candidates clearing raw semantic thresholds receive a freshness boost; `cos_align`, `feedback`, and `min_confidence` remain strictly geometric. (You can also override recency per query via `--recency-weight` / `--recency-half-life` or `AHS_RECENCY_WEIGHT` / `AHS_RECENCY_HALF_LIFE_DAYS`, including `--recency-weight 0` for timeless queries on a `news` store.)
+- **`strict`**: Recall-first for audit/legal/incident runbooks (`adaptive_hop_stopping=False`, fast amnesty `5` sleeps, `recency_weight=0.0`).
 
 ---
 
@@ -61,10 +62,14 @@ Best for **scheduled briefing bots, research assistants, personal portfolio agen
 ### Key Operational Rules
 - Export `AHS_STORE` and `AHS_PROVIDER` once in the agent environment (and optionally `AHS_TZ=Asia/Tokyo` or `+09:00` if your agent passes bare local `YYYY-MM-DD` dates to `--since`/`--until`, since bare dates default to UTC).
 - Run **`ahs warmup`** once during setup/provisioning to pre-download and cache local ONNX/HF embedding models before your first cron `remember`.
-- Prefer **`ahs remember --lines - --dedupe --dedupe-include-retired --warn-similar --json`** for daily cron ingestion: loads the local ONNX model **once** for all lines, blocks near-identical duplicates (`>= 0.95`), prevents re-ingesting superseded items, **and** non-destructively reports paraphrased/overlapping existing memories (`>= 0.78`, `similar_memories`) so the agent can decide whether to `supersede` or `retire` without silently dropping short addenda.
-- Use **`ahs supersede <old_id> "<new fact>" --json`** (with repeatable **`--also-retire <dup_id>`** to retire duplicate copies in the same transaction) whenever a follow-up or short addendum explicitly updates an existing memory. If both old and new versions are already saved, simply call `ahs retire <old_id>`.
-- Use **`ahs recall "<query>" --since YYYY-MM-DD --until YYYY-MM-DD`** (with `--tz` or `AHS_TZ` for local day bounds) to deterministically restrict search and spore germination to a date window without distorting immune feedback.
-- If using **`ahs ask`**, pass **`--min-confidence 0.65`** (or **`--no-settle`**) to prevent low-confidence hits from being automatically reinforced into the index.
+- Prefer **`ahs remember --lines - --dedupe-exact --dedupe-include-retired --warn-similar --json`** for addendum-safe daily cron ingestion: loads the local ONNX model **once** for all lines, drops verbatim/whitespace repeats (including retired items), **always saves short addenda and version updates**, and reports close existing memories (`>= 0.78`) in `similar_memories` (add `--tag <category> --warn-similar-same-tags` to avoid cross-kind warnings such as summary highlights matching full articles). If you prefer blocking near-duplicates too, use `--dedupe` (`0.95`) — deduplicated JSON responses include rich `dedupe_match` metadata (`content_preview`, `created_at`, `tags`, `content_length`).
+- Use **`ahs supersede <old_id> "<new fact>" --json`** (with repeatable **`--also-retire <dup_id>`** to retire duplicate copies in the same transaction; inherits tags from `<old_id>` unless `--tag` or `--clear-tags` is passed) whenever a follow-up updates an existing memory. If both old and new versions are already saved, link them in fast-path (`~50 ms`, no model load) via **`ahs retire <old_id> --superseded-by <new_id>`** (automatically sweeps active sibling `#clone`s).
+- Use **`ahs recall "<query>" --since YYYY-MM-DD --until YYYY-MM-DD`** (with `--tz` or `AHS_TZ` for local day bounds) and/or **`--tag <tag>` / `--exclude-tag <tag>`** to deterministically scope search, spore germination, and Gause displacement.
+- If using **`ahs ask`**, calibrate **`--min-confidence`** to your embedder (or pass **`--no-settle`**) before enabling automatic settlement:
+  - `fastembed` (`google/embeddinggemma-300m`): **`0.40–0.50`** *(in-domain hits typically `0.45–0.65`, noise `0.22–0.36`)*
+  - `hf` (`cl-nagoya/ruri-v3-70m`), `ollama` (`bge-m3`), `bge-small-en-v1.5`, `openai` (`text-embedding-3-small`): **`0.55–0.68`**
+  - `local` (`LocalHashingEmbedder`): **`0.18–0.25`**
+  - **Quick calibration**: run `ahs ask "<sample>" --no-settle --json` on 3 in-domain and 3 out-of-domain queries, inspect `top_score`, and set `--min-confidence` between those two bands.
 - Use **`ahs recall ... --read-only`** for automated tests/health checks.
 - **Never clean up leftover test traces with `--none`!** Use **`ahs feedback <rid> --dismiss`** or **`ahs trace clear`** (zero signal, zero strikes).
 - Run **`ahs sleep --json`** on a periodic schedule (e.g. daily/weekly cron). Note: `feedback`, `sleep`, `status`, `list`, `trace`, `revive`, and `retire` all run in fast-path (`~50–100 ms`) without loading the embedding model.
@@ -121,10 +126,11 @@ ahs revive mem_0001 mem_0002
 ahs revive mem_0003 --energy 1.5 --keep-receptor
 
 # 4. Retire duplicates or obsolete facts safely (preserves all TLA+ invariants)
-ahs retire mem_0016              # quarantined SPORE (will not wake automatically)
-ahs retire mem_0009 --dormant    # plain dormant SPORE (can still auto-wake on strong match)
+ahs retire mem_0016                                 # quarantined SPORE (will not wake automatically)
+ahs retire mem_0016 --superseded-by mem_0024        # link to already-stored ACTIVE revision (+ sweeps sibling clones)
+ahs retire mem_0009 --dormant                       # plain dormant SPORE (can still auto-wake on strong match)
 
-# 5. Replace an outdated memory in one atomic command
+# 5. Replace an outdated memory in one atomic command (inherits tags unless --tag or --clear-tags)
 ahs supersede mem_0003 "Updated fact text with latest 2027 details." --created-at 2026-12-31
 
 # 6. Inspect or clear unsettled traces with zero penalty
@@ -139,7 +145,7 @@ ahs trace clear
 | **Dormant Spore (`rejection_count == 0`)** | `dormant` | Auto-wakes on strong match (`cos >= germination_threshold`). |
 | **Probation Spore (`rejection_count == 1`)** | `dormant` (probation) | Auto-wakes only on high-bar match (`opaque_threshold + probation_breakthrough_margin`); one more strike (`1 -> 2`) re-sporulates into quarantine. |
 | **Immune-Quarantined Spore (`rejection_count >= 2`)** | `quarantined` | Blocked from automatic superbloom germination (covers 3-strike evictions, `ahs retire`/`supersede`, and 2-strike cells whose energy reached `0`). |
-| **Time-Decayed Amnesty (`wiki`: 10 sleeps, `strict`: 5 sleeps)** | `quarantined` $\to$ probation | Decrements `rejection_count` by `1` per interval down to a **floor of `1`** (probation, never `0`). Use `ahs revive <id>` for immediate full reset to `0`. |
+| **Time-Decayed Amnesty (`wiki`/`news`: 10 sleeps, `strict`: 5 sleeps)** | `quarantined` $\to$ probation | Decrements `rejection_count` by `1` per interval down to a **floor of `1`** (probation, never `0`). Use `ahs revive <id>` for immediate full reset to `0`. |
 
 ### Quick Troubleshooting Cheat Sheet
 | Symptom | Likely Cause | Fix |

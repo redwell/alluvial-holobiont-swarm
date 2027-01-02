@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import math
 import re
-from typing import Dict, Sequence, Tuple, TypeAlias
+from typing import Dict, Iterable, Sequence, Tuple, TypeAlias
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -21,10 +22,110 @@ _ISO_DATE_OR_DATETIME_RE = re.compile(
 )
 _FIXED_OFFSET_TZ_RE = re.compile(r"^([+-])([01]\d|2[0-3]):?([0-5]\d)$")
 
+MAX_TAGS_PER_CELL = 32
+MAX_TAG_LENGTH = 64
+
 
 def _has_control_chars(text: str) -> bool:
     """Return True if `text` contains ASCII C0 (0x00-0x1F), DEL (0x7F), or C1 (0x80-0x9F) control chars."""
     return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+
+
+def _normalize_tags(
+    tags: Iterable[str] | None,
+    *,
+    field_name: str = "tags",
+    max_tags: int = MAX_TAGS_PER_CELL,
+) -> Tuple[str, ...]:
+    """Validate and normalize an iterable of tag strings to deduplicated lowercase tuples."""
+    if tags is None:
+        return ()
+    if isinstance(tags, (str, bytes, bytearray)):
+        raise TypeError(f"{field_name} must be a sequence or set of tag strings, not {type(tags).__name__}")
+    try:
+        items = list(tags)
+    except TypeError as exc:
+        raise TypeError(f"{field_name} must be an iterable of strings, got {type(tags).__name__}") from exc
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(f"Each element of {field_name} must be a str, got {type(item).__name__}")
+        cleaned = item.strip().lower()
+        if not cleaned:
+            raise ValueError(f"{field_name} must not contain empty or whitespace-only tags")
+        if len(cleaned) > MAX_TAG_LENGTH:
+            raise ValueError(f"Each tag in {field_name} must be <= {MAX_TAG_LENGTH} chars, got {len(cleaned)}")
+        if _has_control_chars(cleaned):
+            raise ValueError(f"{field_name} must not contain control characters or null bytes")
+        if "," in cleaned:
+            raise ValueError(f"Tags in {field_name} must not contain commas (got {item!r})")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) > max_tags:
+                raise ValueError(f"{field_name} supports at most {max_tags} unique tags")
+    return tuple(out)
+
+
+def _parse_cell_epoch(created_at: str | None) -> float:
+    """Parse an ISO-8601 `created_at` string to UTC POSIX seconds, or NaN if absent/unparseable."""
+    if not isinstance(created_at, str):
+        return math.nan
+    ts = created_at.strip()
+    if not ts or not _ISO_DATE_OR_DATETIME_RE.match(ts):
+        return math.nan
+    try:
+        return float(_parse_iso_timestamp(ts, end_of_day=False).timestamp())
+    except (ValueError, OverflowError):
+        return math.nan
+
+
+def _cell_matches_tags(
+    cell: "KnowledgeCell",
+    required_tags: Tuple[str, ...],
+    excluded_tags: Tuple[str, ...],
+) -> bool:
+    """Return True if `cell.tags` satisfies all `required_tags` (AND) and none of `excluded_tags` (NOT)."""
+    if required_tags:
+        if not cell.tags:
+            return False
+        for t in required_tags:
+            if t not in cell.tags:
+                return False
+    if excluded_tags and cell.tags:
+        for t in excluded_tags:
+            if t in cell.tags:
+                return False
+    return True
+
+
+def _validate_recency_params(
+    recency_weight: float | None,
+    recency_half_life_days: float | None,
+) -> Tuple[float | None, float | None]:
+    """Validate optional recency weighting parameters."""
+    norm_w: float | None = None
+    if recency_weight is not None:
+        if isinstance(recency_weight, bool) or not isinstance(recency_weight, (int, float)):
+            raise TypeError(f"recency_weight must be a finite float in [0.0, 2.0], got {type(recency_weight).__name__}")
+        w = float(recency_weight)
+        if not math.isfinite(w) or not (0.0 <= w <= 2.0):
+            raise ValueError(f"recency_weight must be finite and in [0.0, 2.0], got {recency_weight!r}")
+        norm_w = w
+    norm_hl: float | None = None
+    if recency_half_life_days is not None:
+        if isinstance(recency_half_life_days, bool) or not isinstance(recency_half_life_days, (int, float)):
+            raise TypeError(
+                f"recency_half_life_days must be a finite float in (0.0, 36500.0], got {type(recency_half_life_days).__name__}"
+            )
+        hl = float(recency_half_life_days)
+        if not math.isfinite(hl) or not (0.0 < hl <= 36500.0):
+            raise ValueError(
+                f"recency_half_life_days must be finite and in (0.0, 36500.0], got {recency_half_life_days!r}"
+            )
+        norm_hl = hl
+    return norm_w, norm_hl
 
 
 def _resolve_timezone(tz: object | None) -> timezone | ZoneInfo:
@@ -230,6 +331,10 @@ class KnowledgeCell:
     mean_shear_vec: Vector | None = None
     strain_dipole: Vector | None = None
     created_at: str | None = None
+    tags: Tuple[str, ...] = ()
+    superseded_by: str | None = None
+    _created_epoch: float = field(default=math.nan, init=False, repr=False, compare=False)
+    _created_epoch_src: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         core = normalize(self.core_vec).copy()
@@ -279,6 +384,31 @@ class KnowledgeCell:
         else:
             self.strain_dipole = as_float_vector(self.strain_dipole).copy()
 
+        self.tags = _normalize_tags(self.tags)
+        if self.superseded_by is not None:
+            if not isinstance(self.superseded_by, str):
+                raise TypeError(f"superseded_by must be a str or None, got {type(self.superseded_by).__name__}")
+            cleaned_sup = self.superseded_by.strip()
+            if (
+                not cleaned_sup
+                or self.state != CellState.SPORE
+                or cleaned_sup == self.cell_id
+                or _has_control_chars(cleaned_sup)
+            ):
+                self.superseded_by = None
+            else:
+                self.superseded_by = cleaned_sup
+
+        self._created_epoch_src = self.created_at
+        self._created_epoch = _parse_cell_epoch(self.created_at)
+
+    def created_epoch(self) -> float:
+        """Return cached UTC POSIX seconds for `created_at` (refreshing if mutated)."""
+        if self._created_epoch_src != self.created_at:
+            self._created_epoch = _parse_cell_epoch(self.created_at)
+            self._created_epoch_src = self.created_at
+        return self._created_epoch
+
     @property
     def dim(self) -> int:
         return int(self.core_vec.shape[0])
@@ -305,6 +435,7 @@ class QueryHopProposal:
     cos_align: float
     proposed_payout: float
     germinated_from_spore: bool = False
+    routing_score: float = 0.0
 
 
 @dataclass
@@ -320,6 +451,8 @@ class QueryTrace:
     allowed_cell_ids: frozenset[str] | None = None
     since: str | None = None
     until: str | None = None
+    tags: Tuple[str, ...] = ()
+    exclude_tags: Tuple[str, ...] = ()
 
     @property
     def cells(self) -> list[KnowledgeCell]:

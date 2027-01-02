@@ -1,4 +1,4 @@
-"""Workload preset modes (`agent`, `wiki`, `strict`) for AHS."""
+"""Workload preset modes (`agent`, `wiki`, `strict`, `news`) for AHS."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from .embeddings import Embedder, GeminiEmbedder, OpenAIEmbedder
 from .index import SporeIndex
 from .swarm import AlluvialHolobiontSwarm
 
-MemoryMode = Literal["agent", "wiki", "strict"]
-VALID_MODES: Tuple[MemoryMode, ...] = ("agent", "wiki", "strict")
+MemoryMode = Literal["agent", "wiki", "strict", "news"]
+VALID_MODES: Tuple[MemoryMode, ...] = ("agent", "wiki", "strict", "news")
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,25 @@ MODE_PROFILES: Dict[MemoryMode, ModeProfile] = {
             "probation_breakthrough_margin": 0.15,
         },
         default_rejection_penalty=0.10,
+    ),
+    "news": ModeProfile(
+        name="news",
+        description=(
+            "Daily briefing / news / evolving feed RAG: wiki-grade source fidelity and "
+            "immune amnesty paired with semantic-gated recency ranking (weight=0.20, "
+            "half-life=21 days) so fresher follow-ups naturally surface ahead of older items."
+        ),
+        swarm_overrides={
+            "drift_lr": 0.18,
+            "honesty_spring": 0.16,
+            "base_metabolism": 0.03,
+            "amnesty_sleep_cycles": 10,
+            "probation_breakthrough_margin": 0.25,
+            "adaptive_hop_stopping": True,
+            "recency_weight": 0.20,
+            "recency_half_life_days": 21.0,
+        },
+        default_rejection_penalty=0.18,
     ),
 }
 

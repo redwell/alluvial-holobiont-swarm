@@ -17,6 +17,7 @@ from .models import (
     QueryTrace,
     Vector,
     VectorLike,
+    _validate_recency_params,
     normalize,
 )
 
@@ -84,6 +85,9 @@ class AlluvialHolobiontSwarm:
         hop_stop_max_active_ratio: float = 0.50,
         # Rule 3c: Time-decayed immune amnesty for long-lived corpora (0 = disabled)
         amnesty_sleep_cycles: int = 0,
+        # Opt-in semantic-gated recency ranking (0.0 = disabled / pure timeless semantics)
+        recency_weight: float = 0.0,
+        recency_half_life_days: float = 30.0,
         # Optional pluggable cold-archive (SPORE) ANN index backend
         spore_index: SporeIndex | None = None,
     ) -> None:
@@ -193,6 +197,13 @@ class AlluvialHolobiontSwarm:
                 f"amnesty_sleep_cycles must be a non-negative integer, got {amnesty_sleep_cycles!r}"
             )
         self.amnesty_sleep_cycles = int(amnesty_sleep_cycles)
+        if recency_weight is None:
+            raise TypeError("recency_weight must be a finite float in [0.0, 2.0], got NoneType")
+        if recency_half_life_days is None:
+            raise TypeError("recency_half_life_days must be a finite float in (0.0, 36500.0], got NoneType")
+        norm_rw, norm_rhl = _validate_recency_params(recency_weight, recency_half_life_days)
+        self.recency_weight: float = float(norm_rw)  # type: ignore[arg-type]
+        self.recency_half_life_days: float = float(norm_rhl)  # type: ignore[arg-type]
         if spore_index is not None and not isinstance(spore_index, SporeIndex):
             raise TypeError(
                 f"spore_index must implement the SporeIndex protocol or be None, got {type(spore_index).__name__}"
@@ -217,8 +228,10 @@ class AlluvialHolobiontSwarm:
         self._active_origin_to_indices: Dict[str, List[int]] = {}
         self._active_cores_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._active_receptors_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._active_epochs_buf: np.ndarray = np.empty((0,), dtype=np.float64)
         self._active_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self._active_receptors: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._active_epochs: np.ndarray = np.empty((0,), dtype=np.float64)
         self._active_core_sum: np.ndarray = np.empty((0,), dtype=np.float64)
         self._active_cone_axis: Vector | None = None
         self._cone_verified_n: int = 0
@@ -227,7 +240,9 @@ class AlluvialHolobiontSwarm:
         self._spore_cells: List[KnowledgeCell] = []
         self._spore_index: Dict[str, int] = {}
         self._spore_cores_buf: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._spore_epochs_buf: np.ndarray = np.empty((0,), dtype=np.float64)
         self._spore_cores: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._spore_epochs: np.ndarray = np.empty((0,), dtype=np.float64)
 
     # ------------------------------------------------------------------
     # Onboarding (O(1) zero-index release)
@@ -239,6 +254,9 @@ class AlluvialHolobiontSwarm:
         content: str,
         core_vec: VectorLike,
         initial_energy: float = 0.9,
+        *,
+        created_at: str | None = None,
+        tags: Iterable[str] | None = None,
     ) -> KnowledgeCell:
         """O(1) zero-index onboarding: drop a high-motility cell into the plain."""
         initial_energy = max(0.0, min(initial_energy, self.max_energy))
@@ -252,6 +270,8 @@ class AlluvialHolobiontSwarm:
             energy=initial_energy,
             state=CellState.ACTIVE,
             delta_energy=initial_energy,
+            created_at=created_at,
+            tags=tuple(tags) if tags is not None else (),
         )
         self._validate_dim(cell.dim)
         overwriting = cell_id in self.cells
@@ -266,12 +286,16 @@ class AlluvialHolobiontSwarm:
         self,
         items: Iterable[Tuple[str, str, VectorLike]],
         initial_energy: float = 0.9,
+        *,
+        created_at: str | None = None,
+        tags_list: Sequence[Tuple[str, ...]] | None = None,
     ) -> List[KnowledgeCell]:
         """Batch-release multiple documents atomically without intermediate matrix rebuilds."""
         created: List[KnowledgeCell] = []
         initial_energy = max(0.0, min(initial_energy, self.max_energy))
         expected_dim = self._dim
-        for cell_id, content, core_vec in items:
+        for idx, (cell_id, content, core_vec) in enumerate(items):
+            cell_tags = tags_list[idx] if tags_list is not None else ()
             cell = KnowledgeCell(
                 cell_id=cell_id,
                 content=content,
@@ -282,6 +306,8 @@ class AlluvialHolobiontSwarm:
                 energy=initial_energy,
                 state=CellState.ACTIVE,
                 delta_energy=initial_energy,
+                created_at=created_at,
+                tags=cell_tags,
             )
             if expected_dim is None:
                 expected_dim = cell.dim
@@ -372,12 +398,16 @@ class AlluvialHolobiontSwarm:
         new_cap = max(16, cur_cap * 2, needed)
         new_cores = np.empty((new_cap, dim), dtype=np.float32)
         new_receptors = np.empty((new_cap, dim), dtype=np.float32)
+        new_epochs = np.full((new_cap,), math.nan, dtype=np.float64)
         n = len(self._active_cells)
         if n > 0 and self._active_cores_buf.shape[1] == dim:
             new_cores[:n] = self._active_cores_buf[:n]
             new_receptors[:n] = self._active_receptors_buf[:n]
+            if self._active_epochs_buf.shape[0] >= n:
+                new_epochs[:n] = self._active_epochs_buf[:n]
         self._active_cores_buf = new_cores
         self._active_receptors_buf = new_receptors
+        self._active_epochs_buf = new_epochs
 
     def _grow_spore_buffers(self, needed: int, dim: int) -> None:
         cur_cap = self._spore_cores_buf.shape[0]
@@ -385,10 +415,14 @@ class AlluvialHolobiontSwarm:
             return
         new_cap = max(16, cur_cap * 2, needed)
         new_cores = np.empty((new_cap, dim), dtype=np.float32)
+        new_epochs = np.full((new_cap,), math.nan, dtype=np.float64)
         n = len(self._spore_cells)
         if n > 0 and self._spore_cores_buf.shape[1] == dim:
             new_cores[:n] = self._spore_cores_buf[:n]
+            if self._spore_epochs_buf.shape[0] >= n:
+                new_epochs[:n] = self._spore_epochs_buf[:n]
         self._spore_cores_buf = new_cores
+        self._spore_epochs_buf = new_epochs
 
     def _soa_add_active(self, cell: KnowledgeCell) -> None:
         if self._cache_dirty:
@@ -397,6 +431,7 @@ class AlluvialHolobiontSwarm:
         if cell.cell_id in self._active_index:
             idx = self._active_index[cell.cell_id]
             self._active_receptors_buf[idx] = cell.receptor_vec
+            self._active_epochs_buf[idx] = cell.created_epoch()
             return
         idx = len(self._active_cells)
         self._grow_active_buffers(idx + 1, dim)
@@ -408,10 +443,12 @@ class AlluvialHolobiontSwarm:
         self._active_origin_to_indices.setdefault(oid, []).append(idx)
         self._active_cores_buf[idx] = cell.core_vec
         self._active_receptors_buf[idx] = cell.receptor_vec
+        self._active_epochs_buf[idx] = cell.created_epoch()
         self._active_core_sum += cell.core_vec.astype(np.float64, copy=False)
         n = idx + 1
         self._active_cores = self._active_cores_buf[:n]
         self._active_receptors = self._active_receptors_buf[:n]
+        self._active_epochs = self._active_epochs_buf[:n]
         self._cone_dirty = True
 
     def _soa_remove_active(self, cell_id: str) -> None:
@@ -436,6 +473,7 @@ class AlluvialHolobiontSwarm:
             self._active_cells[idx] = moved
             self._active_cores_buf[idx] = self._active_cores_buf[last_idx]
             self._active_receptors_buf[idx] = self._active_receptors_buf[last_idx]
+            self._active_epochs_buf[idx] = self._active_epochs_buf[last_idx]
             self._active_index[moved.cell_id] = idx
             mov_oid = moved.origin_id or moved.cell_id
             mov_list = self._active_origin_to_indices.get(mov_oid)
@@ -447,6 +485,7 @@ class AlluvialHolobiontSwarm:
             self._active_core_sum.fill(0.0)
         self._active_cores = self._active_cores_buf[:last_idx]
         self._active_receptors = self._active_receptors_buf[:last_idx]
+        self._active_epochs = self._active_epochs_buf[:last_idx]
         self._cone_dirty = True
 
     def _soa_add_spore(self, cell: KnowledgeCell) -> None:
@@ -460,7 +499,9 @@ class AlluvialHolobiontSwarm:
         self._spore_cells.append(cell)
         self._spore_index[cell.cell_id] = idx
         self._spore_cores_buf[idx] = cell.core_vec
+        self._spore_epochs_buf[idx] = cell.created_epoch()
         self._spore_cores = self._spore_cores_buf[: idx + 1]
+        self._spore_epochs = self._spore_epochs_buf[: idx + 1]
         if self._spore_index_backend is not None:
             self._spore_index_backend.add(cell.cell_id, cell.core_vec)
 
@@ -475,9 +516,11 @@ class AlluvialHolobiontSwarm:
             moved = self._spore_cells[last_idx]
             self._spore_cells[idx] = moved
             self._spore_cores_buf[idx] = self._spore_cores_buf[last_idx]
+            self._spore_epochs_buf[idx] = self._spore_epochs_buf[last_idx]
             self._spore_index[moved.cell_id] = idx
         self._spore_cells.pop()
         self._spore_cores = self._spore_cores_buf[:last_idx]
+        self._spore_epochs = self._spore_epochs_buf[:last_idx]
         if self._spore_index_backend is not None:
             self._spore_index_backend.remove(cell_id)
 
@@ -508,16 +551,23 @@ class AlluvialHolobiontSwarm:
             cap_a = max(16, n_act)
             self._active_cores_buf = np.empty((cap_a, dim), dtype=np.float32)
             self._active_receptors_buf = np.empty((cap_a, dim), dtype=np.float32)
+            self._active_epochs_buf = np.full((cap_a,), math.nan, dtype=np.float64)
             self._active_cores_buf[:n_act] = np.vstack([c.core_vec for c in active]).astype(np.float32, copy=False)
             self._active_receptors_buf[:n_act] = np.vstack([c.receptor_vec for c in active]).astype(np.float32, copy=False)
+            self._active_epochs_buf[:n_act] = np.fromiter(
+                (c.created_epoch() for c in active), dtype=np.float64, count=n_act
+            )
             self._active_cores = self._active_cores_buf[:n_act]
             self._active_receptors = self._active_receptors_buf[:n_act]
+            self._active_epochs = self._active_epochs_buf[:n_act]
             self._active_core_sum = np.sum(self._active_cores, axis=0, dtype=np.float64)
         else:
             self._active_cores_buf = np.empty((0, dim), dtype=np.float32)
             self._active_receptors_buf = np.empty((0, dim), dtype=np.float32)
+            self._active_epochs_buf = np.empty((0,), dtype=np.float64)
             self._active_cores = self._active_cores_buf
             self._active_receptors = self._active_receptors_buf
+            self._active_epochs = self._active_epochs_buf
             self._active_core_sum = np.zeros(dim, dtype=np.float64)
 
         self._spore_cells = spores
@@ -526,11 +576,18 @@ class AlluvialHolobiontSwarm:
         if n_sp > 0:
             cap_s = max(16, n_sp)
             self._spore_cores_buf = np.empty((cap_s, dim), dtype=np.float32)
+            self._spore_epochs_buf = np.full((cap_s,), math.nan, dtype=np.float64)
             self._spore_cores_buf[:n_sp] = np.vstack([c.core_vec for c in spores]).astype(np.float32, copy=False)
+            self._spore_epochs_buf[:n_sp] = np.fromiter(
+                (c.created_epoch() for c in spores), dtype=np.float64, count=n_sp
+            )
             self._spore_cores = self._spore_cores_buf[:n_sp]
+            self._spore_epochs = self._spore_epochs_buf[:n_sp]
         else:
             self._spore_cores_buf = np.empty((0, dim), dtype=np.float32)
+            self._spore_epochs_buf = np.empty((0,), dtype=np.float64)
             self._spore_cores = self._spore_cores_buf
+            self._spore_epochs = self._spore_epochs_buf
 
         if self._spore_index_backend is not None:
             self._spore_index_backend.rebuild([c.cell_id for c in spores], self._spore_cores)
@@ -566,6 +623,46 @@ class AlluvialHolobiontSwarm:
             return any(cid in self._spore_index for cid in allowed_ids)
         return any(c.cell_id in allowed_ids for c in self._spore_cells)
 
+    def _compute_reference_epoch(
+        self,
+        allowed_ids: frozenset[str] | None,
+        disallowed_active_mask: np.ndarray | None,
+    ) -> float:
+        """Compute deterministic corpus reference frontier `t_ref` (max finite epoch in candidate pool)."""
+        t_ref = math.nan
+        if self._active_epochs.size > 0:
+            if disallowed_active_mask is not None:
+                cand_act = self._active_epochs[~disallowed_active_mask]
+            else:
+                cand_act = self._active_epochs
+            finite_act = cand_act[np.isfinite(cand_act)]
+            if finite_act.size > 0:
+                t_ref = float(np.max(finite_act))
+        if self._spore_epochs.size > 0:
+            if allowed_ids is not None:
+                sp_vals = [
+                    float(self._spore_epochs[self._spore_index[cid]])
+                    for cid in allowed_ids
+                    if cid in self._spore_index
+                ]
+                finite_sp = [v for v in sp_vals if math.isfinite(v)]
+                if finite_sp:
+                    sp_max = max(finite_sp)
+                    t_ref = sp_max if (not math.isfinite(t_ref) or sp_max > t_ref) else t_ref
+            else:
+                finite_sp_arr = self._spore_epochs[np.isfinite(self._spore_epochs)]
+                if finite_sp_arr.size > 0:
+                    sp_max = float(np.max(finite_sp_arr))
+                    t_ref = sp_max if (not math.isfinite(t_ref) or sp_max > t_ref) else t_ref
+        return t_ref
+
+    @staticmethod
+    def _recency_multiplier_scalar(epoch: float, t_ref: float, weight: float, half_life_days: float) -> float:
+        if weight <= 0.0 or not math.isfinite(t_ref) or not math.isfinite(epoch):
+            return 1.0
+        dt_days = max(0.0, (t_ref - epoch) / 86400.0)
+        return 1.0 + weight * (2.0 ** (-dt_days / half_life_days))
+
     def propose_chain(
         self,
         pulse: QueryPulse,
@@ -574,6 +671,8 @@ class AlluvialHolobiontSwarm:
         read_only: bool = False,
         adaptive_stop: bool | None = None,
         allowed_cell_ids: AbstractSet[str] | None = None,
+        recency_weight: float | None = None,
+        recency_half_life_days: float | None = None,
     ) -> QueryTrace:
         """Phase 1 of credit-assigned retrieval: propose complementary chain without premature rewards.
 
@@ -581,7 +680,15 @@ class AlluvialHolobiontSwarm:
         guaranteeing strict state immutability during frozen test evaluation.
         When `allowed_cell_ids` is provided, routing and spore percolation consider only cells in
         that allowlist without rebuilding cached SoA buffers.
+        When `recency_weight > 0`, eligible candidates clearing semantic absorption/germination
+        thresholds are ranked by `raw_score * (1 + recency_weight * 2^(-dt_days / half_life))`
+        anchored deterministically to the candidate pool's latest `created_at` timestamp, while
+        `cos_align` and downstream credit settlement remain strictly geometric.
         """
+        norm_rw, norm_rhl = _validate_recency_params(recency_weight, recency_half_life_days)
+        eff_rw = self.recency_weight if norm_rw is None else norm_rw
+        eff_rhl = self.recency_half_life_days if norm_rhl is None else norm_rhl
+
         q0: Vector = np.asarray(pulse.vec, dtype=np.float32).copy()
         q: Vector = q0.copy()
         if self._dim is not None and q.shape[0] != self._dim:
@@ -610,6 +717,11 @@ class AlluvialHolobiontSwarm:
         self._ensure_cache()
         disallowed_active_mask: np.ndarray | None = (
             self._build_disallowed_active_mask(allowed_frozen) if allowed_frozen is not None else None
+        )
+        t_ref = (
+            self._compute_reference_epoch(allowed_frozen, disallowed_active_mask)
+            if eff_rw > 0.0
+            else math.nan
         )
         cone_axis: Vector | None = self._active_cone_axis if self.cone_preserving else None
         if cone_axis is not None:
@@ -650,32 +762,29 @@ class AlluvialHolobiontSwarm:
             ):
                 disallowed_active_mask = self._build_disallowed_active_mask(allowed_frozen)
             prev_cell = proposals[-1].cell if proposals else None
-            best_cell, best_score = self._select_best_active_cell(
+            best_cell, best_raw_score, best_rank_score = self._select_best_active_cell(
                 q=q,
                 prev=prev_cell,
                 visited_cells=visited_cells,
                 visited_origins=visited_origins,
                 disallowed_mask=disallowed_active_mask,
+                recency_weight=eff_rw,
+                recency_half_life_days=eff_rhl,
+                t_ref=t_ref,
             )
 
             # Rule 1b: Adaptive Hop Early-Stopping (Mature Canopy Absorption Saturation)
-            # When the swarm has differentiated into a compressed canopy and Hop 0 was a
-            # trusted, mature, thriving, query-adapted specialist (without opening a crisis
-            # spore gap), stop early on Hop 1+ if no strong or tube-connected complement
-            # remains instead of padding the LLM prompt. Checked BEFORE incrementing
-            # hops_executed so aborted probes never inflate fast-path denominators.
+            # Evaluated strictly on raw semantic score so recency never truncates multi-hop complements.
             if hop_idx >= 1 and hop0_saturated and not gap_opened:
                 if best_cell is None:
                     break
                 has_tube = prev_cell is not None and best_cell.cell_id in prev_cell.tubes
                 if (
                     not has_tube
-                    and best_score < opaque_th
-                    and best_score < self.hop_stop_ratio * hop0_score
+                    and best_raw_score < opaque_th
+                    and best_raw_score < self.hop_stop_ratio * hop0_score
                 ):
                     break
-                # An unconnected active cell that cleared the stop bar shows Hop 0 did not
-                # uniquely saturate the query; do not compare deeper orthogonalized hops to h0.
                 if not has_tube:
                     hop0_saturated = False
 
@@ -691,7 +800,7 @@ class AlluvialHolobiontSwarm:
             )
             should_percolate = (best_cell is None) or (
                 (hop_idx == 0 or gap_opened)
-                and (best_score < opaque_th or incumbent_permeable)
+                and (best_raw_score < opaque_th or incumbent_permeable)
             )
 
             if should_percolate:
@@ -699,9 +808,15 @@ class AlluvialHolobiontSwarm:
                     spore_bank_scans += 1
                     if best_cell is None:
                         min_resonance = self.germination_threshold
+                        min_rank_score: float | None = None
+                    elif eff_rw > 0.0 and math.isfinite(t_ref):
+                        margin = 0.0 if best_cell.rejection_count > 0 else self.spore_breakthrough_margin
+                        min_resonance = self.germination_threshold
+                        min_rank_score = best_rank_score + margin
                     else:
                         margin = 0.0 if best_cell.rejection_count > 0 else self.spore_breakthrough_margin
-                        min_resonance = max(self.germination_threshold, best_score + margin)
+                        min_resonance = max(self.germination_threshold, best_raw_score + margin)
+                        min_rank_score = None
                     germinated = self._percolate_to_spores(
                         q,
                         budget,
@@ -711,6 +826,10 @@ class AlluvialHolobiontSwarm:
                         max_results=1,
                         mutate=not read_only,
                         allowed_cell_ids=allowed_frozen,
+                        recency_weight=eff_rw,
+                        recency_half_life_days=eff_rhl,
+                        t_ref=t_ref,
+                        min_rank_score=min_rank_score,
                     )
                 else:
                     germinated = []
@@ -730,9 +849,15 @@ class AlluvialHolobiontSwarm:
             receptor_absorption = max(0.0, cos_align)
             core_sufficiency = max(0.0, float(np.dot(q, best_cell.core_vec)))
             fidelity = max(0.25, float(np.dot(pre_receptor, best_cell.core_vec)))
+            selected_routing_score = (
+                core_sufficiency
+                * self._recency_multiplier_scalar(best_cell.created_epoch(), t_ref, eff_rw, eff_rhl)
+                if germinated_flag
+                else best_rank_score
+            )
 
             if hop_idx == 0:
-                hop0_score = best_score if not germinated_flag else core_sufficiency
+                hop0_score = best_raw_score if not germinated_flag else core_sufficiency
                 hop0_mature_and_thriving = (
                     best_cell.energy >= self.hop_stop_maturity_ratio * self.max_energy
                     and (
@@ -761,6 +886,7 @@ class AlluvialHolobiontSwarm:
                     cos_align=cos_align,
                     proposed_payout=proposed_payout,
                     germinated_from_spore=germinated_flag,
+                    routing_score=float(selected_routing_score),
                 )
             )
             visited_cells.add(best_cell.cell_id)
@@ -1102,9 +1228,13 @@ class AlluvialHolobiontSwarm:
         visited_cells: set[str],
         visited_origins: set[str],
         disallowed_mask: np.ndarray | None = None,
-    ) -> Tuple[KnowledgeCell | None, float]:
+        *,
+        recency_weight: float = 0.0,
+        recency_half_life_days: float = 30.0,
+        t_ref: float = math.nan,
+    ) -> Tuple[KnowledgeCell | None, float, float]:
         if not self._active_cells:
-            return None, 0.0
+            return None, 0.0, 0.0
 
         # Single BLAS SGEMV pass over all active receptors and cores (row-sliced when avoiding BLAS/ONNX thread contention)
         receptor_matches = np.maximum(0.0, self._matvec(self._active_receptors, q))
@@ -1121,7 +1251,7 @@ class AlluvialHolobiontSwarm:
                     gain = self.tube_boost_scale * math.tanh(weight) if in_dense_cone else weight
                     scores[t_idx] *= 1.0 + gain
 
-        # Apply optional temporal/allowlist mask AFTER tube boosts so disallowed cells cannot bypass via tubes
+        # Apply optional temporal/tag allowlist mask AFTER tube boosts so disallowed cells cannot bypass via tubes
         if disallowed_mask is not None:
             scores[disallowed_mask] = -1.0
 
@@ -1134,11 +1264,28 @@ class AlluvialHolobiontSwarm:
             for c_idx in self._active_origin_to_indices.get(oid, ()):
                 scores[c_idx] = -1.0
 
-        best_idx = int(np.argmax(scores))
-        best_score = float(scores[best_idx])
-        if best_score < 0.0 or best_score <= self.canopy_absorption_threshold:
-            return None, max(0.0, best_score)
-        return self._active_cells[best_idx], best_score
+        if recency_weight <= 0.0 or not math.isfinite(t_ref):
+            best_idx = int(np.argmax(scores))
+            best_score = float(scores[best_idx])
+            if best_score < 0.0 or best_score <= self.canopy_absorption_threshold:
+                return None, max(0.0, best_score), 0.0
+            return self._active_cells[best_idx], best_score, best_score
+
+        # Semantic-gated recency: only cells clearing raw canopy_absorption_threshold receive freshness boost
+        eligible_idxs = np.flatnonzero(scores > self.canopy_absorption_threshold)
+        if eligible_idxs.size == 0:
+            best_raw = float(np.max(scores))
+            return None, max(0.0, best_raw), 0.0
+        elig_epochs = self._active_epochs[eligible_idxs]
+        finite_mask = np.isfinite(elig_epochs)
+        fresh = np.zeros(eligible_idxs.size, dtype=np.float64)
+        if np.any(finite_mask):
+            dt_days = np.maximum(0.0, (t_ref - elig_epochs[finite_mask]) / 86400.0)
+            fresh[finite_mask] = np.power(2.0, -dt_days / recency_half_life_days)
+        rank_vals = scores[eligible_idxs].astype(np.float64) * (1.0 + recency_weight * fresh)
+        rel_best = int(np.argmax(rank_vals))
+        best_idx = int(eligible_idxs[rel_best])
+        return self._active_cells[best_idx], float(scores[best_idx]), float(rank_vals[rel_best])
 
     def _accumulate_bipolar_strain(
         self,
@@ -1311,6 +1458,7 @@ class AlluvialHolobiontSwarm:
             home_query_vec=cell.home_query_vec.copy() if cell.home_query_vec is not None else None,
             home_core_affinity=cell.home_core_affinity,
             created_at=cell.created_at,
+            tags=cell.tags,
         )
         self.cells[clone_id] = clone
         if not self._cache_dirty:
@@ -1366,6 +1514,10 @@ class AlluvialHolobiontSwarm:
         max_results: int | None = None,
         mutate: bool = True,
         allowed_cell_ids: AbstractSet[str] | None = None,
+        recency_weight: float = 0.0,
+        recency_half_life_days: float = 30.0,
+        t_ref: float = math.nan,
+        min_rank_score: float | None = None,
     ) -> List[KnowledgeCell]:
         """Rule 3b: Vectorized canopy-gap superbloom germination of dormant spores."""
         self._ensure_cache()
@@ -1376,18 +1528,19 @@ class AlluvialHolobiontSwarm:
 
         threshold = self.germination_threshold if min_resonance is None else float(min_resonance)
         limit = self.max_germinate_per_pulse if max_results is None else max(1, int(max_results))
+        use_recency = recency_weight > 0.0 and math.isfinite(t_ref)
 
         active_by_origin: Dict[str, int] = {
             oid: len(idxs) for oid, idxs in self._active_origin_to_indices.items()
         }
 
         def _select_from_candidates(
-            candidates: Sequence[Tuple[KnowledgeCell, float]],
+            candidates: Sequence[Tuple[KnowledgeCell, float, float]],
         ) -> List[KnowledgeCell]:
             selected: List[KnowledgeCell] = []
             seen_ids: set[str] = set()
             local_by_origin = dict(active_by_origin)
-            for sp, score in candidates:
+            for sp, raw_score, rank_score in candidates:
                 if allowed_cell_ids is not None and sp.cell_id not in allowed_cell_ids:
                     continue
                 if sp.cell_id in seen_ids:
@@ -1405,8 +1558,10 @@ class AlluvialHolobiontSwarm:
                     continue
                 if sp.rejection_count == 1:
                     probation_th = min(0.99, self._opaque_threshold() + self.probation_breakthrough_margin)
-                    if score < probation_th:
+                    if raw_score < probation_th:
                         continue
+                if min_rank_score is not None and rank_score < min_rank_score:
+                    continue
                 selected.append(sp)
                 local_by_origin[oid] = local_by_origin.get(oid, 0) + 1
                 if len(selected) >= limit:
@@ -1419,16 +1574,38 @@ class AlluvialHolobiontSwarm:
             search_k = min(n_spores, max(limit * 16, 64))
             while True:
                 hits = self._spore_index_backend.search(residual_q, threshold=threshold, top_k=search_k)
-                candidates: List[Tuple[KnowledgeCell, float]] = []
+                candidates: List[Tuple[KnowledgeCell, float, float]] = []
                 for cid, score in hits:
                     if allowed_cell_ids is not None and cid not in allowed_cell_ids:
                         continue
                     sp = self.cells.get(cid)
                     if sp is not None and sp.state == CellState.SPORE and score >= threshold:
-                        candidates.append((sp, float(score)))
+                        raw_s = float(score)
+                        rank_s = (
+                            raw_s
+                            * self._recency_multiplier_scalar(
+                                sp.created_epoch(), t_ref, recency_weight, recency_half_life_days
+                            )
+                            if use_recency
+                            else raw_s
+                        )
+                        candidates.append((sp, raw_s, rank_s))
+                if use_recency and candidates:
+                    candidates.sort(key=lambda item: -item[2])
                 awakened = _select_from_candidates(candidates)
-                if len(awakened) >= limit or len(hits) < search_k or search_k >= n_spores:
+                if len(hits) < search_k or search_k >= n_spores:
                     break
+                if len(awakened) >= limit:
+                    if not use_recency:
+                        break
+                    # Check whether any unvisited ANN tail entry could still beat the weakest selected rank_score
+                    tail_upper = float(hits[-1][1]) * (1.0 + recency_weight)
+                    worst_sel = min(
+                        (r for sp, _, r in candidates if sp in awakened),
+                        default=0.0,
+                    )
+                    if tail_upper < worst_sel:
+                        break
                 search_k = min(n_spores, search_k * 4)
         else:
             if allowed_cell_ids is not None and len(allowed_cell_ids) < len(self._spore_cells) // 4:
@@ -1441,11 +1618,30 @@ class AlluvialHolobiontSwarm:
                 sub_hits = np.flatnonzero(sub_res >= threshold)
                 if sub_hits.size == 0:
                     return []
-                order = sub_hits[np.argsort(-sub_res[sub_hits], kind="stable")]
-                candidates = [
-                    (self._spore_cells[cand_idxs[int(pos)]], float(sub_res[int(pos)]))
-                    for pos in order
-                ]
+                if use_recency:
+                    hit_global = [cand_idxs[int(pos)] for pos in sub_hits]
+                    hit_epochs = self._spore_epochs[hit_global]
+                    finite_m = np.isfinite(hit_epochs)
+                    fresh = np.zeros(sub_hits.size, dtype=np.float64)
+                    if np.any(finite_m):
+                        dt_d = np.maximum(0.0, (t_ref - hit_epochs[finite_m]) / 86400.0)
+                        fresh[finite_m] = np.power(2.0, -dt_d / recency_half_life_days)
+                    rank_arr = sub_res[sub_hits].astype(np.float64) * (1.0 + recency_weight * fresh)
+                    order_rel = np.argsort(-rank_arr, kind="stable")
+                    candidates = [
+                        (
+                            self._spore_cells[hit_global[int(k)]],
+                            float(sub_res[int(sub_hits[int(k)])]),
+                            float(rank_arr[int(k)]),
+                        )
+                        for k in order_rel
+                    ]
+                else:
+                    order = sub_hits[np.argsort(-sub_res[sub_hits], kind="stable")]
+                    candidates = [
+                        (self._spore_cells[cand_idxs[int(pos)]], float(sub_res[int(pos)]), float(sub_res[int(pos)]))
+                        for pos in order
+                    ]
                 awakened = _select_from_candidates(candidates)
             else:
                 resonances = self._matvec(self._spore_cores, residual_q)
@@ -1459,8 +1655,29 @@ class AlluvialHolobiontSwarm:
                     )
                     if hit_indices.size == 0:
                         return []
-                order = hit_indices[np.argsort(-resonances[hit_indices], kind="stable")]
-                candidates = [(self._spore_cells[int(idx)], float(resonances[int(idx)])) for idx in order]
+                if use_recency:
+                    hit_epochs = self._spore_epochs[hit_indices]
+                    finite_m = np.isfinite(hit_epochs)
+                    fresh = np.zeros(hit_indices.size, dtype=np.float64)
+                    if np.any(finite_m):
+                        dt_d = np.maximum(0.0, (t_ref - hit_epochs[finite_m]) / 86400.0)
+                        fresh[finite_m] = np.power(2.0, -dt_d / recency_half_life_days)
+                    rank_arr = resonances[hit_indices].astype(np.float64) * (1.0 + recency_weight * fresh)
+                    order_rel = np.argsort(-rank_arr, kind="stable")
+                    candidates = [
+                        (
+                            self._spore_cells[int(hit_indices[int(k)])],
+                            float(resonances[int(hit_indices[int(k)])]),
+                            float(rank_arr[int(k)]),
+                        )
+                        for k in order_rel
+                    ]
+                else:
+                    order = hit_indices[np.argsort(-resonances[hit_indices], kind="stable")]
+                    candidates = [
+                        (self._spore_cells[int(idx)], float(resonances[int(idx)]), float(resonances[int(idx)]))
+                        for idx in order
+                    ]
                 awakened = _select_from_candidates(candidates)
 
         if not awakened:
@@ -1473,6 +1690,7 @@ class AlluvialHolobiontSwarm:
                 sp.delta_energy = sp.energy
                 sp.motility = 0.9
                 sp.dormant_sleep_cycles = 0
+                sp.superseded_by = None
             if not self._cache_dirty:
                 for sp in awakened:
                     self._soa_remove_spore(sp.cell_id)

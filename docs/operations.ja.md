@@ -18,9 +18,10 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 | **ゼロ依存 CI・テスト・オフライン試作** | `local`（`LocalHashingEmbedder`） | 全体 `~0.3 ms`・追加依存ゼロ。ただし日本語カタカナ固有名詞やバージョン番号差（`v3.1` vs `v3.2`）の識別には不向きです。 |
 
 ### プリセットモード（`--mode` / `AHS_MODE`）の選び方
-- **`agent`** *(デフォルト)*：ノイズを積極的に自動隔離（恩赦なし：`amnesty_sleep_cycles=0`）。毎ターン正確な `feedback` が返るエージェント向け。
-- **`wiki`** *(保有株ノート・朝刊まとめ・社内ルールに推奨)*：原文忠実度が高く、**時間減衰の恩赦**（10 sleep ごとにストライク減刑）があるため、重要記憶の永久隔離を防ぎやすい。
-- **`strict`**：監査・法務・障害手順書向けの取りこぼし厳禁モード（早期打ち切りオフ・5 sleep で高速恩赦）。
+- **`agent`** *(デフォルト)*：ノイズを積極的に自動隔離（恩赦なし：`amnesty_sleep_cycles=0`）、時間中立ランキング（`recency_weight=0.0`）。毎ターン正確な `feedback` が返るエージェント向け。
+- **`wiki`** *(保有株ノート・社内規約・定番ドキュメントに推奨)*：原文忠実度が高く、時間中立ランキング（`recency_weight=0.0`）＋ **時間減衰の恩赦**（10 sleep ごとにストライク減刑）を備えます。
+- **`news`** *(朝刊まとめ・リリース情報・日次ニュースフィードに推奨)*：`wiki` 相当の忠実度・免疫恩赦に加え、**意味ゲート付き鮮度（Recency）ランキング**（`recency_weight=0.20`, `recency_half_life_days=21.0`）を有効化します。生の意味閾値を通過した候補だけを新しさで穏やかに優遇し、`cos_align`・`feedback`・`min_confidence` は純粋な意味コサインを維持します（`--recency-weight` / `--recency-half-life` や `AHS_RECENCY_WEIGHT` でクエリ単位の上書きや `--recency-weight 0` での無効化も可能）。
+- **`strict`**：監査・法務・障害手順書向けの取りこぼし厳禁モード（早期打ち切りオフ・5 sleep で高速恩赦・`recency_weight=0.0`）。
 
 ---
 
@@ -60,10 +61,14 @@ Alluvial Holobiont Swarm（AHS）は **誰が使うか** によって最適な�
 ### 運用のコツ
 - 環境変数 `AHS_STORE` と `AHS_PROVIDER` を設定し、全コマンドに `--json` を付けて呼び出す（日本時間で日付のみ `--since 2026-12-31` を使いたい場合は `AHS_TZ=Asia/Tokyo` または `+09:00` も設定しておくと、0時〜9時の取りこぼしを防げます。未設定時は UTC 基準）。
 - 初回セットアップ時に **`ahs warmup`** を 1 回実行しておくと、ローカル ONNX/HF モデルを事前ダウンロード・キャッシュでき、初回 `remember` のタイムアウトを防げます。
-- 毎朝の複数ファクト追加は **`ahs remember --lines - --dedupe --dedupe-include-retired --warn-similar --json`** を推奨します。ONNX モデルの起動が **1 回だけ** で済み、高類似度重複（`>= 0.95`）や置換済み再投入を弾きつつ、**言い換え重複（`0.78〜0.95`）は保存を止めずに `similar_memories` で通知**してくれるため、短い追記を失わずに `supersede` / `retire` を判断できます。
-- 続報や短い追記で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`**（別 ID の複製も同時に退避したい時は **`--also-retire <dup_id>`** を併用）を使います。新旧どちらも既に保存済みなら古い方を `ahs retire <old_id>` するだけで OK です。
-- 期間を絞って最新記事だけ検索したい時は **`ahs recall "<質問>" --since YYYY-MM-DD --until YYYY-MM-DD --tz Asia/Tokyo`**（または `AHS_TZ=Asia/Tokyo`）を使います（Active 検索・Spore 発芽の両方を決定的に絞り込み、範囲外の記憶に Gause ペナルティを与えません）。
-- **`ahs ask`** を使う場合、低確信度ヒットの誤強化を防ぐため **`--min-confidence 0.65`**（または **`--no-settle`**）の併用を推奨します。
+- 毎朝の複数ファクト追加で**短い追記やバージョン更新を絶対に落としたくない場合**は **`ahs remember --lines - --dedupe-exact --dedupe-include-retired --warn-similar --json`** を推奨します。ONNX モデルの起動が **1 回だけ** で済み、完全一致の再投入（隔離済み含む）だけを遮断しつつ、短い追記・言い換え重複（`>= 0.78`）を保存して `similar_memories` に通知します（記事種別ごとの誤警告を防ぐには `--tag article --warn-similar-same-tags` を併用）。高類似重複も自動ブロックしたい場合は `--dedupe`（`0.95`）を使います（弾かれた場合も JSON の `dedupe_match` に相手側の `content_preview`・`created_at`・`tags`・`content_length` が返ります）。
+- 続報で古い記憶を更新したい時は **`ahs supersede <old_id> "<新しい事実>" --json`**（複数複製の同時退避は **`--also-retire <dup_id>`**、旧タグは自動引き継ぎ／上書きは `--tag`／解除は `--clear-tags`）を使います。新旧どちらも既に保存済みならモデル読み込み不要の高速パス（~50 ms）で **`ahs retire <old_id> --superseded-by <new_id>`** とすれば系譜リンク＋クローン一掃まで完了します。
+- 期間やカテゴリを絞って検索したい時は **`ahs recall "<質問>" --since YYYY-MM-DD --until YYYY-MM-DD --tz Asia/Tokyo`** や **`--tag <tag>` / `--exclude-tag <tag>`** を使います（Active 検索・Spore 発芽・Gause 置換のすべてを決定的に絞り込みます）。
+- **`ahs ask`** を使う場合、低確信度ヒットの誤強化を防ぐため埋め込みモデルに合わせて **`--min-confidence`** を設定（または **`--no-settle`**）してください：
+  - `fastembed`（`google/embeddinggemma-300m`）：**`0.40〜0.50`** *（正解帯はおおむね `0.45〜0.65`、無関係ノイズは `0.22〜0.36`）*
+  - `hf`（`cl-nagoya/ruri-v3-70m`）、`ollama`（`bge-m3`）、`bge-small-en-v1.5`、`openai`（`text-embedding-3-small`）：**`0.55〜0.68`**
+  - `local`（`LocalHashingEmbedder`）：**`0.18〜0.25`**
+  - **簡単な計測手順**：まず `ahs ask "<テスト質問>" --no-settle --json` を正解質問 3 問・無関係質問 3 問で実行し、`top_score` の分布の中間に `--min-confidence` を設定します。
 - **テスト検索には必ず `--read-only` を付ける。**
 - **溜まったトレースの片付けに `--none` は絶対に使わない！** 必ず **`ahs feedback <rid> --dismiss`** または **`ahs trace clear`** を使う（無信号・ストライク 0）。
 - `feedback` / `sleep` / `status` / `list` / `trace` / `revive` / `retire` はすべて **モデル起動なしの高速パス（~50〜100 ms）** で動作します。
@@ -120,10 +125,11 @@ ahs revive mem_0001 mem_0002
 ahs revive mem_0003 --energy 1.5 --keep-receptor
 
 # 4. 重複や廃止ファクトを安全に休眠隔離（TLA+ 不変条件を厳守）
-ahs retire mem_0016              # 隔離 SPORE（検索に自動復帰しない）
-ahs retire mem_0009 --dormant    # 通常休眠 SPORE（強い一致があれば自動発芽可能）
+ahs retire mem_0016                                 # 隔離 SPORE（検索に自動復帰しない）
+ahs retire mem_0016 --superseded-by mem_0024        # 保存済み最新版へ置換リンク（クローンも自動一掃）
+ahs retire mem_0009 --dormant                       # 通常休眠 SPORE（強い一致があれば自動発芽可能）
 
-# 5. 古い記憶を 1 コマンドで最新版に差し替え
+# 5. 古い記憶を 1 コマンドで最新版に差し替え（旧タグを自動引き継ぎ／--tag や --clear-tags で変更可）
 ahs supersede mem_0003 "最新版の事実（2027年1月施行・詳細）" --created-at 2026-12-31
 
 # 6. 未精算トレースを無信号で確認・一括クリア
@@ -138,7 +144,7 @@ ahs trace clear
 | **通常休眠（`rejection_count == 0`）** | `dormant` | 強い一致（`cos >= germination_threshold`）があれば自動発芽で復帰。 |
 | **保護観察（`rejection_count == 1`）** | `dormant`（保護観察） | 高閾値（`opaque_threshold + probation_breakthrough_margin`）の一致時のみ復帰。もう 1 回拒否（`1 -> 2`）されると隔離へ。 |
 | **免疫隔離（`rejection_count >= 2`）** | `quarantined` | 自動発芽を完全にブロック（3 ストライク退場、`ahs retire`/`supersede`、および拒否 2 回状態でエネルギー枯渇した胞子を含む）。 |
-| **時間減衰の恩赦（`wiki`: 10 sleep / `strict`: 5 sleep）** | `quarantined` $\to$ 保護観察 | 恩赦周期ごとに `rejection_count` を 1 減刑（**下限 1 ＝保護観察まで**。完全リセットは `ahs revive <id>` を使用）。 |
+| **時間減衰の恩赦（`wiki`/`news`: 10 sleep / `strict`: 5 sleep）** | `quarantined` $\to$ 保護観察 | 恩赦周期ごとに `rejection_count` を 1 減刑（**下限 1 ＝保護観察まで**。完全リセットは `ahs revive <id>` を使用）。 |
 
 ### トラブルシュート早見表
 | 症状 | 主な原因 | 対処法 |

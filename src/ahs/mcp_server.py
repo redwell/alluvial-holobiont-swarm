@@ -23,7 +23,7 @@ from .chunker import MarkdownChunker
 from .embeddings import Embedder, canonicalize_provider, resolve_embedder
 from .env import load_dotenv
 from .memory import LivingMemory, _cell_lifecycle, RecallResult
-from .models import _parse_temporal_bounds, _resolve_timezone
+from .models import MAX_TAGS_PER_CELL, _normalize_tags, _parse_temporal_bounds, _resolve_timezone, _validate_recency_params
 from .presets import VALID_MODES, resolve_mode_profile
 from .storage import SwarmSnapshotStore
 
@@ -95,6 +95,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional ISO-8601 timestamp for this memory (defaults to current UTC time).",
                 },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": (
+                        "Optional list of tags (normalized to lowercase, max 32, no commas). "
+                        "With `supersede_id`/`supersede_ids`, omitting `tags` inherits old tags; `[]` clears them."
+                    ),
+                },
                 "dedupe_threshold": {
                     "type": "number",
                     "description": (
@@ -104,11 +113,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "exclusiveMinimum": 0.0,
                     "maximum": 1.0,
                 },
+                "dedupe_exact_only": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (mutually exclusive with `dedupe_threshold`), skip only whitespace-normalized "
+                        "exact duplicates so short addenda and version bumps are always saved."
+                    ),
+                },
                 "dedupe_include_retired": {
                     "type": "boolean",
                     "description": (
-                        "If true (requires `dedupe_threshold`), also deduplicate against retired/quarantined "
-                        "spores so re-ingesting superseded items does not resurrect them."
+                        "If true (requires `dedupe_threshold` or `dedupe_exact_only`), also deduplicate against "
+                        "retired/quarantined spores so re-ingesting superseded items does not resurrect them."
                     ),
                 },
                 "warn_similar_threshold": {
@@ -125,6 +141,22 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": (
                         "If true (requires `warn_similar_threshold`), also include retired/quarantined spores "
                         "in `similar_memories` advisory warnings."
+                    ),
+                },
+                "warn_similar_tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": (
+                        "Optional tag filter (requires `warn_similar_threshold`) restricting `similar_memories` "
+                        "warnings to existing memories carrying all specified tags."
+                    ),
+                },
+                "warn_similar_same_tags": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (requires `warn_similar_threshold` and non-empty `tags`), restrict "
+                        "`similar_memories` warnings to existing memories carrying all `tags` of this write."
                     ),
                 },
                 "supersede_id": {
@@ -188,6 +220,30 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "bare/naive `since`/`until` dates (defaults to AHS_TZ or UTC)."
                     ),
                 },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": "Optional AND tag filter: only search memories carrying all specified tags.",
+                },
+                "exclude_tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": "Optional NOT tag filter: exclude memories carrying any specified tag.",
+                },
+                "recency_weight": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 2.0,
+                    "description": "Optional semantic-gated recency weight in [0.0, 2.0] overriding store preset.",
+                },
+                "recency_half_life_days": {
+                    "type": "number",
+                    "exclusiveMinimum": 0.0,
+                    "maximum": 36500.0,
+                    "description": "Optional recency half-life in days in (0.0, 36500.0] overriding store preset.",
+                },
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -246,7 +302,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "sleep",
         "description": (
             "Run metabolic maintenance: crowding rent, sporulation of unused clutter, "
-            "time-decayed immune amnesty (in wiki/strict modes), and multi-hop shortcut consolidation."
+            "time-decayed immune amnesty (in wiki/news/strict modes), and multi-hop shortcut consolidation."
         ),
         "inputSchema": {
             "type": "object",
@@ -302,6 +358,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "minimum": 64,
                     "maximum": 8000,
                 },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": "Optional list of tags attached to all ingested chunks.",
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -335,6 +397,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "Optional IANA timezone (e.g. 'Asia/Tokyo') or UTC offset (e.g. '+09:00', 'UTC') for "
                         "bare/naive `since`/`until` dates (defaults to AHS_TZ or UTC)."
                     ),
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": "Optional AND tag filter: only list memories carrying all specified tags.",
+                },
+                "exclude_tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TAGS_PER_CELL,
+                    "description": "Optional NOT tag filter: exclude memories carrying any specified tag.",
                 },
                 "limit": {
                     "type": "integer",
@@ -390,6 +464,17 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "If true (default), quarantine retired cells (`rejection_count >= 3`) so they stay retired; "
                         "if false, archive as wakeable dormant spores."
                     ),
+                },
+                "superseded_by": {
+                    "type": "string",
+                    "description": (
+                        "Optional existing ACTIVE `memory_id` that replaces the retired memory ID(s) "
+                        "(requires `quarantine: true`; defaults `include_clones` to true)."
+                    ),
+                },
+                "include_clones": {
+                    "type": "boolean",
+                    "description": "If true, also retire active sibling `#clone` cells of the specified memory ID(s).",
                 },
             },
             "additionalProperties": False,
@@ -611,10 +696,14 @@ class AHSMCPServer:
                 "memory_id",
                 "initial_energy",
                 "created_at",
+                "tags",
                 "dedupe_threshold",
+                "dedupe_exact_only",
                 "dedupe_include_retired",
                 "warn_similar_threshold",
                 "warn_similar_include_retired",
+                "warn_similar_tags",
+                "warn_similar_same_tags",
                 "supersede_id",
                 "supersede_ids",
             },
@@ -644,15 +733,26 @@ class AHSMCPServer:
         if created_at is not None and not isinstance(created_at, str):
             return _tool_error("`created_at` must be a string when provided.")
 
+        has_tags_arg = "tags" in args and args.get("tags") is not None
+        raw_tags = args.get("tags")
+        if raw_tags is not None and not isinstance(raw_tags, list):
+            return _tool_error("`tags` must be a list of tag strings when provided.")
+        norm_tags = _normalize_tags(raw_tags, field_name="tags") if raw_tags is not None else ()
+
         dedupe_threshold = args.get("dedupe_threshold")
         if dedupe_threshold is not None:
             if not _is_finite_number(dedupe_threshold) or not (0.0 < float(dedupe_threshold) <= 1.0):
                 return _tool_error("`dedupe_threshold` must be a finite number in (0.0, 1.0].")
+        dedupe_exact_only = args.get("dedupe_exact_only", False)
+        if not isinstance(dedupe_exact_only, bool):
+            return _tool_error("`dedupe_exact_only` must be a boolean.")
+        if dedupe_exact_only and dedupe_threshold is not None:
+            return _tool_error("`dedupe_exact_only: true` cannot be combined with `dedupe_threshold`.")
         dedupe_include_retired = args.get("dedupe_include_retired", False)
         if not isinstance(dedupe_include_retired, bool):
             return _tool_error("`dedupe_include_retired` must be a boolean.")
-        if dedupe_include_retired and dedupe_threshold is None:
-            return _tool_error("`dedupe_include_retired: true` requires `dedupe_threshold`.")
+        if dedupe_include_retired and dedupe_threshold is None and not dedupe_exact_only:
+            return _tool_error("`dedupe_include_retired: true` requires `dedupe_threshold` or `dedupe_exact_only: true`.")
         warn_similar_threshold = args.get("warn_similar_threshold")
         if warn_similar_threshold is not None:
             if not _is_finite_number(warn_similar_threshold) or not (0.0 < float(warn_similar_threshold) <= 1.0):
@@ -662,20 +762,44 @@ class AHSMCPServer:
             return _tool_error("`warn_similar_include_retired` must be a boolean.")
         if warn_similar_include_retired and warn_similar_threshold is None:
             return _tool_error("`warn_similar_include_retired: true` requires `warn_similar_threshold`.")
+        raw_warn_tags = args.get("warn_similar_tags")
+        if raw_warn_tags is not None and not isinstance(raw_warn_tags, list):
+            return _tool_error("`warn_similar_tags` must be a list of tag strings when provided.")
+        warn_similar_same_tags = args.get("warn_similar_same_tags", False)
+        if not isinstance(warn_similar_same_tags, bool):
+            return _tool_error("`warn_similar_same_tags` must be a boolean.")
+        if warn_similar_same_tags and raw_warn_tags is not None:
+            return _tool_error("`warn_similar_same_tags` cannot be combined with `warn_similar_tags`.")
+        if warn_similar_same_tags:
+            if warn_similar_threshold is None:
+                return _tool_error("`warn_similar_same_tags: true` requires `warn_similar_threshold`.")
+            if not norm_tags:
+                return _tool_error("`warn_similar_same_tags: true` requires non-empty `tags`.")
+            eff_warn_tags: tuple[str, ...] = norm_tags
+        elif raw_warn_tags is not None:
+            eff_warn_tags = _normalize_tags(raw_warn_tags, field_name="warn_similar_tags")
+            if eff_warn_tags and warn_similar_threshold is None:
+                return _tool_error("`warn_similar_tags` requires `warn_similar_threshold`.")
+        else:
+            eff_warn_tags = ()
 
         supersede_id = args.get("supersede_id")
         supersede_ids = args.get("supersede_ids")
         if supersede_id is not None and supersede_ids is not None:
             return _tool_error("`supersede_id` and `supersede_ids` are mutually exclusive.")
+        has_dedupe_or_warn = (
+            dedupe_threshold is not None
+            or dedupe_exact_only
+            or dedupe_include_retired
+            or warn_similar_threshold is not None
+            or warn_similar_include_retired
+            or raw_warn_tags is not None
+            or warn_similar_same_tags
+        )
         if supersede_id is not None:
             if not isinstance(supersede_id, str) or not supersede_id.strip():
                 return _tool_error("`supersede_id` must be a non-empty string when provided.")
-            if (
-                dedupe_threshold is not None
-                or dedupe_include_retired
-                or warn_similar_threshold is not None
-                or warn_similar_include_retired
-            ):
+            if has_dedupe_or_warn:
                 return _tool_error(
                     "`supersede_id` cannot be combined with `dedupe_*` / `warn_similar_*` options."
                 )
@@ -686,6 +810,7 @@ class AHSMCPServer:
                     new_memory_id=memory_id,
                     initial_energy=float(initial_energy),
                     created_at=created_at,
+                    tags=norm_tags if has_tags_arg else None,
                 )
             except KeyError as exc:
                 return _tool_error(exc.args[0] if exc.args else str(exc))
@@ -703,12 +828,7 @@ class AHSMCPServer:
                     return _tool_error("Elements of `supersede_ids` must not have leading or trailing whitespace.")
                 if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in sid):
                     return _tool_error("Elements of `supersede_ids` must not contain control characters or null bytes.")
-            if (
-                dedupe_threshold is not None
-                or dedupe_include_retired
-                or warn_similar_threshold is not None
-                or warn_similar_include_retired
-            ):
+            if has_dedupe_or_warn:
                 return _tool_error(
                     "`supersede_ids` cannot be combined with `dedupe_*` / `warn_similar_*` options."
                 )
@@ -719,6 +839,7 @@ class AHSMCPServer:
                     new_memory_id=memory_id,
                     initial_energy=float(initial_energy),
                     created_at=created_at,
+                    tags=norm_tags if has_tags_arg else None,
                 )
             except KeyError as exc:
                 return _tool_error(exc.args[0] if exc.args else str(exc))
@@ -729,10 +850,13 @@ class AHSMCPServer:
             memory_id=memory_id,
             initial_energy=float(initial_energy),
             created_at=created_at,
+            tags=norm_tags or None,
             dedupe_threshold=None if dedupe_threshold is None else float(dedupe_threshold),
+            dedupe_exact_only=dedupe_exact_only,
             dedupe_include_retired=dedupe_include_retired,
             warn_similar_threshold=None if warn_similar_threshold is None else float(warn_similar_threshold),
             warn_similar_include_retired=warn_similar_include_retired,
+            warn_similar_tags=eff_warn_tags or None,
         )
         cell = self.memory.swarm.cells.get(mid)
         deduped = bool(self.memory.last_remember_deduplicated)
@@ -741,6 +865,7 @@ class AHSMCPServer:
             "deduplicated": deduped,
             "lifecycle": _cell_lifecycle(cell) if cell is not None else "active",
             "created_at": cell.created_at if cell is not None else None,
+            "tags": list(cell.tags) if cell is not None else [],
             "mode": self.memory.mode,
             "status": self.memory.status(),
         }
@@ -748,12 +873,29 @@ class AHSMCPServer:
             resp["dedupe_exact"] = bool(self.memory.last_remember_dedupe_exact)
             if self.memory.last_remember_dedupe_similarity is not None:
                 resp["dedupe_similarity"] = round(float(self.memory.last_remember_dedupe_similarity), 6)
+            resp["dedupe_match"] = self.memory.last_remember_dedupe_match
         if warn_similar_threshold is not None:
-            resp["similar_memories"] = list(self.memory.last_remember_similar_memories)
+            sim_list = list(self.memory.last_remember_similar_memories)
+            resp["similar_warnings_count"] = 1 if sim_list else 0
+            resp["similar_memories"] = sim_list
         return self._tool_ok(resp)
 
     def _tool_recall(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"query", "top_k", "read_only", "since", "until", "tz"})
+        extra_err = _check_allowed_keys(
+            args,
+            {
+                "query",
+                "top_k",
+                "read_only",
+                "since",
+                "until",
+                "tz",
+                "tags",
+                "exclude_tags",
+                "recency_weight",
+                "recency_half_life_days",
+            },
+        )
         if extra_err:
             return _tool_error(extra_err)
         query = args.get("query")
@@ -778,9 +920,31 @@ class AHSMCPServer:
         tz = args.get("tz")
         if tz is not None and not isinstance(tz, str):
             return _tool_error("`tz` must be a string when provided.")
+        raw_tags = args.get("tags")
+        if raw_tags is not None and not isinstance(raw_tags, list):
+            return _tool_error("`tags` must be a list of tag strings when provided.")
+        raw_exclude_tags = args.get("exclude_tags")
+        if raw_exclude_tags is not None and not isinstance(raw_exclude_tags, list):
+            return _tool_error("`exclude_tags` must be a list of tag strings when provided.")
+        norm_tags = _normalize_tags(raw_tags, field_name="tags") if raw_tags is not None else ()
+        norm_exclude_tags = _normalize_tags(raw_exclude_tags, field_name="exclude_tags") if raw_exclude_tags is not None else ()
+        raw_rw = args.get("recency_weight")
+        raw_rhl = args.get("recency_half_life_days")
+        norm_rw, norm_rhl = _validate_recency_params(raw_rw, raw_rhl)
         eff_tz = tz if tz is not None else self.default_tz
 
-        result = self.memory.recall(query, top_k=top_k, read_only=read_only, since=since, until=until, tz=eff_tz)
+        result = self.memory.recall(
+            query,
+            top_k=top_k,
+            read_only=read_only,
+            since=since,
+            until=until,
+            tz=eff_tz,
+            tags=norm_tags or None,
+            exclude_tags=norm_exclude_tags or None,
+            recency_weight=norm_rw,
+            recency_half_life_days=norm_rhl,
+        )
         recall_id: str | None = result.recall_id if (not read_only and len(result) > 0) else None
 
         memories = [
@@ -789,10 +953,12 @@ class AHSMCPServer:
                 "origin_id": hit.origin_id,
                 "content": hit.content,
                 "score": round(float(hit.score), 6),
+                "routing_score": round(float(hit.routing_score), 6),
                 "energy": round(float(hit.energy), 6),
                 "hop": hit.hop,
                 "germinated_from_spore": hit.germinated_from_spore,
                 "created_at": hit.created_at,
+                "tags": list(hit.tags),
             }
             for hit in result
         ]
@@ -803,6 +969,8 @@ class AHSMCPServer:
                 "read_only": read_only,
                 "since": result.since,
                 "until": result.until,
+                "tags": list(result.tags),
+                "exclude_tags": list(result.exclude_tags),
                 "count": len(memories),
                 "memories": memories,
                 "formatted_context": result.format_context(),
@@ -946,6 +1114,8 @@ class AHSMCPServer:
             pending_error = str(exc)
         payload: Dict[str, Any] = {
             "mode": self.memory.mode,
+            "recency_weight": round(float(self.memory.swarm.recency_weight), 6),
+            "recency_half_life_days": round(float(self.memory.swarm.recency_half_life_days), 6),
             "embedder": type(self.memory.embedder).__name__,
             "embed_model": getattr(self.memory.embedder, "model", None),
             "dim": known_dim,
@@ -962,7 +1132,7 @@ class AHSMCPServer:
         return self._tool_ok(payload)
 
     def _tool_ingest_file(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"path", "id_prefix", "extensions", "max_chars"})
+        extra_err = _check_allowed_keys(args, {"path", "id_prefix", "extensions", "max_chars", "tags"})
         if extra_err:
             return _tool_error(extra_err)
         if self.ingest_root is None:
@@ -979,6 +1149,10 @@ class AHSMCPServer:
             return _tool_error("`id_prefix` must be a string.")
         if "#clone" in id_prefix:
             return _tool_error("`id_prefix` must not contain reserved delimiter '#clone'.")
+        raw_tags = args.get("tags")
+        if raw_tags is not None and not isinstance(raw_tags, list):
+            return _tool_error("`tags` must be a list of tag strings when provided.")
+        norm_tags = _normalize_tags(raw_tags, field_name="tags") if raw_tags is not None else ()
 
         raw_exts = args.get("extensions", [".md", ".txt"])
         if (
@@ -1073,18 +1247,22 @@ class AHSMCPServer:
         if not items:
             return self._tool_ok({"ingested_chunks": 0, "files_scanned": len(resolved_files), "memory_ids": []})
 
-        ids = self.memory.remember_many(items)
+        ids = self.memory.remember_many(items, tags=norm_tags or None)
         return self._tool_ok(
             {
                 "ingested_chunks": len(ids),
                 "files_scanned": len(resolved_files),
                 "memory_ids": ids,
+                "tags": list(norm_tags),
                 "status": self.memory.status(),
             }
         )
 
     def _tool_list(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"state", "since", "until", "tz", "limit", "offset", "max_content_chars"})
+        extra_err = _check_allowed_keys(
+            args,
+            {"state", "since", "until", "tz", "tags", "exclude_tags", "limit", "offset", "max_content_chars"},
+        )
         if extra_err:
             return _tool_error(extra_err)
         state = args.get("state", "all")
@@ -1105,6 +1283,14 @@ class AHSMCPServer:
         tz = args.get("tz")
         if tz is not None and not isinstance(tz, str):
             return _tool_error("`tz` must be a string when provided.")
+        raw_tags = args.get("tags")
+        if raw_tags is not None and not isinstance(raw_tags, list):
+            return _tool_error("`tags` must be a list of tag strings when provided.")
+        raw_exclude_tags = args.get("exclude_tags")
+        if raw_exclude_tags is not None and not isinstance(raw_exclude_tags, list):
+            return _tool_error("`exclude_tags` must be a list of tag strings when provided.")
+        norm_tags = _normalize_tags(raw_tags, field_name="tags") if raw_tags is not None else ()
+        norm_exclude_tags = _normalize_tags(raw_exclude_tags, field_name="exclude_tags") if raw_exclude_tags is not None else ()
         eff_tz = tz if tz is not None else self.default_tz
         limit = args.get("limit", DEFAULT_LIST_LIMIT)
         if not _is_real_int(limit) or not (1 <= limit <= MAX_LIST_LIMIT):
@@ -1117,7 +1303,14 @@ class AHSMCPServer:
             return _tool_error(f"`max_content_chars` must be an integer in [32, {MAX_LIST_CONTENT_CHARS}].")
 
         norm_since, norm_until, _, _ = _parse_temporal_bounds(since, until, tz=eff_tz)
-        rows = self.memory.list_memories(state=state, since=since, until=until, tz=eff_tz)
+        rows = self.memory.list_memories(
+            state=state,
+            since=since,
+            until=until,
+            tz=eff_tz,
+            tags=norm_tags or None,
+            exclude_tags=norm_exclude_tags or None,
+        )
         page = rows[offset : offset + limit]
         memories_out: List[Dict[str, Any]] = []
         for row in page:
@@ -1136,6 +1329,8 @@ class AHSMCPServer:
                 "state_filter": state.strip().lower(),
                 "since": norm_since,
                 "until": norm_until,
+                "tags": list(norm_tags),
+                "exclude_tags": list(norm_exclude_tags),
                 "total_matching": len(rows),
                 "offset": offset,
                 "limit": limit,
@@ -1146,7 +1341,7 @@ class AHSMCPServer:
         )
 
     def _tool_retire(self, args: Mapping[str, Any]) -> Dict[str, Any]:
-        extra_err = _check_allowed_keys(args, {"memory_id", "memory_ids", "quarantine"})
+        extra_err = _check_allowed_keys(args, {"memory_id", "memory_ids", "quarantine", "superseded_by", "include_clones"})
         if extra_err:
             return _tool_error(extra_err)
         single_id = args.get("memory_id")
@@ -1174,9 +1369,25 @@ class AHSMCPServer:
         quarantine = args.get("quarantine", True)
         if not isinstance(quarantine, bool):
             return _tool_error("`quarantine` must be a boolean.")
+        superseded_by = args.get("superseded_by")
+        if superseded_by is not None:
+            if not isinstance(superseded_by, str) or not superseded_by.strip():
+                return _tool_error("`superseded_by` must be a non-empty string when provided.")
+            if superseded_by != superseded_by.strip():
+                return _tool_error("`superseded_by` must not have leading or trailing whitespace.")
+            if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in superseded_by):
+                return _tool_error("`superseded_by` must not contain control characters or null bytes.")
+        include_clones = args.get("include_clones")
+        if include_clones is not None and not isinstance(include_clones, bool):
+            return _tool_error("`include_clones` must be a boolean when provided.")
 
         try:
-            retired = self.memory.retire_many(target_ids, quarantine=quarantine)
+            retired = self.memory.retire_many(
+                target_ids,
+                quarantine=quarantine,
+                superseded_by=superseded_by,
+                include_clones=include_clones,
+            )
         except KeyError as exc:
             return _tool_error(exc.args[0] if exc.args else str(exc))
 
@@ -1389,7 +1600,7 @@ def build_arg_parser(prog: str = "ahs-mcp") -> argparse.ArgumentParser:
         "--mode",
         choices=VALID_MODES,
         default=None,
-        help="Workload preset mode for new stores: agent, wiki, or strict (env: AHS_MODE)",
+        help="Workload preset mode for new stores: agent, wiki, strict, or news (env: AHS_MODE)",
     )
     parser.add_argument(
         "--dim",
