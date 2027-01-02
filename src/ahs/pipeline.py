@@ -230,9 +230,32 @@ class AHSRAGPipeline:
             read_only=not settle_credit,
         )
         top_score = float(trace.proposals[0].cos_align) if trace.proposals else 0.0
-        germinated_ids = [p.cell.cell_id for p in trace.proposals if p.germinated_from_spore] if settle_credit else []
+        low_confidence = bool(
+            settle_credit and trace.proposals and min_conf_val is not None and top_score < min_conf_val
+        )
 
-        citation_result = self.generator.generate(question, trace.cells)
+        def _revert_transient_germinations() -> None:
+            for p in trace.proposals:
+                if p.germinated_from_spore:
+                    self.swarm._sporulate_cell(p.cell)
+
+        # Revert transient spore germination BEFORE invoking generator.generate() on low-confidence
+        # queries so a failing LLM call can never leak unverified spores as ACTIVE.
+        if low_confidence:
+            _revert_transient_germinations()
+
+        try:
+            citation_result = self.generator.generate(question, trace.cells)
+        except BaseException:
+            if settle_credit and not low_confidence:
+                _revert_transient_germinations()
+            raise
+
+        germinated_ids = (
+            [p.cell.cell_id for p in trace.proposals if p.germinated_from_spore]
+            if (settle_credit and not low_confidence)
+            else []
+        )
         settled_payouts: Dict[str, float] = {}
         settled = False
         settlement_skipped_reason: str | None = None
@@ -241,13 +264,8 @@ class AHSRAGPipeline:
             settlement_skipped_reason = "disabled"
         elif not trace.proposals:
             settlement_skipped_reason = "no_candidates"
-        elif min_conf_val is not None and top_score < min_conf_val:
-            # Revert any transient spore germination from propose_chain so low-confidence noise
-            # never leaves an unverified spore awake in memory or on disk.
-            for p in trace.proposals:
-                if p.germinated_from_spore:
-                    self.swarm._sporulate_cell(p.cell)
-            germinated_ids = []
+        elif low_confidence:
+            assert min_conf_val is not None
             settlement_skipped_reason = f"low_confidence ({top_score:.3f} < {min_conf_val:.3f})"
         else:
             eff_penalty = (

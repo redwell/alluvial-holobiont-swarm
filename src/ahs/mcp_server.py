@@ -120,6 +120,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "exclusiveMinimum": 0.0,
                     "maximum": 1.0,
                 },
+                "warn_similar_include_retired": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (requires `warn_similar_threshold`), also include retired/quarantined spores "
+                        "in `similar_memories` advisory warnings."
+                    ),
+                },
                 "supersede_id": {
                     "type": "string",
                     "description": (
@@ -607,6 +614,7 @@ class AHSMCPServer:
                 "dedupe_threshold",
                 "dedupe_include_retired",
                 "warn_similar_threshold",
+                "warn_similar_include_retired",
                 "supersede_id",
                 "supersede_ids",
             },
@@ -649,6 +657,11 @@ class AHSMCPServer:
         if warn_similar_threshold is not None:
             if not _is_finite_number(warn_similar_threshold) or not (0.0 < float(warn_similar_threshold) <= 1.0):
                 return _tool_error("`warn_similar_threshold` must be a finite number in (0.0, 1.0].")
+        warn_similar_include_retired = args.get("warn_similar_include_retired", False)
+        if not isinstance(warn_similar_include_retired, bool):
+            return _tool_error("`warn_similar_include_retired` must be a boolean.")
+        if warn_similar_include_retired and warn_similar_threshold is None:
+            return _tool_error("`warn_similar_include_retired: true` requires `warn_similar_threshold`.")
 
         supersede_id = args.get("supersede_id")
         supersede_ids = args.get("supersede_ids")
@@ -657,9 +670,14 @@ class AHSMCPServer:
         if supersede_id is not None:
             if not isinstance(supersede_id, str) or not supersede_id.strip():
                 return _tool_error("`supersede_id` must be a non-empty string when provided.")
-            if dedupe_threshold is not None or dedupe_include_retired or warn_similar_threshold is not None:
+            if (
+                dedupe_threshold is not None
+                or dedupe_include_retired
+                or warn_similar_threshold is not None
+                or warn_similar_include_retired
+            ):
                 return _tool_error(
-                    "`supersede_id` cannot be combined with `dedupe_threshold` / `dedupe_include_retired` / `warn_similar_threshold`."
+                    "`supersede_id` cannot be combined with `dedupe_*` / `warn_similar_*` options."
                 )
             try:
                 sup_res = self.memory.supersede(
@@ -685,9 +703,14 @@ class AHSMCPServer:
                     return _tool_error("Elements of `supersede_ids` must not have leading or trailing whitespace.")
                 if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in sid):
                     return _tool_error("Elements of `supersede_ids` must not contain control characters or null bytes.")
-            if dedupe_threshold is not None or dedupe_include_retired or warn_similar_threshold is not None:
+            if (
+                dedupe_threshold is not None
+                or dedupe_include_retired
+                or warn_similar_threshold is not None
+                or warn_similar_include_retired
+            ):
                 return _tool_error(
-                    "`supersede_ids` cannot be combined with `dedupe_threshold` / `dedupe_include_retired` / `warn_similar_threshold`."
+                    "`supersede_ids` cannot be combined with `dedupe_*` / `warn_similar_*` options."
                 )
             try:
                 sup_res = self.memory.supersede(
@@ -709,7 +732,7 @@ class AHSMCPServer:
             dedupe_threshold=None if dedupe_threshold is None else float(dedupe_threshold),
             dedupe_include_retired=dedupe_include_retired,
             warn_similar_threshold=None if warn_similar_threshold is None else float(warn_similar_threshold),
-            warn_similar_include_retired=bool(dedupe_include_retired) if warn_similar_threshold is not None else False,
+            warn_similar_include_retired=warn_similar_include_retired,
         )
         cell = self.memory.swarm.cells.get(mid)
         deduped = bool(self.memory.last_remember_deduplicated)

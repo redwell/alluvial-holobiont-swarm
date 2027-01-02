@@ -423,16 +423,15 @@ class LivingMemory:
         self,
         *,
         include_retired: bool = False,
-    ) -> Tuple[Dict[str, str], List[str], np.ndarray]:
+    ) -> Tuple[Dict[str, List[str]], List[str], np.ndarray]:
         """Build an O(1) normalized-text map and contiguous core matrix over candidate cells."""
         self.swarm._ensure_cache()
-        norm_map: Dict[str, str] = {}
+        norm_map: Dict[str, List[str]] = {}
         ids: List[str] = []
         if not include_retired:
             for c in self.swarm._active_cells:
                 norm_key = " ".join(c.content.split())
-                if norm_key not in norm_map:
-                    norm_map[norm_key] = c.cell_id
+                norm_map.setdefault(norm_key, []).append(c.cell_id)
                 ids.append(c.cell_id)
             return norm_map, ids, self.swarm._active_cores
 
@@ -440,8 +439,7 @@ class LivingMemory:
         all_cells = list(self.swarm._active_cells) + list(self.swarm._spore_cells)
         for c in all_cells:
             norm_key = " ".join(c.content.split())
-            if norm_key not in norm_map:
-                norm_map[norm_key] = c.cell_id
+            norm_map.setdefault(norm_key, []).append(c.cell_id)
             ids.append(c.cell_id)
         if not all_cells:
             dim = self.swarm._dim or 0
@@ -452,6 +450,23 @@ class LivingMemory:
             return norm_map, ids, self.swarm._spore_cores
         return norm_map, ids, np.vstack([self.swarm._active_cores, self.swarm._spore_cores])
 
+    def _pick_canonical_exact_id(self, bucket: Sequence[str]) -> str:
+        """Select representative exact-match ID: ACTIVE canonical > ACTIVE > SPORE canonical > first."""
+        best_cid = bucket[0]
+        best_key: Tuple[int, int] = (2, 2)
+        for cid in bucket:
+            cell = self.swarm.cells.get(cid)
+            if cell is None:
+                continue
+            oid = cell.origin_id or cid
+            key = (0 if cell.state == CellState.ACTIVE else 1, 0 if cid == oid else 1)
+            if key < best_key:
+                best_key = key
+                best_cid = cid
+                if key == (0, 0):
+                    break
+        return best_cid
+
     def _find_duplicate_cell(
         self,
         content: str,
@@ -459,7 +474,7 @@ class LivingMemory:
         threshold: float,
         *,
         include_retired: bool = False,
-        dedupe_index: Tuple[Dict[str, str], List[str], np.ndarray] | None = None,
+        dedupe_index: Tuple[Dict[str, List[str]], List[str], np.ndarray] | None = None,
     ) -> Tuple[str, bool, float] | None:
         """Find an existing cell matching by exact normalized text or core cosine >= threshold."""
         norm_map, cand_ids, cand_cores = (
@@ -468,9 +483,9 @@ class LivingMemory:
             else dedupe_index
         )
         norm_text = " ".join(content.split())
-        exact_hit = norm_map.get(norm_text)
-        if exact_hit is not None:
-            return exact_hit, True, 1.0
+        exact_bucket = norm_map.get(norm_text)
+        if exact_bucket:
+            return self._pick_canonical_exact_id(exact_bucket), True, 1.0
         if not cand_ids or cand_cores.shape[0] == 0:
             return None
         sims = self.swarm._matvec(cand_cores, unit_vec)
@@ -528,23 +543,33 @@ class LivingMemory:
         unit_vec: np.ndarray,
         threshold: float,
         *,
+        content: str | None = None,
         top_k: int = _DEFAULT_WARN_SIMILAR_TOP_K,
         include_retired: bool = False,
-        dedupe_index: Tuple[Dict[str, str], List[str], np.ndarray] | None = None,
+        dedupe_index: Tuple[Dict[str, List[str]], List[str], np.ndarray] | None = None,
     ) -> List[Dict[str, Any]]:
-        """Find top-k existing cells with core cosine >= threshold (non-destructive advisory)."""
-        _, cand_ids, cand_cores = (
+        """Find top-k existing cells with exact normalized text or core cosine >= threshold (non-destructive advisory)."""
+        norm_map, cand_ids, cand_cores = (
             self._build_dedupe_index(include_retired=include_retired)
             if dedupe_index is None
             else dedupe_index
         )
-        if not cand_ids or cand_cores.shape[0] == 0:
+        raw_hits: List[Tuple[str, float, bool]] = []
+        exact_ids: Set[str] = set()
+        if content is not None:
+            norm_text = " ".join(content.split())
+            for exact_hit in norm_map.get(norm_text, ()):
+                raw_hits.append((exact_hit, 1.0, False))
+                exact_ids.add(exact_hit)
+        if cand_ids and cand_cores.shape[0] > 0:
+            sims = self.swarm._matvec(cand_cores, unit_vec)
+            hit_idxs = np.flatnonzero(sims >= threshold)
+            for i in hit_idxs:
+                cid = cand_ids[int(i)]
+                if cid not in exact_ids:
+                    raw_hits.append((cid, float(sims[int(i)]), False))
+        if not raw_hits:
             return []
-        sims = self.swarm._matvec(cand_cores, unit_vec)
-        hit_idxs = np.flatnonzero(sims >= threshold)
-        if hit_idxs.size == 0:
-            return []
-        raw_hits = [(cand_ids[int(i)], float(sims[int(i)]), False) for i in hit_idxs]
         return self._rank_similar_hits(raw_hits, top_k=top_k, include_intra_batch_field=False)
 
     def remember(
@@ -615,7 +640,7 @@ class LivingMemory:
                     )
                 unit_vec = _prepare_unit_vector(vec, self.swarm._dim)
                 reserved = self._known_ids_unlocked()
-                shared_idx: Tuple[Dict[str, str], List[str], np.ndarray] | None = None
+                shared_idx: Tuple[Dict[str, List[str]], List[str], np.ndarray] | None = None
                 if dedupe_th is not None:
                     shared_idx = self._build_dedupe_index(include_retired=dedupe_include_retired)
                     dup_match = self._find_duplicate_cell(
@@ -645,6 +670,7 @@ class LivingMemory:
                     similar_hits = self._find_similar_cells(
                         unit_vec,
                         warn_th,
+                        content=content,
                         top_k=warn_k,
                         include_retired=warn_similar_include_retired,
                         dedupe_index=warn_idx,
@@ -708,6 +734,7 @@ class LivingMemory:
             similar_hits = self._find_similar_cells(
                 unit_vec,
                 warn_th,
+                content=content,
                 top_k=warn_k,
                 include_retired=warn_similar_include_retired,
                 dedupe_index=warn_idx,
@@ -818,7 +845,7 @@ class LivingMemory:
             next_seq = self._id_seq
             out_ids: List[str] = []
             to_release: List[Tuple[str, str, np.ndarray]] = []
-            accepted_norm_map: Dict[str, str] = {}
+            accepted_norm_map: Dict[str, List[str]] = {}
             accepted_ids: List[str] = []
             accepted_buf = (
                 np.empty((len(unit_vecs), batch_dim), dtype=np.float32)
@@ -844,9 +871,9 @@ class LivingMemory:
 
             if warn_th is not None:
                 if dedupe_th is not None and dedupe_include_retired == warn_similar_include_retired:
-                    warn_cand_ids, warn_all_sims = cand_ids, all_sims
+                    warn_norm_map, warn_cand_ids, warn_all_sims = norm_map, cand_ids, all_sims
                 else:
-                    _, warn_cand_ids, warn_cand_cores = self._build_dedupe_index(
+                    warn_norm_map, warn_cand_ids, warn_cand_cores = self._build_dedupe_index(
                         include_retired=warn_similar_include_retired
                     )
                     if warn_cand_ids and warn_cand_cores.shape[0] > 0:
@@ -857,7 +884,7 @@ class LivingMemory:
                     else:
                         warn_all_sims = None
             else:
-                warn_cand_ids, warn_all_sims = [], None
+                warn_norm_map, warn_cand_ids, warn_all_sims = {}, [], None
 
             for idx, (mid, text) in enumerate(parsed_entries):
                 uv = unit_vecs[idx]
@@ -870,16 +897,16 @@ class LivingMemory:
                     dup_intra_batch = False
 
                     # Sequential-consistency priority: exact store -> exact intra-batch -> best cosine
-                    exact_store = norm_map.get(norm_text)
-                    if exact_store is not None:
-                        dup_id = exact_store
+                    exact_store_bucket = norm_map.get(norm_text)
+                    if exact_store_bucket:
+                        dup_id = self._pick_canonical_exact_id(exact_store_bucket)
                         dup_exact = True
                         dup_sim = 1.0
                         dup_intra_batch = False
                     else:
-                        exact_batch = accepted_norm_map.get(norm_text)
-                        if exact_batch is not None:
-                            dup_id = exact_batch
+                        exact_batch_bucket = accepted_norm_map.get(norm_text)
+                        if exact_batch_bucket:
+                            dup_id = exact_batch_bucket[0]
                             dup_exact = True
                             dup_sim = 1.0
                             dup_intra_batch = True
@@ -954,11 +981,22 @@ class LivingMemory:
 
                 item_sim_raw: List[Tuple[str, float, bool]] = []
                 if warn_th is not None:
+                    norm_text_warn = " ".join(text.split())
+                    exact_warn_ids: Set[str] = set()
+                    for w_exact_store in warn_norm_map.get(norm_text_warn, ()):
+                        item_sim_raw.append((w_exact_store, 1.0, False))
+                        exact_warn_ids.add(w_exact_store)
+                    for w_exact_batch in accepted_norm_map.get(norm_text_warn, ()):
+                        if w_exact_batch not in exact_warn_ids:
+                            item_sim_raw.append((w_exact_batch, 1.0, True))
+                            exact_warn_ids.add(w_exact_batch)
                     if warn_all_sims is not None:
                         w_row = warn_all_sims[idx]
                         w_hits = np.flatnonzero(w_row >= warn_th)
                         for wi in w_hits:
-                            item_sim_raw.append((warn_cand_ids[int(wi)], float(w_row[int(wi)]), False))
+                            wcid = warn_cand_ids[int(wi)]
+                            if wcid not in exact_warn_ids:
+                                item_sim_raw.append((wcid, float(w_row[int(wi)]), False))
                     if accepted_buf is not None and accepted_count > 0:
                         b_vec_sims = (
                             b_sims_cached
@@ -967,7 +1005,9 @@ class LivingMemory:
                         )
                         wb_hits = np.flatnonzero(b_vec_sims >= warn_th)
                         for bi in wb_hits:
-                            item_sim_raw.append((accepted_ids[int(bi)], float(b_vec_sims[int(bi)]), True))
+                            bcid = accepted_ids[int(bi)]
+                            if bcid not in exact_warn_ids:
+                                item_sim_raw.append((bcid, float(b_vec_sims[int(bi)]), True))
 
                 reserved.add(assigned)
                 auto_reserved.add(assigned)
@@ -987,10 +1027,8 @@ class LivingMemory:
                 )
                 pending_similar_raw.append(item_sim_raw)
                 if dedupe_th is not None or warn_th is not None:
-                    if dedupe_th is not None:
-                        norm_text = " ".join(text.split())
-                        if norm_text not in accepted_norm_map:
-                            accepted_norm_map[norm_text] = assigned
+                    norm_text_acc = " ".join(text.split())
+                    accepted_norm_map.setdefault(norm_text_acc, []).append(assigned)
                     accepted_ids.append(assigned)
                     if accepted_buf is not None:
                         accepted_buf[accepted_count] = uv

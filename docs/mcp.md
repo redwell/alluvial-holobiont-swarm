@@ -151,7 +151,7 @@ AHS's MCP `initialize` response already sends built-in `instructions` to MCP cli
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `remember` | Store an atomic fact, decision, or revised rule (`$0` write-LLM) | `content`, optional `memory_id`, `initial_energy`, `created_at`, `dedupe_threshold`, `dedupe_include_retired`, `warn_similar_threshold`, `supersede_id`, `supersede_ids` (1–50) |
+| `remember` | Store an atomic fact, decision, or revised rule (`$0` write-LLM) | `content`, optional `memory_id`, `initial_energy`, `created_at`, `dedupe_threshold`, `dedupe_include_retired`, `warn_similar_threshold`, `warn_similar_include_retired`, `supersede_id`, `supersede_ids` (1–50) |
 | `recall` | Multi-hop retrieval; returns `recall_id` for credit settlement | `query`, optional `top_k` (1–20), `read_only`, `since`, `until` (ISO-8601), `tz` (IANA or UTC offset) |
 | `feedback` | Reward cited `memory_id`s and retire unchosen stale/noise cells | `recall_id`, `adopted_ids` (`list[str]` or `{id: weight}` in `[0, 2]`), optional `rejection_penalty`, `dismiss` |
 | `sleep` | Run crowding rent, archive consolidation, immune amnesty, shortcuts | optional `dt` (`[0.0, 1e6]`, default `1.0`) |

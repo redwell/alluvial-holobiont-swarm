@@ -341,17 +341,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=argparse.SUPPRESS,
         help="Timezone for bare/naive --since/--until dates (e.g. Asia/Tokyo, +09:00, UTC; env: AHS_TZ, default: UTC)",
     )
+    common.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Show program's version number and exit",
+    )
 
     parser = argparse.ArgumentParser(
         prog="ahs",
         parents=[common],
         description="Alluvial Holobiont Swarm (AHS) — Self-Evolving Agent Memory & Dynamic RAG CLI",
-    )
-    parser.add_argument(
-        "-V",
-        "--version",
-        action="store_true",
-        help="Show program's version number and exit",
     )
 
     sub = parser.add_subparsers(dest="command", required=False)
@@ -670,19 +671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Directory boundary enabling and sandboxing `ingest_file` (env: AHS_INGEST_ROOT)",
     )
-    p_mcp.add_argument(
-        "-V",
-        "--version",
-        action="store_true",
-        help="Show MCP server version number and exit",
-    )
 
     args, unknown = parser.parse_known_args(argv)
-    if getattr(args, "version", False) and args.command != "mcp":
-        from . import __version__
-
-        print(f"ahs {__version__}")
-        return 0
     if args.command == "supersede" and args.content is None and unknown:
         # Python 3.11 argparse eagerly binds optional positional `content` (`nargs="?"`) to None
         # when an option (e.g. `--also-retire <id>`) sits between `old_memory_id` and `content`.
@@ -694,6 +684,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             unknown = []
     if unknown:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
+    if getattr(args, "version", False) and args.command != "mcp":
+        from . import __version__
+
+        print(f"ahs {__version__}")
+        return 0
     if args.command is None:
         parser.error("the following arguments are required: command")
     opt_store = getattr(args, "store", None)

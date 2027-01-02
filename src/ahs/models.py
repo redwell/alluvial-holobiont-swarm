@@ -69,7 +69,7 @@ def _parse_iso_timestamp(
         if len(ts) == 10:
             dt = datetime.fromisoformat(ts)
             if end_of_day:
-                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999, fold=1)
             return dt.replace(tzinfo=default_tz).astimezone(timezone.utc)
         dt = datetime.fromisoformat(ts)
         if dt.tzinfo is None:
@@ -115,7 +115,7 @@ def _parse_temporal_bounds(
             if dt.tzinfo is not None:
                 return raw_ts, dt.astimezone(timezone.utc)
             if len(raw_ts) == 10 and end_of_day:
-                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+                dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999, fold=1)
             local_dt = dt.replace(tzinfo=tzinfo)
             utc_dt = local_dt.astimezone(timezone.utc)
             offset = local_dt.utcoffset()
